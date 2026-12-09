@@ -9,7 +9,7 @@
   "app": {
     "windows": [
       {
-        "title": "Enmulator",
+        "title": "来娱虚拟手机",
         "width": 1100,
         "height": 750,
         "resizable": true
