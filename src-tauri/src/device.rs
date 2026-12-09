@@ -28,7 +28,7 @@ pub struct DeviceStore {
 }
 
 impl DeviceStore {
-    pub fn new(devices_dir: PathBuf) -> Self {
+    pub fn new(devices_dir: PathBuf, running_emulators: &HashMap<String, u16>) -> Self {
         fs::create_dir_all(&devices_dir).ok();
         let data_path = devices_dir.join("devices.json");
         let mut devices: HashMap<String, Device> = if data_path.exists() {
@@ -39,12 +39,17 @@ impl DeviceStore {
         } else {
             HashMap::new()
         };
-        // Emulator processes don't survive app restarts — reset all runtime state
+        // Reconcile persisted records with emulators that survived an app restart.
         for dev in devices.values_mut() {
-            dev.status = "stopped".to_string();
-            dev.port = 0;
-            dev.root_enabled = false;
-            dev.writable_system = false;
+            if let Some(port) = running_emulators.get(&dev.avd_name) {
+                dev.status = "running".to_string();
+                dev.port = *port;
+            } else {
+                dev.status = "stopped".to_string();
+                dev.port = 0;
+                dev.root_enabled = false;
+                dev.writable_system = false;
+            }
         }
         let store = Self { devices: Mutex::new(devices), devices_dir, data_path };
         store.save_to_disk();
@@ -94,6 +99,33 @@ impl DeviceStore {
         self.save_to_disk();
     }
 
+    pub fn sync_runtime_state(&self, id: &str, running: bool, port: u16) {
+        let changed = {
+            let mut devices = self.devices.lock().unwrap();
+            if let Some(dev) = devices.get_mut(id) {
+                let status = if running { "running" } else { "stopped" };
+                let next_port = if running { port } else { 0 };
+                let changed = dev.status != status
+                    || dev.port != next_port
+                    || (!running && (dev.root_enabled || dev.writable_system));
+                if changed {
+                    dev.status = status.to_string();
+                    dev.port = next_port;
+                    if !running {
+                        dev.root_enabled = false;
+                        dev.writable_system = false;
+                    }
+                }
+                changed
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.save_to_disk();
+        }
+    }
+
     pub fn set_root(&self, id: &str, rooted: bool) {
         if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
             dev.root_enabled = rooted;
@@ -106,5 +138,126 @@ impl DeviceStore {
             dev.writable_system = writable;
         }
         self.save_to_disk();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device(id: &str, avd_name: &str) -> Device {
+        Device {
+            id: id.to_string(),
+            display_name: format!("{} display", id),
+            avd_name: avd_name.to_string(),
+            profile: None,
+            fingerprint_profile: None,
+            api_level: 34,
+            status: "stopped".to_string(),
+            port: 0,
+            root_enabled: false,
+            adb_enabled: true,
+            writable_system: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("enmulator-status-fix-{}", name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed(dir: &PathBuf, devices: Vec<Device>) {
+        let map: HashMap<String, Device> =
+            devices.into_iter().map(|d| (d.id.clone(), d)).collect();
+        fs::write(
+            dir.join("devices.json"),
+            serde_json::to_string_pretty(&map).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn new_restores_running_for_discovered_avd_and_resets_others() {
+        let dir = tmp_dir("new-restore");
+        let mut stale = test_device("other-id", "other");
+        stale.status = "running".to_string();
+        stale.port = 5556;
+        stale.root_enabled = true;
+        stale.writable_system = true;
+        seed(&dir, vec![test_device("test-id", "test"), stale]);
+
+        let mut running = HashMap::new();
+        running.insert("test".to_string(), 5554u16);
+        let store = DeviceStore::new(dir.clone(), &running);
+
+        let test = store.get("test-id").unwrap();
+        assert_eq!(test.status, "running");
+        assert_eq!(test.port, 5554);
+        let other = store.get("other-id").unwrap();
+        assert_eq!(other.status, "stopped");
+        assert_eq!(other.port, 0);
+        assert!(!other.root_enabled);
+        assert!(!other.writable_system);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_runtime_state_stopped_to_running_sets_port() {
+        let dir = tmp_dir("sync-up");
+        seed(&dir, vec![test_device("test-id", "test")]);
+        let store = DeviceStore::new(dir.clone(), &HashMap::new());
+
+        store.sync_runtime_state("test-id", true, 5554);
+        let dev = store.get("test-id").unwrap();
+        assert_eq!(dev.status, "running");
+        assert_eq!(dev.port, 5554);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_runtime_state_running_to_stopped_clears_port_and_flags() {
+        let dir = tmp_dir("sync-down");
+        let mut dev = test_device("test-id", "test");
+        dev.status = "running".to_string();
+        dev.port = 5554;
+        dev.root_enabled = true;
+        dev.writable_system = true;
+        seed(&dir, vec![dev]);
+        let store = DeviceStore::new(dir.clone(), &HashMap::new());
+        // new() with an empty running map already resets it; re-arm running
+        // state directly so this test exercises the transition itself.
+        store.sync_runtime_state("test-id", true, 5554);
+        assert_eq!(store.get("test-id").unwrap().status, "running");
+
+        store.sync_runtime_state("test-id", false, 0);
+        let dev = store.get("test-id").unwrap();
+        assert_eq!(dev.status, "stopped");
+        assert_eq!(dev.port, 0);
+        assert!(!dev.root_enabled);
+        assert!(!dev.writable_system);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_runtime_state_is_noop_when_already_correct() {
+        let dir = tmp_dir("sync-noop");
+        let mut dev = test_device("test-id", "test");
+        dev.status = "running".to_string();
+        dev.port = 5554;
+        seed(&dir, vec![dev]);
+        let store = DeviceStore::new(dir.clone(), &HashMap::new());
+        store.sync_runtime_state("test-id", true, 5554);
+
+        // Already running on the same port: state must be unchanged.
+        store.sync_runtime_state("test-id", true, 5554);
+        let dev = store.get("test-id").unwrap();
+        assert_eq!(dev.status, "running");
+        assert_eq!(dev.port, 5554);
+        // Unknown id must not panic.
+        store.sync_runtime_state("missing-id", true, 5554);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

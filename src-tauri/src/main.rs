@@ -298,6 +298,37 @@ fn check_device_alive(
     Ok(EmulatorStore::is_alive(&sdk_path, dev.port))
 }
 
+#[tauri::command]
+fn sync_device_statuses(
+    config: tauri::State<Arc<Mutex<Config>>>,
+    store: tauri::State<Arc<DeviceStore>>,
+    emu_store: tauri::State<Arc<EmulatorStore>>,
+) -> Vec<Device> {
+    let sdk_path = config
+        .lock()
+        .unwrap()
+        .sdk_path
+        .as_ref()
+        .map(|path| PathBuf::from(path.as_str()));
+    let running = sdk_path
+        .as_ref()
+        .map(EmulatorStore::discover_running)
+        .unwrap_or_default();
+
+    for device in store.list() {
+        if let Some(port) = running.get(&device.avd_name) {
+            store.sync_runtime_state(&device.id, true, *port);
+        } else if emu_store.has_live_process(&device.avd_name) {
+            // Keep a newly launched emulator marked as running while Android is
+            // still booting and ADB has not registered its serial yet.
+            store.sync_runtime_state(&device.id, true, device.port);
+        } else {
+            store.sync_runtime_state(&device.id, false, 0);
+        }
+    }
+    store.list()
+}
+
 // ── ADB ──
 #[tauri::command]
 fn adb_shell(config: tauri::State<Arc<Mutex<Config>>>, store: tauri::State<Arc<DeviceStore>>, id: String, cmd: String) -> Result<String, String> {
@@ -1391,7 +1422,12 @@ fn main() {
         paths::devices_dir()
     };
 
-    let store = Arc::new(DeviceStore::new(devices_dir));
+    let running_emulators = cfg
+        .sdk_path
+        .as_ref()
+        .map(|path| EmulatorStore::discover_running(&PathBuf::from(path.as_str())))
+        .unwrap_or_default();
+    let store = Arc::new(DeviceStore::new(devices_dir, &running_emulators));
     let existing = store.list();
     let emu_store = Arc::new(EmulatorStore::new(&existing));
     let rec_store = Arc::new(RecordingStore::new());
@@ -1440,6 +1476,7 @@ fn main() {
             start_device,
             stop_device,
             check_device_alive,
+            sync_device_statuses,
             batch_start,
             batch_stop,
             batch_delete,

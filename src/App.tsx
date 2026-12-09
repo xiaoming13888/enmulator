@@ -31,26 +31,23 @@ export default function App() {
     }
   }, []);
 
+  const syncDevices = useCallback(async () => {
+    try {
+      const list = await invoke<Device[]>('sync_device_statuses');
+      setDevices(list);
+    } catch (e) {
+      console.error('Failed to sync device status:', e);
+    }
+  }, []);
+
   useEffect(() => { loadDevices(); }, [loadDevices]);
 
-  // Poll running devices to detect manual emulator closes
+  // Poll every device so externally started emulators are discovered too.
   useEffect(() => {
-    const interval = setInterval(() => {
-      devices.forEach(async (d) => {
-        if (d.status === 'running') {
-          try {
-            const alive = await invoke<boolean>('check_device_alive', { id: d.id });
-            if (!alive) {
-              // Emulator closed externally — sync store status to stopped
-              await invoke('stop_device', { id: d.id }).catch(() => {});
-              await loadDevices();
-            }
-          } catch { /* ignore */ }
-        }
-      });
-    }, 5000);
+    void syncDevices();
+    const interval = setInterval(syncDevices, 5000);
     return () => clearInterval(interval);
-  }, [devices, loadDevices]);
+  }, [syncDevices]);
 
   // Keep selection valid: auto-select first device when selection is empty or stale
   useEffect(() => {
