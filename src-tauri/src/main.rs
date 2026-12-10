@@ -748,6 +748,8 @@ async fn batch_start(
     ids: Vec<String>,
 ) -> Result<BatchResult, String> {
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
+    // Batch start honours the same "默认无界面启动手机" setting as single start.
+    let headless = config.lock().unwrap().default_headless;
     let mut result = BatchResult { success: vec![], failed: vec![] };
 
     for id in &ids {
@@ -766,7 +768,7 @@ async fn batch_start(
             fingerprint::list_profiles(&paths::profiles_dir())
                 .into_iter().find(|p| &p.name == name)
         });
-        match emu_store.start(&sdk_path, &dev.avd_name, false) {
+        match emu_store.start(&sdk_path, &dev.avd_name, headless) {
             Ok(port) => {
                 store.update_port(id, port);
                 store.update_status(id, "running");

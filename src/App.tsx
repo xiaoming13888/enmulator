@@ -12,6 +12,18 @@ interface BatchResult {
   failed: { id: string; error: string }[];
 }
 
+// Mirrors SettingsPanel's Config (src/components/SettingsPanel.tsx).
+interface Config {
+  sdk_path: string | null;
+  devices_dir: string;
+  api_server_port: number;
+  default_headless: boolean;
+  auto_start_api: boolean;
+  default_api_level: number;
+  default_abi: string;
+  default_tag: string;
+}
+
 export default function App() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -21,6 +33,8 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  // Config (default_headless) drives whether Start opens a window.
+  const [config, setConfig] = useState<Config | null>(null);
 
   const loadDevices = useCallback(async () => {
     try {
@@ -41,6 +55,11 @@ export default function App() {
   }, []);
 
   useEffect(() => { loadDevices(); }, [loadDevices]);
+
+  // Load config once so Start honours the "默认无界面启动手机" setting.
+  useEffect(() => {
+    invoke<Config>('get_config').then(setConfig).catch(console.error);
+  }, []);
 
   // Poll every device so externally started emulators are discovered too.
   useEffect(() => {
@@ -70,7 +89,9 @@ export default function App() {
 
   const handleStart = async (id: string) => {
     try {
-      await invoke('start_device', { id, headless: false });
+      // Headless by default (new default_headless=true); fall back to
+      // headless while config is still loading so no window ever flashes.
+      await invoke('start_device', { id, headless: config?.default_headless ?? true });
     } catch (e: any) {
       showError(`启动手机失败：${e?.message ?? String(e)}`);
     }

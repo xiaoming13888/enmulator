@@ -22,7 +22,7 @@ impl Default for Config {
             sdk_path: None,
             devices_dir: "devices".to_string(),
             api_server_port: 8080,
-            default_headless: false,
+            default_headless: true,
             auto_start_api: false,
             default_api_level: 34,
             default_abi: "x86_64".to_string(),

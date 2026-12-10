@@ -47,7 +47,12 @@ impl EmulatorStore {
 
         let mut cmd = sdk::new_command(&emulator);
         cmd.arg("-avd").arg(avd_name).arg("-port").arg(port.to_string());
-        if headless { cmd.arg("-no-window"); }
+        if headless {
+            cmd.arg("-no-window");
+            // No window to show, and no audio device to grab
+            // (avoids the emulator seizing the mic / Bluetooth headset).
+            cmd.arg("-no-audio");
+        }
         cmd.arg("-no-boot-anim");
         cmd.arg("-no-snapshot-save");
         cmd.arg("-no-snapshot-load");
@@ -383,6 +388,69 @@ mod tests {
             .lock()
             .unwrap()
             .remove("enmulator_healthy")
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_passes_no_window_when_headless() {
+        // Regression (beta.124): the GUI Start must open no emulator
+        // window — default_headless is wired through to start().
+        let dir = tmp_dir("start-headless");
+        let args_file = dir.join("args.txt");
+        let sdk = fake_emulator_sdk(
+            &dir,
+            &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
+        );
+        let store = EmulatorStore::new(&[]);
+        let port = store.start(&sdk, "enmulator_headless", true).unwrap();
+        assert!(port >= 5554);
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            args.contains("-no-window"),
+            "headless start must pass -no-window, got: {}",
+            args
+        );
+        assert!(
+            args.contains("-no-audio"),
+            "headless start must pass -no-audio, got: {}",
+            args
+        );
+        let mut child = store
+            .processes
+            .lock()
+            .unwrap()
+            .remove("enmulator_headless")
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_omits_no_window_when_not_headless() {
+        let dir = tmp_dir("start-windowed");
+        let args_file = dir.join("args.txt");
+        let sdk = fake_emulator_sdk(
+            &dir,
+            &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
+        );
+        let store = EmulatorStore::new(&[]);
+        let port = store.start(&sdk, "enmulator_windowed", false).unwrap();
+        assert!(port >= 5554);
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            !args.contains("-no-window"),
+            "windowed start must not pass -no-window, got: {}",
+            args
+        );
+        let mut child = store
+            .processes
+            .lock()
+            .unwrap()
+            .remove("enmulator_windowed")
             .unwrap();
         let _ = child.kill();
         let _ = child.wait();
