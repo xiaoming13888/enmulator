@@ -123,6 +123,31 @@ fn create_device(
     // Auto-derive the API level from the profile when available.
     let api_level = req_api.unwrap_or(api_level);
 
+    // The wizard's download step installs the package for the API the user
+    // picked in step 1, but the create below uses the *profile-derived* API.
+    // If the two differ and the derived image is not installed, avdmanager
+    // fails with a cryptic "Package path is not valid" error even though the
+    // picked image is installed. Fail early with a clear message instead.
+    // (The image directory's package.xml is what avdmanager's package
+    // lookup reads; without it the package is not registered.)
+    let image_dir = sdk_path
+        .join("system-images")
+        .join(format!("android-{}", api_level))
+        .join(&tag)
+        .join(&abi);
+    if !image_dir.join("package.xml").exists() {
+        if let Some(ref fp_name) = fingerprint_profile {
+            return Err(format!(
+                "所选手机配置“{}”要求 API {}，但系统镜像 system-images;android-{};{};{} 未安装。请更换手机配置，或先安装该镜像。",
+                fp_name, api_level, api_level, tag, abi
+            ));
+        }
+        return Err(format!(
+            "系统镜像 system-images;android-{};{};{} 未安装，请先安装该镜像。",
+            api_level, tag, abi
+        ));
+    }
+
     let device_id = avd_manager::sanitize_id(&name);
     if device_id.is_empty() {
         return Err("Device name must contain at least one alphanumeric character".into());
@@ -390,8 +415,10 @@ fn list_profiles() -> Vec<FingerprintProfile> {
 }
 
 #[tauri::command]
-fn create_profile(profile: FingerprintProfile) -> Result<FingerprintProfile, String> {
+fn create_profile(mut profile: FingerprintProfile) -> Result<FingerprintProfile, String> {
     fingerprint::save_profile(&paths::profiles_dir(), &profile);
+    // Derive the API level for the returned profile (not stored in the file).
+    profile.api_level = fingerprint::api_level(&profile);
     Ok(profile)
 }
 

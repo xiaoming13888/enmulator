@@ -19,6 +19,9 @@ interface FingerprintProfile {
   dpi: number;
   resolution_w: number;
   resolution_h: number;
+  // Android API level derived from the fingerprint's release
+  // (e.g. release "14" → 34). Set by the backend when listing profiles.
+  api_level?: number;
   // Identity / SIM — optional, filled in by the user or left empty
   imei?: string;
   imei2?: string;
@@ -195,6 +198,20 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
       (img) => img.api_level === apiLevel && img.abi === newAbi
     );
     setTag(matching.length > 0 ? matching[0].tag : '');
+  };
+
+  // Selecting a phone config also selects its Android version: the backend
+  // overrides the image API from the profile's fingerprint when creating.
+  // If the step-1 dropdowns stayed on the old API, the download step would
+  // install one package while the create step asks avdmanager for another —
+  // and create fails with "Package path is not valid" even though the
+  // picked image is installed. Syncing here keeps both steps on the same API.
+  const handleProfileSelect = (p: FingerprintProfile) => {
+    setSelectedProfile(p.name);
+    setShowNewProfileForm(false);
+    if (p.api_level != null) {
+      handleApiChange(p.api_level);
+    }
   };
 
   const handleNewProfileChange = (field: keyof FingerprintProfile, value: string | number) => {
@@ -388,7 +405,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                   <div
                     key={p.name}
                     className={`profile-card ${selectedProfile === p.name ? 'profile-card-selected' : ''}`}
-                    onClick={() => { setSelectedProfile(p.name); setShowNewProfileForm(false); }}
+                    onClick={() => handleProfileSelect(p)}
                   >
                     <div className="profile-card-main">
                       <span className="profile-card-name">{p.name}</span>
@@ -424,6 +441,9 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                   <span>设备：{selectedProfileObj.device}</span>
                   <span>DPI：{selectedProfileObj.dpi}</span>
                   <span>分辨率：{selectedProfileObj.resolution_w}×{selectedProfileObj.resolution_h}</span>
+                  {selectedProfileObj.api_level != null && (
+                    <span>系统版本：API {selectedProfileObj.api_level}（创建将使用该 API 的镜像）</span>
+                  )}
                 </div>
                 <div className="profile-fp">指纹：{selectedProfileObj.fingerprint}</div>
               </div>

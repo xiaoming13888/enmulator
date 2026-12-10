@@ -32,6 +32,14 @@ pub struct FingerprintProfile {
     pub sim_country: String,
     #[serde(default)]
     pub sim_serial: String,
+    /// Android API level derived from the fingerprint's release
+    /// (e.g. release "14" → 34). Computed on load, not stored in the
+    /// profile JSON file. The wizard uses it to keep the system-image
+    /// API in step 1 in sync with the profile: the backend overrides
+    /// the image API from the profile when creating, so the download
+    /// step must install the same package the create step will use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_level: Option<u8>,
 }
 
 pub fn list_profiles(profiles_dir: &PathBuf) -> Vec<FingerprintProfile> {
@@ -43,7 +51,10 @@ pub fn list_profiles(profiles_dir: &PathBuf) -> Vec<FingerprintProfile> {
                 if let Ok(content) = fs::read_to_string(&path) {
                     // Strip UTF-8 BOM — Windows tools (PowerShell Out-File, some editors) add it.
                     let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-                    if let Ok(p) = serde_json::from_str::<FingerprintProfile>(content) {
+                    if let Ok(mut p) = serde_json::from_str::<FingerprintProfile>(content) {
+                        // Derive the API level so the wizard can keep the
+                        // system-image API in sync with the profile.
+                        p.api_level = api_level(&p);
                         profiles.push(p);
                     }
                 }
@@ -317,5 +328,61 @@ pub fn apply_to_device(
             persist_note,
             failed.join("; ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_profile(release: &str) -> FingerprintProfile {
+        FingerprintProfile {
+            name: "Test Phone".to_string(),
+            brand: "test".to_string(),
+            model: "T1".to_string(),
+            manufacturer: "test".to_string(),
+            device: "t1".to_string(),
+            fingerprint: format!("test/t1/t1:{}//T1:user/release-keys", release),
+            dpi: 420,
+            resolution_w: 1080,
+            resolution_h: 2400,
+            imei: String::new(),
+            imei2: String::new(),
+            meid: String::new(),
+            phone_number: String::new(),
+            sim_operator: String::new(),
+            sim_operator_name: String::new(),
+            sim_country: String::new(),
+            sim_serial: String::new(),
+            api_level: None,
+        }
+    }
+
+    #[test]
+    fn api_level_maps_fingerprint_release() {
+        assert_eq!(api_level(&test_profile("14")), Some(34));
+        assert_eq!(api_level(&test_profile("15")), Some(35));
+        assert_eq!(api_level(&test_profile("13")), Some(33));
+        assert_eq!(api_level(&test_profile("99")), None);
+    }
+
+    #[test]
+    fn list_profiles_derives_api_level() {
+        // Regression test for the "Package path is not valid" create failure:
+        // the wizard needs the profile's API level to keep the step-1 image
+        // dropdowns in sync with the API the backend will use at create time.
+        let dir = std::env::temp_dir().join("enmulator_test_profiles_api_level");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profile = test_profile("14");
+        let json = serde_json::to_string(&profile).unwrap();
+        fs::write(dir.join("test_phone.json"), json).unwrap();
+
+        let profiles = list_profiles(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Test Phone");
+        assert_eq!(profiles[0].api_level, Some(34));
     }
 }
