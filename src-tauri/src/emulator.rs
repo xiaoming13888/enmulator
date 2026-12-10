@@ -1,8 +1,16 @@
 use crate::sdk;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Child;
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// How long to watch a freshly spawned emulator before declaring it alive.
+/// A wrong-ABI emulator panics and exits within milliseconds, so 1s is
+/// ample to catch an immediate failure while adding no perceptible delay
+/// to a healthy start.
+const START_GRACE: Duration = Duration::from_secs(1);
 
 pub struct EmulatorStore {
     pub processes: Mutex<HashMap<String, Child>>,
@@ -53,7 +61,72 @@ impl EmulatorStore {
             cmd.arg("-accel").arg("on");
         }
 
-        let child = cmd.spawn().map_err(|e| format!("Failed to start: {}", e))?;
+        // Pipe stderr so an immediate failure (e.g. the QEMU PANIC when an
+        // arm64 AVD is started on an x86_64 host) can be surfaced instead
+        // of swallowed. Previously stdio was inherited and the exit status
+        // was never checked, so clicking Start on such an AVD looked like
+        // nothing happened at all.
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to start: {}", e))?;
+
+        // Grace period: if the child has already exited, it failed to boot
+        // — return its stderr as the error instead of marking it "running".
+        let deadline = std::time::Instant::now() + START_GRACE;
+        let mut exited = None;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exited = Some(status);
+                    break;
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(format!("Failed to start: {}", e)),
+            }
+        }
+        if let Some(status) = exited {
+            let mut detail = String::new();
+            if let Some(mut err_pipe) = child.stderr.take() {
+                let _ = err_pipe.read_to_string(&mut detail);
+            }
+            let detail = detail.trim();
+            if detail.is_empty() {
+                return Err(format!(
+                    "模拟器启动后立即退出（退出码：{}），未输出错误信息。请检查系统镜像的 ABI 是否与本机架构匹配。",
+                    status
+                ));
+            }
+            // Keep the message readable: the emulator can dump pages of
+            // output, the decisive lines are usually at the end.
+            const MAX_ERR_CHARS: usize = 2000;
+            let shown: String = if detail.chars().count() > MAX_ERR_CHARS {
+                detail.chars().skip(detail.chars().count() - MAX_ERR_CHARS).collect()
+            } else {
+                detail.to_string()
+            };
+            return Err(format!("模拟器启动失败：{}", shown));
+        }
+
+        // Still alive past the grace period: drain stderr on a background
+        // thread so a full pipe can never block the emulator later. (The
+        // read end must not simply be dropped — the child would get EPIPE
+        // on its next stderr write.)
+        if let Some(mut err_pipe) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match err_pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+            });
+        }
+
         self.processes.lock().unwrap().insert(avd_name.to_string(), child);
         Ok(port)
     }
@@ -251,5 +324,68 @@ mod tests {
         assert!(!store.processes.lock().unwrap().contains_key("dead-avd"));
         // Unknown AVD is not live.
         assert!(!store.has_live_process("no-such-avd"));
+    }
+
+    /// Build a fake SDK whose `emulator/emulator` binary runs `body`:
+    /// a shell script written into the fake emulator executable.
+    fn fake_emulator_sdk(dir: &PathBuf, body: &str) -> PathBuf {
+        let emu_dir = dir.join("emulator");
+        std::fs::create_dir_all(&emu_dir).unwrap();
+        let emu = emu_dir.join("emulator");
+        let mut f = std::fs::File::create(&emu).unwrap();
+        writeln!(f, "#!/bin/sh").unwrap();
+        writeln!(f, "{}", body).unwrap();
+        drop(f);
+        std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir.clone()
+    }
+
+    #[test]
+    fn start_returns_stderr_when_emulator_exits_immediately() {
+        // Reproduces the Gamma_Instance failure: a wrong-ABI emulator
+        // panics on stderr and exits at once. start() must surface the
+        // message instead of reporting success.
+        let dir = tmp_dir("start-panic");
+        let sdk = fake_emulator_sdk(
+            &dir,
+            "echo \"PANIC: Avd's CPU Architecture 'arm64' is not supported by the QEMU2 emulator on x86_64 host\" >&2; exit 1",
+        );
+        let store = EmulatorStore::new(&[]);
+        let err = store.start(&sdk, "enmulator_gamma_instance", false).unwrap_err();
+        assert!(err.contains("PANIC"), "stderr is surfaced: {}", err);
+        assert!(err.contains("arm64"), "stderr names the bad ABI: {}", err);
+        assert!(!store.processes.lock().unwrap().contains_key("enmulator_gamma_instance"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_returns_error_without_stderr_when_child_exits_silently() {
+        let dir = tmp_dir("start-silent-exit");
+        let sdk = fake_emulator_sdk(&dir, "exit 3");
+        let store = EmulatorStore::new(&[]);
+        let err = store.start(&sdk, "enmulator_silent", false).unwrap_err();
+        assert!(err.contains("立即退出"), "silent early exit is still an error: {}", err);
+        assert!(!store.processes.lock().unwrap().contains_key("enmulator_silent"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_succeeds_when_emulator_survives_grace_period() {
+        let dir = tmp_dir("start-ok");
+        let sdk = fake_emulator_sdk(&dir, "sleep 30");
+        let store = EmulatorStore::new(&[]);
+        let port = store.start(&sdk, "enmulator_healthy", false).unwrap();
+        assert!(port >= 5554);
+        assert!(store.has_live_process("enmulator_healthy"));
+        // Clean up the sleeper.
+        let mut child = store
+            .processes
+            .lock()
+            .unwrap()
+            .remove("enmulator_healthy")
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

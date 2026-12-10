@@ -340,7 +340,7 @@ export default function App() {
                 <div className="panel-section-title">设备身份</div>
                 <DeviceIdentityPanel
                   device_id={selectedDevice.id}
-                  device_status={selectedDevice.status === 'running' ? '运行中' : '已停止'}
+                  device_status={selectedDevice.status}
                   current_profile={selectedDevice.fingerprint_profile ?? undefined}
                 />
               </div>

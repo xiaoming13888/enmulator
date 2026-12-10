@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { filterHostAbis, pickPreferredAbi } from '../utils/hostAbi';
 
 interface SystemImage {
   api_level: number;
@@ -76,6 +77,9 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
   const [apiLevel, setApiLevel] = useState<number | null>(null);
   const [abi, setAbi] = useState('');
   const [tag, setTag] = useState('');
+  // Host CPU arch ("x86_64" / "aarch64") from the backend; the wizard only
+  // offers — and defaults to — ABIs the local emulator can actually run.
+  const [hostArch, setHostArch] = useState('');
   const [hardwareKeyboard, setHardwareKeyboard] = useState(true);
 
   // ── UI state ──
@@ -116,13 +120,23 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
     Promise.all([
       invoke<SystemImage[]>('list_available_images_cmd'),
       invoke<FingerprintProfile[]>('list_profiles').catch(() => [] as FingerprintProfile[]),
+      invoke<string>('get_host_arch').catch(() => ''),
     ])
-      .then(([imgs, fpProfiles]) => {
+      .then(([imgs, fpProfiles, arch]) => {
         setImages(imgs);
         setProfiles(fpProfiles || []);
+        setHostArch(arch);
         if (imgs.length > 0) {
-          // Prefer google_apis + x86_64, highest API first
-          const preferred = imgs.find(i => i.tag === 'google_apis' && i.abi === 'x86_64')
+          // Prefer a host-runnable ABI (x86_64 on an x86_64 PC) with the
+          // google_apis variant, highest API first. Blindly taking the
+          // first image would pick arm64-v8a whenever both ABIs are
+          // installed — an AVD that panics the moment it is started.
+          const preferredAbi = pickPreferredAbi(
+            [...new Set(imgs.map((i) => i.abi))],
+            arch,
+          );
+          const preferred = imgs.find(i => i.tag === 'google_apis' && i.abi === preferredAbi)
+            || imgs.find(i => i.abi === preferredAbi)
             || imgs.find(i => i.tag === 'google_apis')
             || imgs.find(i => i.abi === 'x86_64')
             || imgs[0];
@@ -147,14 +161,18 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
     const list = [...new Set(
       images.filter((img) => img.api_level === apiLevel).map((img) => img.abi)
     )];
+    // Only offer ABIs the host emulator can run (x86_64 on an x86_64 PC);
+    // an arm64 entry would create an AVD that panics at start. Falls back
+    // to the full list when nothing matches (backend rejects it at create).
+    const runnable = filterHostAbis(list, hostArch);
     // x86_64 first
-    list.sort((a, b) => {
+    runnable.sort((a, b) => {
       if (a === 'x86_64') return -1;
       if (b === 'x86_64') return 1;
       return a.localeCompare(b);
     });
-    return list;
-  }, [images, apiLevel]);
+    return runnable;
+  }, [images, apiLevel, hostArch]);
 
   const tags = useMemo(() => {
     if (apiLevel === null || !abi) return [];
@@ -183,9 +201,17 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
     setApiLevel(level);
     const matching = images.filter((img) => img.api_level === level);
     if (matching.length > 0) {
-      setAbi(matching[0].abi);
-      const tagMatches = matching.filter((img) => img.abi === matching[0].abi);
-      setTag(tagMatches.length > 0 ? tagMatches[0].tag : '');
+      // Prefer an ABI the host emulator can run instead of taking the
+      // first image in list order: with both ABIs installed the list
+      // starts with arm64-v8a alphabetically, and an arm64 AVD on an
+      // x86_64 PC panics the moment it is started (Gamma_Instance).
+      const abiList = [...new Set(matching.map((img) => img.abi))];
+      const preferredAbi = pickPreferredAbi(abiList, hostArch);
+      setAbi(preferredAbi);
+      const tagMatches = matching.filter((img) => img.abi === preferredAbi);
+      const preferredTag = tagMatches.find((img) => img.tag === 'google_apis')?.tag
+        ?? (tagMatches.length > 0 ? tagMatches[0].tag : '');
+      setTag(preferredTag);
     } else {
       setAbi('');
       setTag('');

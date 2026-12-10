@@ -52,6 +52,15 @@ fn wait_for_boot(adb: &std::path::Path, serial: &str) -> bool {
 }
 
 // ── SDK ──
+/// Host CPU architecture the app is running on ("x86_64" / "aarch64" / ...).
+/// The create wizard uses it to prefer — and offer — only system-image ABIs
+/// the local emulator can actually run, instead of defaulting to whatever
+/// sorts first alphabetically (arm64-v8a on an x86_64 PC).
+#[tauri::command]
+fn get_host_arch() -> String {
+    std::env::consts::ARCH.to_string()
+}
+
 #[tauri::command]
 fn detect_sdk_cmd(config: tauri::State<Arc<Mutex<Config>>>) -> Result<String, String> {
     if let Some(ref path) = config.lock().unwrap().sdk_path {
@@ -1493,6 +1502,7 @@ fn main() {
         .manage(api_state)
         .manage(proxy_store)
         .invoke_handler(tauri::generate_handler![
+            get_host_arch,
             detect_sdk_cmd,
             list_available_images_cmd,
             install_system_image_cmd,

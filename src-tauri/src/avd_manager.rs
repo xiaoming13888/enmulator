@@ -80,6 +80,44 @@ pub fn register_avd_at_path(avd_name: &str, avd_dir: &PathBuf) -> Result<(), Str
 /// We override resolution/DPI via config.ini afterward, so any modern device works.
 const FALLBACK_DEVICE_IDS: &[&str] = &["pixel_6_pro", "pixel_6", "pixel_5", "pixel_4", "pixel", "Nexus_5X", "Nexus_5"];
 
+/// ABIs the Android emulator can actually run on this host machine.
+/// The emulator cannot run an arm64 system image on an x86_64 host (QEMU
+/// panics immediately: "Avd's CPU Architecture 'arm64' is not supported by
+/// the QEMU2 emulator on x86_64 host"), and an x86_64 image does not run on
+/// ARM hosts either. Unknown hosts return an empty list = no restriction.
+pub fn host_compatible_abis() -> &'static [&'static str] {
+    match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "x86"],
+        "aarch64" => &["arm64-v8a", "armeabi-v7a"],
+        "arm" => &["armeabi-v7a", "arm64-v8a"],
+        _ => &[],
+    }
+}
+
+/// Fail early with a clear Chinese message when the chosen system-image ABI
+/// cannot run on this host. Called at the top of `create_avd` so both the
+/// Tauri command and the REST endpoint reject an unrunnable AVD before
+/// avdmanager is invoked (previously such an AVD was created fine and only
+/// failed silently at start time).
+pub fn check_abi_host_compatible(abi: &str) -> Result<(), String> {
+    let allowed = host_compatible_abis();
+    if allowed.is_empty() || allowed.contains(&abi) {
+        return Ok(());
+    }
+    let os_name = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => "Linux",
+    };
+    Err(format!(
+        "{} 镜像不能在 {} {} 电脑上运行，请选择 {} 镜像。",
+        abi,
+        os_name,
+        std::env::consts::ARCH,
+        allowed[0]
+    ))
+}
+
 /// Pick a usable device ID from avdmanager. Returns the first match or a fallback.
 fn pick_device_id(sdk_path: &PathBuf) -> String {
     if let Ok(defs) = list_device_definitions(sdk_path) {
@@ -110,6 +148,10 @@ pub fn create_avd(
     hardware_keyboard: bool,
     devices_dir: &PathBuf,
 ) -> Result<Device, String> {
+    // Reject an ABI the host emulator cannot run before doing any work:
+    // an arm64 AVD created on an x86_64 PC would panic at start time.
+    check_abi_host_compatible(abi)?;
+
     let avd_name = format!("enmulator_{}", device_id);
     let avd_path = devices_dir.join(device_id);
     let avdmanager = sdk::get_avdmanager_path(sdk_path);
@@ -260,4 +302,62 @@ pub fn list_device_definitions(sdk_path: &PathBuf) -> Result<Vec<String>, String
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_abi_check_accepts_host_abi_and_rejects_arm_on_x86_64() {
+        // This test runs on the build host; on x86_64 the emulator can only
+        // run x86 images, on ARM only arm images. Assert both directions
+        // relative to the actual host arch instead of hardcoding one.
+        match std::env::consts::ARCH {
+            "x86_64" => {
+                assert!(check_abi_host_compatible("x86_64").is_ok());
+                assert!(check_abi_host_compatible("x86").is_ok());
+                let err = check_abi_host_compatible("arm64-v8a").unwrap_err();
+                assert!(err.contains("arm64-v8a"), "error names the bad ABI: {}", err);
+                assert!(err.contains("不能在"), "error is a clear Chinese message: {}", err);
+                assert!(err.contains("x86_64"), "error points at a runnable ABI: {}", err);
+            }
+            "aarch64" | "arm" => {
+                assert!(check_abi_host_compatible("arm64-v8a").is_ok());
+                let err = check_abi_host_compatible("x86_64").unwrap_err();
+                assert!(err.contains("x86_64"), "error names the bad ABI: {}", err);
+                assert!(err.contains("不能在"), "error is a clear Chinese message: {}", err);
+            }
+            _ => {
+                // Unknown host arch: no restriction.
+                assert!(check_abi_host_compatible("arm64-v8a").is_ok());
+                assert!(check_abi_host_compatible("x86_64").is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn create_avd_rejects_unrunnable_abi_before_touching_avdmanager() {
+        // A fake SDK dir with no tools at all: if the ABI check were not
+        // first, create_avd would fail much later inside avdmanager.
+        let dir = std::env::temp_dir().join("enmulator-fix123-create-avd");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let devices_dir = dir.join("devices");
+        std::fs::create_dir_all(&devices_dir).unwrap();
+        let bad_abi = if std::env::consts::ARCH == "x86_64" {
+            "arm64-v8a"
+        } else {
+            "x86_64"
+        };
+        let err = create_avd(
+            &dir, "gamma_instance", "Gamma_Instance", 34, bad_abi,
+            "google_apis_playstore", None, None, None, None, false, &devices_dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("不能在"), "create_avd fails early with Chinese message: {}", err);
+        // No AVD directory must have been created.
+        assert!(!devices_dir.join("gamma_instance").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
