@@ -90,13 +90,13 @@ export default function QuickActions({
       <div className="quick-actions">
 
         {/* GPS */}
-        <button className={btnClass('gps')} onClick={() => setGpsOpen(true)} title="Mock GPS location">
+        <button className={btnClass('gps')} onClick={() => setGpsOpen(true)} title="模拟 GPS 位置">
           <span className="qa-btn-icon">📍</span> GPS
         </button>
 
         {/* File Explorer */}
-        <button className="qa-btn" onClick={onOpenFiles} title="File Explorer">
-          <span className="qa-btn-icon">📁</span> Files
+        <button className="qa-btn" onClick={onOpenFiles} title="文件管理器">
+          <span className="qa-btn-icon">📁</span> 文件
         </button>
 
         {/* Root (adb root) */}
@@ -109,11 +109,11 @@ export default function QuickActions({
               mark('root', ok ? 'done' : 'error');
             }}
             title={rootEnabled
-              ? 'Unroot (adb unroot) — removes root from ADB daemon'
-              : 'Root via adb root — requires google_apis (non-Play Store) image'}
+              ? '取消 Root（adb unroot）— 从 ADB 守护进程移除 Root'
+              : '通过 adb root 获取 Root — 需要 google_apis（非 Play 商店）镜像'}
           >
             <span className="qa-btn-icon">{rootEnabled ? '🔓' : '🔒'}</span>
-            {rootEnabled ? 'Unroot' : 'ADB Root'}
+            {rootEnabled ? '取消 Root' : 'ADB Root'}
           </button>
         )}
 
@@ -127,11 +127,11 @@ export default function QuickActions({
               mark('writable', ok ? 'done' : 'error');
             }}
             title={writableSystem
-              ? 'Switch system disk back to read-only'
-              : 'Make /system writable (adb root + adb remount). Runtime only — resets on reboot.'}
+              ? '将系统盘切回只读'
+              : '使 /system 可写（adb root + adb remount），仅本次运行有效，重启后恢复。'}
           >
             <span className="qa-btn-icon">{writableSystem ? '💾' : '🔐'}</span>
-            {writableSystem ? 'System RW' : 'System RO'}
+            {writableSystem ? '系统可写' : '系统只读'}
           </button>
         )}
 
@@ -139,7 +139,7 @@ export default function QuickActions({
         <button
           className={btnClass('magisk')}
           onClick={handleMagiskRoot}
-          title="Root system image with Magisk (rootAVD). Device must be stopped. One-time operation per system image."
+          title="用 Magisk（rootAVD）给系统镜像 Root。手机须处于停止状态，每个系统镜像只需操作一次。"
         >
           <span className="qa-btn-icon">🧲</span> Magisk Root
         </button>
@@ -148,36 +148,36 @@ export default function QuickActions({
         <button
           className={btnClass('magisk_apk')}
           onClick={() => act('magisk_apk', 'install_magisk_apk')}
-          title="Install Magisk Manager APK on the running device (after Magisk Root)"
+          title="在运行中的手机上安装 Magisk 管理器 APK（Magisk Root 之后）"
         >
-          <span className="qa-btn-icon">📦</span> Install Magisk App
+          <span className="qa-btn-icon">📦</span> 安装 Magisk 应用
         </button>
 
         {/* Hide Root (Magisk DenyList) */}
         <button
           className={btnClass('hide_root')}
           onClick={() => act('hide_root', 'hide_root', { packages: [] })}
-          title="Hide Magisk root from Google Play Services, Play Store & GSF (Magisk DenyList)"
+          title="对 Google Play 服务、Play 商店和 GSF 隐藏 Magisk Root（Magisk DenyList）"
         >
-          <span className="qa-btn-icon">🕶️</span> Hide Root
+          <span className="qa-btn-icon">🕶️</span> 隐藏 Root
         </button>
 
         {/* Screenshot */}
         <button
           className={btnClass('screenshot')}
           onClick={() => act('screenshot', 'take_screenshot')}
-          title="Capture a screenshot of the running device (saved to temp dir)"
+          title="截取运行中手机的屏幕截图（保存到临时目录）"
         >
-          <span className="qa-btn-icon">📸</span> Screenshot
+          <span className="qa-btn-icon">📸</span> 截图
         </button>
 
         {/* Emulator Detection Bypass */}
         <button
           className={btnClass('bypass')}
           onClick={() => act('bypass', 'bypass_detection')}
-          title="Set build props to look like a production device"
+          title="设置构建属性，使其看起来像量产设备"
         >
-          <span className="qa-btn-icon">🛡️</span> Bypass Detection
+          <span className="qa-btn-icon">🛡️</span> 绕过检测
         </button>
 
       </div>
@@ -185,9 +185,9 @@ export default function QuickActions({
       {/* ADB Connection Info */}
       {adbSerial && (
         <div className="adb-info">
-          <span className="adb-info-label">ADB Serial</span>
+          <span className="adb-info-label">ADB 序列号</span>
           <code className="adb-info-serial">{adbSerial}</code>
-          <span className="adb-info-hint">→ use with <code>adb -s {adbSerial} shell</code></span>
+          <span className="adb-info-hint">→ 配合使用 <code>adb -s {adbSerial} shell</code></span>
         </div>
       )}
 
@@ -219,15 +219,15 @@ export default function QuickActions({
       {gpsOpen && (
         <div className="modal-overlay" onClick={() => setGpsOpen(false)}>
           <div className="modal" onClick={e => e.stopPropagation()} style={{ minWidth: 320 }}>
-            <h2>Set GPS Location</h2>
-            <label>Latitude</label>
+            <h2>设置 GPS 位置</h2>
+            <label>纬度</label>
             <input type="text" value={gpsLat} onChange={e => setGpsLat(e.target.value)} placeholder="41.0082" />
-            <label>Longitude</label>
+            <label>经度</label>
             <input type="text" value={gpsLon} onChange={e => setGpsLon(e.target.value)} placeholder="28.9784" />
             <div className="modal-actions" style={{ marginTop: 16 }}>
-              <button className="btn-secondary" onClick={() => setGpsOpen(false)}>Cancel</button>
+              <button className="btn-secondary" onClick={() => setGpsOpen(false)}>取消</button>
               <button className="btn-primary" onClick={handleGps} disabled={states['gps'] === 'loading'}>
-                {states['gps'] === 'loading' ? 'Setting...' : 'Set Location'}
+                {states['gps'] === 'loading' ? '设置中…' : '设置位置'}
               </button>
             </div>
           </div>

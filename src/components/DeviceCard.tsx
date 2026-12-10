@@ -119,12 +119,12 @@ export default function DeviceCard({
             {device.display_name}
           </div>
           <div className="device-meta">
-            {device.fingerprint_profile || device.profile || 'custom'} · {(() => {
+            {device.fingerprint_profile || device.profile || '自定义'} · {(() => {
               const v: Record<number, string> = {35:'15',34:'14',33:'13',32:'12L',31:'12',30:'11',29:'10',28:'9'};
               const ver = v[device.api_level];
               return ver ? `Android ${ver}` : `API ${device.api_level}`;
             })()}
-            {dragOver && <span className="drop-hint"> — Drop APK to install</span>}
+            {dragOver && <span className="drop-hint"> — 松开以安装 APK</span>}
           </div>
         </div>
       </div>
@@ -135,7 +135,7 @@ export default function DeviceCard({
           <button
             className="device-action-btn stop-btn"
             onClick={(e) => { e.stopPropagation(); onStop(device.id); }}
-            title="Stop"
+            title="停止"
           >
             ⏹
           </button>
@@ -143,7 +143,7 @@ export default function DeviceCard({
           <button
             className="device-action-btn start-btn"
             onClick={(e) => { e.stopPropagation(); onStart(device.id); }}
-            title="Start"
+            title="启动"
           >
             ▶
           </button>
@@ -151,14 +151,14 @@ export default function DeviceCard({
         <button
           className="device-action-btn"
           onClick={(e) => { e.stopPropagation(); onClone(device.id); }}
-          title="Clone"
+          title="克隆"
         >
           ⧉
         </button>
         <button
           className="device-action-btn delete-btn"
           onClick={(e) => { e.stopPropagation(); onDelete(device.id); }}
-          title="Delete"
+          title="删除"
         >
           🗑
         </button>

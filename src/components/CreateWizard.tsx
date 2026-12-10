@@ -36,7 +36,7 @@ interface CreateWizardProps {
   onCreated: () => void;
 }
 
-const STEPS = ['Device Profile', 'System Image'];
+const STEPS = ['手机配置', '系统镜像'];
 
 export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizardProps) {
   // ── Step tracking ──
@@ -203,7 +203,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
 
   const handleSaveNewProfile = async () => {
     if (!newProfile.name.trim() || !newProfile.brand.trim() || !newProfile.model.trim()) {
-      setError('Profile name, brand, and model are required');
+      setError('配置名称、品牌和型号为必填项');
       return;
     }
     setError('');
@@ -252,11 +252,11 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
   // ── Final create ──
   const handleCreate = async () => {
     if (!name.trim()) {
-      setError('Device name is required');
+      setError('手机名称为必填项');
       return;
     }
     if (apiLevel === null || !abi || !tag) {
-      setError('Please select a complete system image (API, ABI, and variant)');
+      setError('请选择完整的系统镜像（API、ABI 和变体）');
       return;
     }
     setError('');
@@ -282,17 +282,17 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
 
     // Install system image
     setInstalling(true);
-    setStatusMsg(`Downloading system image: ${pkg}...`);
+    setStatusMsg(`正在下载系统镜像：${pkg}…`);
     try {
       await invoke('install_system_image_cmd', { package: pkg });
-      setStatusMsg('System image ready.');
+      setStatusMsg('系统镜像已就绪。');
       setDownloadPercent(100);
     } catch (e: any) {
       setInstalling(false);
       // Clean up listener on error
       unlisten();
       unlistenRef.current = null;
-      setError(`Failed to download system image: ${e?.message ?? String(e)}`);
+      setError(`下载系统镜像失败：${e?.message ?? String(e)}`);
       return;
     }
     // Clean up listener after success
@@ -302,7 +302,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
 
     // Create AVD with fingerprint profile (resolution/DPI set from profile)
     setCreating(true);
-    setStatusMsg('Creating device...');
+    setStatusMsg('正在创建手机…');
     try {
       await invoke('create_device', {
         name: name.trim(),
@@ -344,7 +344,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
   return (
     <div className="modal-overlay" onClick={overlayClick}>
       <div className="modal" style={{ width: '520px' }}>
-        <h2>New Device</h2>
+        <h2>新建手机</h2>
 
         {/* ── Step Indicators ── */}
         <div className="wizard-steps">
@@ -362,24 +362,24 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
 
         {loading && (
           <p className="status-msg">
-            <span className="status-spinner" /> Loading...
+            <span className="status-spinner" /> 加载中…
           </p>
         )}
 
         {/* ═══════════════ STEP 0: Device Name + Fingerprint Profile ═══════════════ */}
         {step === 0 && (
           <div className="wizard-step-body">
-            <label>Device Name</label>
+            <label>手机名称</label>
             <input
               type="text"
-              placeholder="My Device"
+              placeholder="我的手机"
               value={name}
               onChange={(e) => setName(e.target.value)}
               autoFocus
               disabled={busy}
             />
 
-            <label>Device Profile (sets resolution &amp; DPI)</label>
+            <label>手机配置（决定分辨率与 DPI）</label>
 
             {/* Existing profiles list */}
             {profiles.length > 0 ? (
@@ -401,7 +401,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                       <button
                         className="btn-ghost profile-delete-btn"
                         onClick={(e) => { e.stopPropagation(); handleDeleteProfile(p.name); }}
-                        title="Delete profile"
+                        title="删除配置"
                       >
                         ✕
                       </button>
@@ -410,7 +410,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                 ))}
               </div>
             ) : (
-              <div className="image-desc">No device profiles yet. Create one below.</div>
+              <div className="image-desc">暂无手机配置，请在下方新建。</div>
             )}
 
             {/* Selected profile details */}
@@ -418,14 +418,14 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
               <div className="image-desc profile-details">
                 <strong>{selectedProfileObj.name}</strong>
                 <div className="profile-details-grid">
-                  <span>Brand: {selectedProfileObj.brand}</span>
-                  <span>Model: {selectedProfileObj.model}</span>
-                  <span>Manufacturer: {selectedProfileObj.manufacturer}</span>
-                  <span>Device: {selectedProfileObj.device}</span>
-                  <span>DPI: {selectedProfileObj.dpi}</span>
-                  <span>Resolution: {selectedProfileObj.resolution_w}×{selectedProfileObj.resolution_h}</span>
+                  <span>品牌：{selectedProfileObj.brand}</span>
+                  <span>型号：{selectedProfileObj.model}</span>
+                  <span>厂商：{selectedProfileObj.manufacturer}</span>
+                  <span>设备：{selectedProfileObj.device}</span>
+                  <span>DPI：{selectedProfileObj.dpi}</span>
+                  <span>分辨率：{selectedProfileObj.resolution_w}×{selectedProfileObj.resolution_h}</span>
                 </div>
-                <div className="profile-fp">Fingerprint: {selectedProfileObj.fingerprint}</div>
+                <div className="profile-fp">指纹：{selectedProfileObj.fingerprint}</div>
               </div>
             )}
 
@@ -437,23 +437,23 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                 onClick={() => setShowNewProfileForm(true)}
                 disabled={busy}
               >
-                + Create New Profile
+                + 新建配置
               </button>
             ) : (
               <div className="new-profile-form">
                 <h4 style={{ marginBottom: '12px', fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  New Device Profile
+                  新建手机配置
                 </h4>
-                <label>Profile Name</label>
+                <label>配置名称</label>
                 <input
                   type="text"
-                  placeholder="e.g. Galaxy S24"
+                  placeholder="例如 Galaxy S24"
                   value={newProfile.name}
                   onChange={(e) => handleNewProfileChange('name', e.target.value)}
                 />
                 <div className="profile-form-row">
                   <div>
-                    <label>Brand</label>
+                    <label>品牌</label>
                     <input
                       type="text"
                       placeholder="samsung"
@@ -462,7 +462,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                     />
                   </div>
                   <div>
-                    <label>Model</label>
+                    <label>型号</label>
                     <input
                       type="text"
                       placeholder="SM-S928B"
@@ -473,7 +473,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                 </div>
                 <div className="profile-form-row">
                   <div>
-                    <label>Manufacturer</label>
+                    <label>厂商</label>
                     <input
                       type="text"
                       placeholder="samsung"
@@ -482,7 +482,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                     />
                   </div>
                   <div>
-                    <label>Device Code</label>
+                    <label>设备代号</label>
                     <input
                       type="text"
                       placeholder="e3q"
@@ -491,7 +491,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                     />
                   </div>
                 </div>
-                <label>Fingerprint</label>
+                <label>指纹</label>
                 <input
                   type="text"
                   placeholder="samsung/e3qxxx/e3q:14/UP1A..."
@@ -508,7 +508,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                     />
                   </div>
                   <div>
-                    <label>Resolution (W×H)</label>
+                    <label>分辨率（宽×高）</label>
                     <div style={{ display: 'flex', gap: '6px' }}>
                       <input
                         type="number"
@@ -530,7 +530,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                 </div>
                 <div style={{ display: 'flex', gap: '8px', marginTop: '12px' }}>
                   <button className="btn-primary" onClick={handleSaveNewProfile} disabled={busy}>
-                    Save Profile
+                    保存配置
                   </button>
                   <button className="btn-secondary" onClick={() => setShowNewProfileForm(false)}>
                     Cancel
@@ -544,37 +544,37 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
         {/* ═══════════════ STEP 1: System Image ═══════════════ */}
         {step === 1 && (
           <div className="wizard-step-body">
-            <label>API Level</label>
+            <label>API 级别</label>
             <select
               value={apiLevel ?? ''}
               onChange={(e) => handleApiChange(Number(e.target.value))}
               disabled={busy || apiLevels.length === 0}
             >
-              {apiLevels.length === 0 && <option value="">-- None available --</option>}
+              {apiLevels.length === 0 && <option value="">-- 暂无可用 --</option>}
               {apiLevels.map((lvl) => (
                 <option key={lvl} value={lvl}>API {lvl}</option>
               ))}
             </select>
 
-            <label>ABI (Architecture)</label>
+            <label>ABI（架构）</label>
             <select
               value={abi}
               onChange={(e) => handleAbiChange(e.target.value)}
               disabled={busy || abis.length === 0}
             >
-              {abis.length === 0 && <option value="">-- Select API first --</option>}
+              {abis.length === 0 && <option value="">-- 请先选择 API --</option>}
               {abis.map((a) => (
                 <option key={a} value={a}>{a}</option>
               ))}
             </select>
 
-            <label>Variant (Tag)</label>
+            <label>变体（Tag）</label>
             <select
               value={tag}
               onChange={(e) => setTag(e.target.value)}
               disabled={busy || tags.length === 0}
             >
-              {tags.length === 0 && <option value="">-- Select ABI first --</option>}
+              {tags.length === 0 && <option value="">-- 请先选择 ABI --</option>}
               {tags.map((t) => (
                 <option key={t} value={t}>{t}</option>
               ))}
@@ -601,7 +601,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
             ) : (
               <div className="progress-bar-container">
                 <div className="progress-bar-indeterminate" />
-                <span className="progress-bar-label">Downloading...</span>
+                <span className="progress-bar-label">下载中…</span>
               </div>
             )}
             {downloadLines.length > 0 && (
@@ -622,24 +622,24 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
               checked={hardwareKeyboard}
               onChange={(e) => setHardwareKeyboard(e.target.checked)}
             />
-            <span>Enable hardware keyboard (use PC keyboard in the emulator)</span>
+            <span>启用硬件键盘（在模拟器中使用电脑键盘）</span>
           </label>
         )}
 
         {/* ── Navigation Buttons ── */}
         <div className="modal-actions">
           <button className="btn-secondary" onClick={onClose} disabled={creating || installing}>
-            Cancel
+            取消
           </button>
           <div style={{ display: 'flex', gap: '8px', marginLeft: 'auto' }}>
             {step > 0 && (
               <button className="btn-secondary" onClick={prevStep} disabled={busy}>
-                Back
+                上一步
               </button>
             )}
             {step < STEPS.length - 1 ? (
               <button className="btn-primary" onClick={nextStep} disabled={busy}>
-                Next
+                下一步
               </button>
             ) : (
               <button
@@ -647,7 +647,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
                 onClick={handleCreate}
                 disabled={busy || apiLevel === null}
               >
-                {installing ? 'Downloading...' : creating ? 'Creating...' : 'Create Device'}
+                {installing ? '下载中…' : creating ? '创建中…' : '创建手机'}
               </button>
             )}
           </div>

@@ -154,7 +154,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
 
   const handleApply = async () => {
     if (device_status !== 'running') {
-      setApplyMsg('Device must be running to apply identity');
+      setApplyMsg('请先启动手机再应用身份');
       setApplyState('error');
       setTimeout(() => setApplyState('idle'), 3000);
       return;
@@ -174,7 +174,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
         simSerial: simSerial || null,
       });
       setApplyState('done');
-      setApplyMsg('Identity applied successfully');
+      setApplyMsg('身份已应用');
       setTimeout(() => setApplyState('idle'), 3000);
     } catch (e: any) {
       setApplyState('error');
@@ -185,13 +185,13 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
 
   const handleApplyExtras = async () => {
     if (device_status !== 'running') {
-      setExtrasMsg('Device must be running');
+      setExtrasMsg('请先启动手机');
       setExtrasState('error');
       setTimeout(() => setExtrasState('idle'), 3000);
       return;
     }
     if (!androidId && !wifiMac && !timezone && !locale) {
-      setExtrasMsg('Fill at least one field');
+      setExtrasMsg('请至少填写一项');
       setExtrasState('error');
       setTimeout(() => setExtrasState('idle'), 3000);
       return;
@@ -222,19 +222,19 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
     <div className="identity-panel">
       {/* Mode toggle */}
       <div className="identity-mode-row">
-        <span className="identity-mode-label">Device Model:</span>
+        <span className="identity-mode-label">手机型号：</span>
         <div className="identity-mode-toggle">
           <button
             className={`identity-mode-btn ${mode === 'preset' ? 'active' : ''}`}
             onClick={() => setMode('preset')}
           >
-            Preset
+            预设
           </button>
           <button
             className={`identity-mode-btn ${mode === 'custom' ? 'active' : ''}`}
             onClick={() => setMode('custom')}
           >
-            Custom
+            自定义
           </button>
         </div>
       </div>
@@ -243,27 +243,27 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
       {mode === 'preset' && (
         <div className="identity-preset-box">
           <div className="identity-field-row">
-            <label>Brand</label>
+            <label>品牌</label>
             <select
               value={selectedBrand}
               onChange={e => handleBrandChange(e.target.value)}
               className="identity-select"
             >
-              <option value="">— select brand —</option>
+              <option value="">— 请选择品牌 —</option>
               {brands.map(b => (
                 <option key={b} value={b}>{b}</option>
               ))}
             </select>
           </div>
           <div className="identity-field-row">
-            <label>Name</label>
+            <label>名称</label>
             <select
               value={selectedProfileName}
               onChange={e => setSelectedProfileName(e.target.value)}
               className="identity-select"
               disabled={!selectedBrand}
             >
-              <option value="">— select model —</option>
+              <option value="">— 请选择型号 —</option>
               {brandProfiles.map(p => (
                 <option key={p.name} value={p.name}>{p.name}</option>
               ))}
@@ -271,7 +271,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
           </div>
           {selectedProfile && (
             <div className="identity-field-row">
-              <label>Model</label>
+              <label>型号</label>
               <span className="identity-model-code">{selectedProfile.model}</span>
             </div>
           )}
@@ -288,14 +288,14 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
               type="text"
               value={imei}
               onChange={e => setImei(e.target.value)}
-              placeholder="15-digit IMEI"
+              placeholder="15 位 IMEI"
               maxLength={15}
               className="identity-input"
             />
             <button
               className="identity-regen-btn"
               onClick={() => setImei(generateIMEI())}
-              title="Generate random valid IMEI"
+              title="生成随机有效 IMEI"
             >
               ↻
             </button>
@@ -310,14 +310,14 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
               type="text"
               value={imei2}
               onChange={e => setImei2(e.target.value)}
-              placeholder="15-digit IMEI (SIM2)"
+              placeholder="15 位 IMEI（SIM2）"
               maxLength={15}
               className="identity-input"
             />
             <button
               className="identity-regen-btn"
               onClick={() => setImei2(generateIMEI())}
-              title="Generate random valid IMEI"
+              title="生成随机有效 IMEI"
             >
               ↻
             </button>
@@ -326,7 +326,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
 
         {/* Phone Number */}
         <div className="identity-field-row">
-          <label>Phone Number</label>
+          <label>手机号</label>
           <input
             type="text"
             value={phoneNumber}
@@ -338,13 +338,13 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
 
         {/* SIM Operator */}
         <div className="identity-field-row">
-          <label>SIM Operator</label>
+          <label>SIM 运营商</label>
           <div style={{ display: 'flex', gap: 6 }}>
             <input
               type="text"
               value={simOperator}
               onChange={e => setSimOperator(e.target.value)}
-              placeholder="MCC+MNC (e.g. 28602)"
+              placeholder="MCC+MNC（例如 28602）"
               className="identity-input"
               style={{ flex: 1 }}
             />
@@ -352,7 +352,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
               type="text"
               value={simOperatorName}
               onChange={e => setSimOperatorName(e.target.value)}
-              placeholder="Name (e.g. Turkcell)"
+              placeholder="名称（例如 Turkcell）"
               className="identity-input"
               style={{ flex: 1 }}
             />
@@ -361,12 +361,12 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
 
         {/* SIM Country */}
         <div className="identity-field-row">
-          <label>SIM Country</label>
+          <label>SIM 国家/地区</label>
           <input
             type="text"
             value={simCountry}
             onChange={e => setSimCountry(e.target.value)}
-            placeholder="ISO code (e.g. tr, us)"
+            placeholder="ISO 代码（例如 tr、us）"
             className="identity-input"
             style={{ maxWidth: 120 }}
           />
@@ -376,7 +376,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
       {/* Apply button */}
       <div className="identity-actions">
         {!isRunning && (
-          <span className="identity-hint">Start the device to apply identity via ADB</span>
+          <span className="identity-hint">启动手机后可通过 ADB 应用身份</span>
         )}
         {applyMsg && (
           <span className={`identity-msg ${applyState === 'error' ? 'identity-msg-error' : 'identity-msg-ok'}`}>
@@ -389,12 +389,12 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
           disabled={!isRunning || applyState === 'loading'}
           style={{ marginLeft: 'auto' }}
         >
-          {applyState === 'loading' ? 'Applying...' : applyState === 'done' ? '✓ Applied' : 'Apply Identity'}
+          {applyState === 'loading' ? '应用中…' : applyState === 'done' ? '✓ 已应用' : '应用身份'}
         </button>
       </div>
 
       {/* ── Device Extras ── */}
-      <div className="identity-extras-divider">Device Extras</div>
+      <div className="identity-extras-divider">设备附加信息</div>
 
       <div className="identity-fields">
         {/* Android ID */}
@@ -405,12 +405,12 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
               type="text"
               value={androidId}
               onChange={e => setAndroidId(e.target.value)}
-              placeholder="16-char hex"
+              placeholder="16 位十六进制"
               maxLength={16}
               className="identity-input"
               style={{ fontFamily: 'monospace' }}
             />
-            <button className="identity-regen-btn" onClick={() => setAndroidId(generateAndroidId())} title="Generate random Android ID">↻</button>
+            <button className="identity-regen-btn" onClick={() => setAndroidId(generateAndroidId())} title="生成随机 Android ID">↻</button>
           </div>
         </div>
 
@@ -426,32 +426,32 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
               className="identity-input"
               style={{ fontFamily: 'monospace' }}
             />
-            <button className="identity-regen-btn" onClick={() => setWifiMac(generateMac())} title="Generate random local MAC">↻</button>
+            <button className="identity-regen-btn" onClick={() => setWifiMac(generateMac())} title="生成随机本地 MAC">↻</button>
           </div>
         </div>
 
         {/* Timezone */}
         <div className="identity-field-row">
-          <label>Timezone</label>
+          <label>时区</label>
           <select
             value={timezone}
             onChange={e => setTimezone(e.target.value)}
             className="identity-select"
           >
-            <option value="">— keep current —</option>
+            <option value="">— 保持当前 —</option>
             {TIMEZONES.map(tz => <option key={tz} value={tz}>{tz}</option>)}
           </select>
         </div>
 
         {/* Locale */}
         <div className="identity-field-row">
-          <label>Locale</label>
+          <label>语言区域</label>
           <select
             value={locale}
             onChange={e => setLocale(e.target.value)}
             className="identity-select"
           >
-            <option value="">— keep current —</option>
+            <option value="">— 保持当前 —</option>
             {LOCALES.map(l => <option key={l} value={l}>{l}</option>)}
           </select>
         </div>
@@ -470,7 +470,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
           disabled={!isRunning || extrasState === 'loading'}
           style={{ marginLeft: 'auto' }}
         >
-          {extrasState === 'loading' ? 'Applying...' : extrasState === 'done' ? '✓ Applied' : 'Apply Extras'}
+          {extrasState === 'loading' ? '应用中…' : extrasState === 'done' ? '✓ 已应用' : '应用附加信息'}
         </button>
       </div>
     </div>

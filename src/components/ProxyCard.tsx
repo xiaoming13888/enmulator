@@ -44,9 +44,9 @@ export default function ProxyCard({ device_id, rootEnabled }: Props) {
     try {
       const { open } = await import('@tauri-apps/plugin-dialog');
       const certPath = await open({
-        title: 'Select Certificate (.crt, .pem)',
+        title: '选择证书（.crt、.pem）',
         filters: [
-          { name: 'Certificates', extensions: ['crt', 'pem', 'cer', 'der'] },
+          { name: '证书', extensions: ['crt', 'pem', 'cer', 'der'] },
         ],
         multiple: false,
       });
@@ -95,9 +95,9 @@ export default function ProxyCard({ device_id, rootEnabled }: Props) {
         <button
           className={`qa-btn${proxyEnabled ? ' recording' : ''}${states['proxy'] === 'loading' ? ' loading' : ''}${states['proxy'] === 'done' ? ' done' : ''}`}
           onClick={handleProxyToggle}
-          title={proxyEnabled ? 'Disable Proxy' : 'Enable Proxy'}
+          title={proxyEnabled ? '关闭代理' : '启用代理'}
         >
-          {proxyEnabled ? 'Disable' : 'Enable'}
+          {proxyEnabled ? '关闭' : '启用'}
         </button>
       </div>
 
@@ -105,13 +105,13 @@ export default function ProxyCard({ device_id, rootEnabled }: Props) {
         <button
           className={stateClass('cert')}
           onClick={handleInstallCert}
-          title={needsRoot ? 'Device must be rooted to install system certificates' : 'Install CA certificate to /system/etc/security/cacerts/'}
+          title={needsRoot ? '安装系统证书需要手机已 Root' : '安装 CA 证书到 /system/etc/security/cacerts/'}
           disabled={needsRoot}
         >
-          <span className="qa-btn-icon">📜</span> Install Cert
+          <span className="qa-btn-icon">📜</span> 安装证书
         </button>
         {needsRoot && (
-          <span className="proxy-hint">Root required</span>
+          <span className="proxy-hint">需要 Root</span>
         )}
       </div>
     </div>

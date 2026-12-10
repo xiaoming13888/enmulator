@@ -72,7 +72,7 @@ export default function App() {
     try {
       await invoke('start_device', { id, headless: false });
     } catch (e: any) {
-      showError(`Failed to start device: ${e?.message ?? String(e)}`);
+      showError(`启动手机失败：${e?.message ?? String(e)}`);
     }
     await loadDevices();
   };
@@ -81,7 +81,7 @@ export default function App() {
     try {
       await invoke('stop_device', { id });
     } catch (e: any) {
-      showError(`Failed to stop device: ${e?.message ?? String(e)}`);
+      showError(`停止手机失败：${e?.message ?? String(e)}`);
     }
     await loadDevices();
   };
@@ -91,19 +91,19 @@ export default function App() {
       await invoke('delete_device', { id });
       if (selectedDeviceId === id) setSelectedDeviceId(null);
     } catch (e: any) {
-      showError(`Failed to delete device: ${e?.message ?? String(e)}`);
+      showError(`删除手机失败：${e?.message ?? String(e)}`);
     }
     await loadDevices();
   };
 
   const handleClone = async (id: string) => {
     const dev = devices.find(d => d.id === id);
-    const name = dev ? `${dev.display_name} (clone)` : `Clone of ${id}`;
+    const name = dev ? `${dev.display_name}（副本）` : `${id} 的副本`;
     try {
       await invoke('clone_device', { sourceId: id, targetName: name });
       await loadDevices();
     } catch (e: any) {
-      showError(`Failed to clone device: ${e?.message ?? String(e)}`);
+      showError(`克隆手机失败：${e?.message ?? String(e)}`);
     }
   };
 
@@ -113,7 +113,7 @@ export default function App() {
       await invoke<string>('toggle_root', { id });
       ok = true;
     } catch (e: any) {
-      showError(`Root toggle failed: ${e?.message ?? String(e)}`);
+      showError(`Root 切换失败：${e?.message ?? String(e)}`);
     }
     await loadDevices();
     return ok;
@@ -125,7 +125,7 @@ export default function App() {
       await invoke<string>('toggle_writable_system', { id });
       ok = true;
     } catch (e: any) {
-      showError(`System disk toggle failed: ${e?.message ?? String(e)}`);
+      showError(`系统盘切换失败：${e?.message ?? String(e)}`);
     }
     await loadDevices();
     return ok;
@@ -204,21 +204,21 @@ export default function App() {
       {/* ── Glass Header ── */}
       <header className="app-header">
         <div className="app-header-brand">
-          <img src="/icon-32.png" alt="Enmulator" className="app-header-logo" />
-          <h1>Enmulator</h1>
+          <img src="/icon-32.png" alt="来娱虚拟手机" className="app-header-logo" />
+          <h1>来娱虚拟手机</h1>
         </div>
         <div className="app-header-actions">
-          <button className="btn-icon" onClick={() => setSettingsOpen(true)} title="Settings">
+          <button className="btn-icon" onClick={() => setSettingsOpen(true)} title="设置">
             ⚙
           </button>
           <button
             className={selectMode ? 'btn-primary' : 'btn-ghost'}
             onClick={toggleSelectMode}
           >
-            {selectMode ? 'Cancel' : 'Select'}
+            {selectMode ? '取消' : '选择'}
           </button>
           <button className="btn-primary" onClick={() => setWizardOpen(true)}>
-            + New Device
+            + 新建手机
           </button>
         </div>
       </header>
@@ -235,7 +235,7 @@ export default function App() {
         {/* ── Left Sidebar ── */}
         <aside className="app-sidebar">
           <div className="sidebar-header">
-            <h2>Devices</h2>
+            <h2>手机</h2>
             <span className="sidebar-count">{devices.length}</span>
           </div>
 
@@ -243,7 +243,7 @@ export default function App() {
             {devices.length === 0 ? (
               <div className="sidebar-empty">
                 <div className="sidebar-empty-icon">📱</div>
-                <p>No devices yet.<br />Click "+ New Device" to create one.</p>
+                <p>还没有手机。<br />点击“+ 新建手机”创建一个。</p>
               </div>
             ) : (
               devices.map((d) => (
@@ -268,11 +268,11 @@ export default function App() {
           {/* Batch toolbar */}
           {selectedList.length > 0 && (
             <div className="sidebar-batch-toolbar">
-              <span className="batch-count-badge">{selectedList.length} selected</span>
-              <button className="btn-batch" onClick={() => batch('batch_start')}>Start</button>
-              <button className="btn-batch" onClick={() => batch('batch_stop')}>Stop</button>
-              <button className="btn-batch" onClick={batchInstallApk}>Install APK</button>
-              <button className="btn-batch btn-batch-danger" onClick={() => batch('batch_delete')}>Delete</button>
+              <span className="batch-count-badge">已选 {selectedList.length} 台</span>
+              <button className="btn-batch" onClick={() => batch('batch_start')}>启动</button>
+              <button className="btn-batch" onClick={() => batch('batch_stop')}>停止</button>
+              <button className="btn-batch" onClick={batchInstallApk}>安装 APK</button>
+              <button className="btn-batch btn-batch-danger" onClick={() => batch('batch_delete')}>删除</button>
             </div>
           )}
         </aside>
@@ -282,8 +282,8 @@ export default function App() {
           {!selectedDevice ? (
             <div className="panel-empty animate-in">
               <div className="panel-empty-icon">📱</div>
-              <h3>Select a device</h3>
-              <p>Choose a device from the sidebar to view details, manage snapshots, browse files, and control the emulator.</p>
+              <h3>选择一台手机</h3>
+              <p>从左侧选择一台手机，查看详情、管理快照、浏览文件并控制模拟器。</p>
             </div>
           ) : (
             <div className="panel-device animate-in" key={selectedDevice.id}>
@@ -295,7 +295,7 @@ export default function App() {
                     {selectedDevice.display_name}
                     <span className={`status-badge ${selectedDevice.status === 'running' ? 'running' : 'stopped'}`}>
                       <span className="status-badge-dot" />
-                      {selectedDevice.status}
+                      {selectedDevice.status === 'running' ? '运行中' : '已停止'}
                     </span>
                   </div>
                   <div className="panel-device-meta">
@@ -305,25 +305,25 @@ export default function App() {
                       const ver = v[selectedDevice.api_level];
                       return ver ? `${ver} (API ${selectedDevice.api_level})` : `API ${selectedDevice.api_level}`;
                     })()}</span>
-                    <span>🔌 Port {selectedDevice.port || '-'}</span>
-                    {selectedDevice.root_enabled && <span>🔓 rooted</span>}
-                    {selectedDevice.writable_system && <span>💾 system rw</span>}
+                    <span>🔌 端口 {selectedDevice.port || '-'}</span>
+                    {selectedDevice.root_enabled && <span>🔓 已 Root</span>}
+                    {selectedDevice.writable_system && <span>💾 系统可写</span>}
                   </div>
                 </div>
                 <div className="panel-device-actions">
                   {selectedDevice.status === 'running' ? (
-                    <button className="btn-secondary" onClick={() => handleStop(selectedDevice.id)}>Stop</button>
+                    <button className="btn-secondary" onClick={() => handleStop(selectedDevice.id)}>停止</button>
                   ) : (
-                    <button className="btn-primary" onClick={() => handleStart(selectedDevice.id)}>Start</button>
+                    <button className="btn-primary" onClick={() => handleStart(selectedDevice.id)}>启动</button>
                   )}
-                  <button className="btn-secondary" onClick={() => handleClone(selectedDevice.id)}>Clone</button>
-                  <button className="btn-danger" onClick={() => handleDelete(selectedDevice.id)}>Delete</button>
+                  <button className="btn-secondary" onClick={() => handleClone(selectedDevice.id)}>克隆</button>
+                  <button className="btn-danger" onClick={() => handleDelete(selectedDevice.id)}>删除</button>
                 </div>
               </div>
 
               {/* Quick Actions Section */}
               <div className="panel-section">
-                <div className="panel-section-title">Quick Actions</div>
+                <div className="panel-section-title">快捷操作</div>
                 <QuickActions
                   device_id={selectedDevice.id}
                   device_port={selectedDevice.port || undefined}
@@ -337,17 +337,17 @@ export default function App() {
 
               {/* Device Identity Section */}
               <div className="panel-section">
-                <div className="panel-section-title">Device Identity</div>
+                <div className="panel-section-title">设备身份</div>
                 <DeviceIdentityPanel
                   device_id={selectedDevice.id}
-                  device_status={selectedDevice.status}
+                  device_status={selectedDevice.status === 'running' ? '运行中' : '已停止'}
                   current_profile={selectedDevice.fingerprint_profile ?? undefined}
                 />
               </div>
 
               {/* Proxy Section */}
               <div className="panel-section">
-                <div className="panel-section-title">Proxy</div>
+                <div className="panel-section-title">代理</div>
                 <ProxyCard
                   device_id={selectedDevice.id}
                   rootEnabled={selectedDevice.root_enabled}

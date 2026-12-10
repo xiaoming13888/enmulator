@@ -121,7 +121,7 @@ export default function FileExplorer({ device_id, onClose }: Props) {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: 'Select a folder',
+        title: '选择文件夹',
       });
       if (selected && typeof selected === 'string') {
         await listHost(selected);
@@ -136,22 +136,22 @@ export default function FileExplorer({ device_id, onClose }: Props) {
     try {
       const selected = await open({
         multiple: false,
-        title: 'Select file to upload',
+        title: '选择要上传的文件',
       });
       if (selected && typeof selected === 'string') {
         const fileName = selected.split('/').pop() || selected.split('\\').pop() || 'file';
         const remotePath = devicePath === '/' ? `/${fileName}` : `${devicePath}/${fileName}`;
-        setStatus(`Uploading ${fileName}...`);
+        setStatus(`正在上传 ${fileName}…`);
         await invoke('push_file', {
           id: device_id,
           localPath: selected,
           remotePath,
         });
-        showStatus(`Uploaded ${fileName}`);
+        showStatus(`已上传 ${fileName}`);
         listDevice(devicePath);
       }
     } catch (e: any) {
-      showStatus(`Upload failed: ${e}`);
+      showStatus(`上传失败：${e}`);
     }
   };
 
@@ -160,7 +160,7 @@ export default function FileExplorer({ device_id, onClose }: Props) {
     if (!selectedDevice) return;
     const entry = deviceEntries.find((e) => e.name === selectedDevice);
     if (!entry || entry.is_dir) {
-      showStatus('Select a file to download');
+      showStatus('请选择要下载的文件');
       return;
     }
     try {
@@ -168,21 +168,21 @@ export default function FileExplorer({ device_id, onClose }: Props) {
       const savePath = await open({
         directory: true,
         multiple: false,
-        title: 'Select download folder',
+        title: '选择下载文件夹',
       });
       if (!savePath || typeof savePath !== 'string') return;
 
       const remotePath = devicePath === '/' ? `/${entry.name}` : `${devicePath}/${entry.name}`;
       const localPath = `${savePath}/${entry.name}`;
-      setStatus(`Downloading ${entry.name}...`);
+      setStatus(`正在下载 ${entry.name}…`);
       await invoke('pull_file', {
         id: device_id,
         remotePath,
         localPath,
       });
-      showStatus(`Downloaded to ${localPath}`);
+      showStatus(`已下载到 ${localPath}`);
     } catch (e: any) {
-      showStatus(`Download failed: ${e}`);
+      showStatus(`下载失败：${e}`);
     }
   };
 
@@ -200,7 +200,7 @@ export default function FileExplorer({ device_id, onClose }: Props) {
       showStatus(`Uploaded ${selectedHost}`);
       listDevice(devicePath);
     } catch (e: any) {
-      showStatus(`Upload failed: ${e}`);
+      showStatus(`上传失败：${e}`);
     }
   };
 
@@ -208,7 +208,7 @@ export default function FileExplorer({ device_id, onClose }: Props) {
     <div className="file-explorer-overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="file-explorer">
         <div className="fe-header">
-          <h2>📁 File Explorer</h2>
+          <h2>📁 文件管理器</h2>
           <button onClick={onClose}>✕</button>
         </div>
 
@@ -218,40 +218,40 @@ export default function FileExplorer({ device_id, onClose }: Props) {
           {/* Host Panel */}
           <div className="fe-panel fe-host">
             <div className="fe-panel-header">
-              <span>💻 Host</span>
+              <span>💻 本机</span>
               <div style={{ display: 'flex', gap: '4px' }}>
-                <button className="fe-btn" onClick={hostNavUp} disabled={!hostPath || hostLoading} title="Go up">
-                  ⬆ Up
+                <button className="fe-btn" onClick={hostNavUp} disabled={!hostPath || hostLoading} title="返回上级">
+                  ⬆ 上级
                 </button>
-                <button className="fe-btn" onClick={browseHost} title="Browse folder">
-                  📂 Browse
+                <button className="fe-btn" onClick={browseHost} title="浏览文件夹">
+                  📂 浏览
                 </button>
               </div>
             </div>
-            <div className="fe-path">{hostPath || 'No folder selected — click Browse'}</div>
+            <div className="fe-path">{hostPath || '未选择文件夹 — 点击“浏览”'}</div>
             <div className="fe-actions">
               <button
                 className="fe-btn fe-btn-primary"
                 onClick={pickAndUpload}
                 disabled={deviceLoading}
-                title="Pick any file and upload to device"
+                title="选择任意文件上传到手机"
               >
-                ⬆ Upload File
+                ⬆ 上传文件
               </button>
               {selectedHost && !hostEntries.find(e => e.name === selectedHost)?.is_dir && (
                 <button className="fe-btn fe-btn-primary" onClick={uploadHostFile}>
-                  ⬆ Upload Selected
+                  ⬆ 上传所选
                 </button>
               )}
             </div>
             {hostError && <div className="fe-error">{hostError}</div>}
             {hostLoading ? (
-              <div className="fe-loading">Loading...</div>
+              <div className="fe-loading">加载中…</div>
             ) : (
               <ul className="fe-list">
                 {hostEntries.length === 0 && !hostError && (
                   <li className="fe-hint">
-                    {hostPath ? 'Empty folder.' : 'Select a folder using "Browse" above.'}
+                    {hostPath ? '空文件夹。' : '请点击上方“浏览”选择文件夹。'}
                   </li>
                 )}
                 {hostEntries.map((entry) => (
@@ -276,9 +276,9 @@ export default function FileExplorer({ device_id, onClose }: Props) {
           {/* Device Panel */}
           <div className="fe-panel fe-device">
             <div className="fe-panel-header">
-              <span>📱 Device</span>
+              <span>📱 手机</span>
               <button className="fe-btn" onClick={deviceNavUp} disabled={deviceLoading || devicePath === '/'}>
-                ⬆ Up
+                ⬆ 上级
               </button>
             </div>
             <div className="fe-path">{devicePath}</div>
@@ -288,16 +288,16 @@ export default function FileExplorer({ device_id, onClose }: Props) {
                 onClick={downloadSelected}
                 disabled={!selectedDevice || deviceLoading}
               >
-                ⬇ Download
+                ⬇ 下载
               </button>
             </div>
             {deviceError && <div className="fe-error">{deviceError}</div>}
             {deviceLoading ? (
-              <div className="fe-loading">Loading...</div>
+              <div className="fe-loading">加载中…</div>
             ) : (
               <ul className="fe-list">
                 {deviceEntries.length === 0 && !deviceError && (
-                  <li className="fe-hint">Empty directory</li>
+                  <li className="fe-hint">空目录</li>
                 )}
                 {deviceEntries.map((entry) => (
                   <li

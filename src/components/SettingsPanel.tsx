@@ -62,7 +62,7 @@ export default function SettingsPanel({ onClose }: Props) {
 
   const handleBrowseSdk = async () => {
     try {
-      const path = await open({ directory: true, title: 'Select Android SDK Folder' });
+      const path = await open({ directory: true, title: '选择 Android SDK 文件夹' });
       if (path && config) {
         setConfig({ ...config, sdk_path: path as string });
       }
@@ -71,13 +71,13 @@ export default function SettingsPanel({ onClose }: Props) {
     }
   };
 
-  if (!config) return <div className="settings-loading">Loading...</div>;
+  if (!config) return <div className="settings-loading">加载中…</div>;
 
   return (
     <div className="settings-overlay">
       <div className="settings-panel animate-in">
         <div className="settings-header">
-          <h2>⚙ Settings</h2>
+          <h2>⚙ 设置</h2>
           <button className="settings-close-btn" onClick={onClose}>✕</button>
         </div>
 
@@ -86,26 +86,26 @@ export default function SettingsPanel({ onClose }: Props) {
           <div className="settings-group">
             <div className="settings-group-title">Android SDK</div>
             <div className="settings-field">
-              <label>SDK Path</label>
+              <label>SDK 路径</label>
               <div className="settings-field-row">
                 <input
                   type="text"
                   value={config.sdk_path || ''}
                   onChange={(e) => setConfig({ ...config, sdk_path: e.target.value || null })}
-                  placeholder="Auto-detected: ~/Library/Android/sdk"
+                  placeholder="自动检测：~/Library/Android/sdk"
                   className="settings-input"
                 />
-                <button className="settings-browse-btn" onClick={handleBrowseSdk}>Browse</button>
+                <button className="settings-browse-btn" onClick={handleBrowseSdk}>浏览</button>
               </div>
-              <span className="settings-hint">Leave empty for auto-detection</span>
+              <span className="settings-hint">留空则自动检测</span>
             </div>
           </div>
 
           {/* Default Device Settings */}
           <div className="settings-group">
-            <div className="settings-group-title">Default Device Settings</div>
+            <div className="settings-group-title">默认手机设置</div>
             <div className="settings-field">
-              <label>API Level</label>
+              <label>API 级别</label>
               <select
                 value={config.default_api_level}
                 onChange={(e) => setConfig({ ...config, default_api_level: parseInt(e.target.value) })}
@@ -140,42 +140,42 @@ export default function SettingsPanel({ onClose }: Props) {
 
           {/* Behavior */}
           <div className="settings-group">
-            <div className="settings-group-title">Behavior</div>
+            <div className="settings-group-title">行为</div>
             <div className="settings-field settings-field-toggle">
-              <label>Start devices headless by default</label>
+              <label>默认无界面启动手机</label>
               <button
                 className={`settings-toggle ${config.default_headless ? 'on' : 'off'}`}
                 onClick={() => setConfig({ ...config, default_headless: !config.default_headless })}
               >
-                {config.default_headless ? 'ON' : 'OFF'}
+                {config.default_headless ? '开' : '关'}
               </button>
             </div>
             <div className="settings-field settings-field-toggle">
-              <label>Auto-start API server</label>
+              <label>自动启动 API 服务</label>
               <button
                 className={`settings-toggle ${config.auto_start_api ? 'on' : 'off'}`}
                 onClick={() => setConfig({ ...config, auto_start_api: !config.auto_start_api })}
               >
-                {config.auto_start_api ? 'ON' : 'OFF'}
+                {config.auto_start_api ? '开' : '关'}
               </button>
             </div>
           </div>
 
           {/* Advanced */}
           <div className="settings-group">
-            <div className="settings-group-title">Advanced</div>
+            <div className="settings-group-title">高级</div>
             <div className="settings-field">
-              <label>Devices Directory</label>
+              <label>手机数据目录</label>
               <input
                 type="text"
                 value={config.devices_dir}
                 onChange={(e) => setConfig({ ...config, devices_dir: e.target.value })}
                 className="settings-input"
               />
-              <span className="settings-hint">Where AVD data is stored (requires restart)</span>
+              <span className="settings-hint">AVD 数据存放位置（需重启生效）</span>
             </div>
             <div className="settings-field">
-              <label>API Server Port</label>
+              <label>API 服务端口</label>
               <input
                 type="number"
                 value={config.api_server_port}
@@ -187,9 +187,9 @@ export default function SettingsPanel({ onClose }: Props) {
         </div>
 
         <div className="settings-footer">
-          {saved && <span className="settings-saved">✓ Saved</span>}
+          {saved && <span className="settings-saved">✓ 已保存</span>}
           <button className="btn-primary" onClick={handleSave} disabled={saving}>
-            {saving ? 'Saving...' : 'Save Settings'}
+            {saving ? '保存中…' : '保存设置'}
           </button>
         </div>
       </div>
