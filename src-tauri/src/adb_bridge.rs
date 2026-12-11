@@ -50,21 +50,109 @@ pub fn setprop(sdk_path: &PathBuf, serial: &str, key: &str, value: &str) -> Resu
     shell(sdk_path, serial, &format!("setprop {} '{}'", key, escaped)).map(|_| ())
 }
 
-/// Restart the radio daemon so the telephony stack re-reads the identity
-/// properties (`persist.radio.imei` etc.). Setting those properties at
-/// runtime does not update the modem on its own — the radio already
-/// initialised at boot — so a restart is needed for the new identity to
-/// take effect without rebooting the phone. Best-effort: callers ignore
-/// failure (the properties are still set for the next boot).
-pub fn restart_radio(sdk_path: &PathBuf, serial: &str, use_magisk: bool) -> Result<(), String> {
-    // `stop`/`start` of a system service needs root: adbd is already root
-    // on google_apis images; on Play Store images go through Magisk `su`.
-    let cmd = "stop ril-daemon; sleep 1; start ril-daemon";
-    if use_magisk {
-        su_shell(sdk_path, serial, cmd).map(|_| ())
-    } else {
-        shell(sdk_path, serial, cmd).map(|_| ())
+/// Read a system property (empty string when unset).
+pub fn getprop(sdk_path: &PathBuf, serial: &str, key: &str) -> Result<String, String> {
+    shell(sdk_path, serial, &format!("getprop {}", key))
+        .map(|o| o.trim().to_string())
+}
+
+/// The init service name of the radio daemon on this device.
+/// Android 15 gphone images use `vendor.ril-daemon` (AOSP rild.rc);
+/// the pre-Treble name `ril-daemon` does not exist there, so stopping
+/// it silently does nothing (beta.128 bug). Probe both, prefer vendor.
+fn radio_service_name(sdk_path: &PathBuf, serial: &str) -> Option<&'static str> {
+    for name in ["vendor.ril-daemon", "ril-daemon"] {
+        if let Ok(state) = getprop(sdk_path, serial, &format!("init.svc.{}", name)) {
+            if !state.is_empty() {
+                return Some(name);
+            }
+        }
     }
+    None
+}
+
+fn wait_service_state(
+    sdk_path: &PathBuf,
+    serial: &str,
+    service: &str,
+    want: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let state = getprop(sdk_path, serial, &format!("init.svc.{}", service))
+            .unwrap_or_default();
+        if state == want {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "radio service {} did not reach state {} (now: {})",
+                service,
+                want,
+                if state.is_empty() { "<missing>" } else { &state }
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// Restart the radio daemon so the telephony stack re-queries the modem
+/// (device identity is cached by the phone process; a radio restart
+/// makes it ask again). Stop and start are separate, checked steps and
+/// the init service state is polled — failures are returned, never
+/// swallowed. Note the stock modem simulator hardcodes its IMEI, so
+/// this makes Settings show that fixed IMEI instead of Unknown; it
+/// cannot make a custom persist.radio.imei appear.
+pub fn restart_radio(sdk_path: &PathBuf, serial: &str, use_magisk: bool) -> Result<(), String> {
+    let service = radio_service_name(sdk_path, serial).ok_or_else(|| {
+        "找不到 radio 服务（vendor.ril-daemon / ril-daemon 均不存在），无法重启 radio".to_string()
+    })?;
+    let run = |cmd: &str| -> Result<String, String> {
+        if use_magisk {
+            su_shell(sdk_path, serial, cmd)
+        } else {
+            shell(sdk_path, serial, cmd)
+        }
+    };
+    run(&format!("stop {}", service))
+        .map_err(|e| format!("stop {} failed: {}", service, e))?;
+    wait_service_state(sdk_path, serial, service, "stopped", 5)?;
+    run(&format!("start {}", service))
+        .map_err(|e| format!("start {} failed: {}", service, e))?;
+    wait_service_state(sdk_path, serial, service, "running", 10)?;
+    Ok(())
+}
+
+/// Parse the IMEI out of `service call iphonesubinfo 1` Parcel output.
+/// The reply parcel carries the string as UTF-16, which the dump shows
+/// in quoted segments with '.' between characters, e.g.
+/// `'........8.6.7.4.0.0.0.2.2.0.4.7.1.9.9'`. Only quoted segments are
+/// scanned so hex words cannot leak digits into the result.
+pub fn parse_iphonesubinfo_imei(output: &str) -> Option<String> {
+    let mut digits = String::new();
+    let mut in_quotes = false;
+    for ch in output.chars() {
+        match ch {
+            '\'' => in_quotes = !in_quotes,
+            c if in_quotes && c.is_ascii_digit() => digits.push(c),
+            _ => {}
+        }
+    }
+    // Find a 15-digit run (IMEI); the parcel may also carry a length
+    // prefix digit run before it, so take the last 15 when longer.
+    if digits.len() >= 15 {
+        Some(digits[digits.len() - 15..].to_string())
+    } else {
+        None
+    }
+}
+
+/// Best-effort read of the IMEI the telephony stack currently reports
+/// (what Settings shows). None when it cannot be read.
+pub fn telephony_imei(sdk_path: &PathBuf, serial: &str) -> Option<String> {
+    let out = shell(sdk_path, serial, "service call iphonesubinfo 1").ok()?;
+    parse_iphonesubinfo_imei(&out)
 }
 
 /// Returns true if Magisk (with `su`) is available on the device.
@@ -79,7 +167,10 @@ pub fn has_magisk(sdk_path: &PathBuf, serial: &str) -> bool {
 /// including read-only `ro.*` props that plain `setprop` cannot touch.
 pub fn magisk_resetprop(sdk_path: &PathBuf, serial: &str, key: &str, value: &str) -> Result<(), String> {
     let v = value.replace('"', "\\\"");
-    shell(sdk_path, serial, &format!("su -c 'magisk resetprop {} \"{}\"'", key, v)).map(|_| ())
+    // `-p` also writes the persistent property store (/data/property),
+    // without which persist.* values may not survive a reboot.
+    let persist = if key.starts_with("persist.") { "-p " } else { "" };
+    shell(sdk_path, serial, &format!("su -c 'magisk resetprop {}{} \"{}\"'", persist, key, v)).map(|_| ())
 }
 
 /// Run a Magisk denylist CLI command (`enable`, `disable`, `add PKG [PROC]`, `ls`, `rm`).
@@ -232,3 +323,24 @@ pub fn pull(sdk_path: &PathBuf, serial: &str, remote: &str, local: &str) -> Resu
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iphonesubinfo_imei_extracts_utf16_digits() {
+        let out = "Result: Parcel(00000000 0000000f 00380036 00370034 00300030 00300032 \
+                   00320030 00340037 00310039 00390000 '........8.6.7.4.0.0.0.2.2.0.4.7.1.9.9.')\n";
+        assert_eq!(
+            parse_iphonesubinfo_imei(out).as_deref(),
+            Some("867400022047199")
+        );
+    }
+
+    #[test]
+    fn parse_iphonesubinfo_imei_none_when_empty() {
+        assert_eq!(parse_iphonesubinfo_imei("Result: Parcel(00000000 00000000 '........')"), None);
+        assert_eq!(parse_iphonesubinfo_imei(""), None);
+    }
+}

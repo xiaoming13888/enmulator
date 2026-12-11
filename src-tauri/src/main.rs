@@ -280,16 +280,14 @@ fn start_device(
             .find(|p| &p.name == name)
     });
 
-    // Identity properties passed at startup (`-prop`) so the radio picks
-    // up the IMEI / SIM during boot initialisation.
-    let identity_props = dev.identity.as_ref().map(|i| i.to_props()).unwrap_or_default();
-    let port = emu_store.start(&sdk_path, &dev.avd_name, headless, &identity_props)?;
+    let port = emu_store.start(&sdk_path, &dev.avd_name, headless)?;
     store.update_port(&id, port);
     store.update_status(&id, "running");
 
     // Re-apply identity (IMEI, operator, phone) and persisted proxy after boot.
     let proxy_cfg = proxy_store.get(&id).filter(|p| p.enabled);
-    if profile.is_some() || proxy_cfg.is_some() {
+    let identity = dev.identity.clone();
+    if profile.is_some() || proxy_cfg.is_some() || identity.is_some() {
         let sdk = sdk_path.clone();
         std::thread::spawn(move || {
             let serial = format!("emulator-{}", port);
@@ -297,6 +295,25 @@ fn start_device(
             wait_for_boot(&adb, &serial);
             if let Some(fp) = profile {
                 let _ = fingerprint::apply_to_device(&sdk, &serial, &fp);
+            } else if let Some(identity) = identity {
+                // Manual identity without a fingerprint profile: re-apply
+                // the properties and restart radio so telephony
+                // re-queries the modem (avoids cached Unknown IMEI).
+                let use_magisk = adb_bridge::has_magisk(&sdk, &serial);
+                if !use_magisk {
+                    let _ = adb_bridge::adb_root(&sdk, &serial);
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+                for (key, value) in identity.to_props() {
+                    if use_magisk {
+                        let _ = adb_bridge::magisk_resetprop(&sdk, &serial, &key, &value);
+                    } else {
+                        let _ = adb_bridge::setprop(&sdk, &serial, &key, &value);
+                    }
+                }
+                if let Err(e) = adb_bridge::restart_radio(&sdk, &serial, use_magisk) {
+                    eprintln!("identity re-apply: radio restart failed: {}", e);
+                }
             }
             if let Some(pc) = proxy_cfg {
                 let _ = adb_bridge::shell(
@@ -455,7 +472,21 @@ fn apply_profile(
     let profile = profiles.into_iter().find(|p| p.name == profile_name).ok_or("Profile not found")?;
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
     let serial = format!("emulator-{}", dev.port);
-    fingerprint::apply_to_device(&sdk_path, &serial, &profile)
+    let result = fingerprint::apply_to_device(&sdk_path, &serial, &profile)?;
+    // Persist the profile identity so it is re-applied after reboot,
+    // same as a manually applied identity.
+    let opt = |v: &String| if v.is_empty() { None } else { Some(v.clone()) };
+    store.set_identity(&device_id, crate::device::DeviceIdentity {
+        imei: opt(&profile.imei),
+        imei2: opt(&profile.imei2),
+        meid: opt(&profile.meid),
+        phone_number: opt(&profile.phone_number),
+        sim_operator: opt(&profile.sim_operator),
+        sim_operator_name: opt(&profile.sim_operator_name),
+        sim_country: opt(&profile.sim_country),
+        sim_serial: opt(&profile.sim_serial),
+    });
+    Ok(result)
 }
 
 #[tauri::command]
@@ -471,7 +502,14 @@ fn set_device_identity(
     sim_operator_name: Option<String>,
     sim_country: Option<String>,
     sim_serial: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    for v in [&imei, &imei2] {
+        if let Some(v) = v {
+            if !v.is_empty() {
+                crate::device::validate_imei(v)?;
+            }
+        }
+    }
     let dev = store.get(&device_id).ok_or("Device not found")?;
     if dev.status != "running" {
         return Err("Device must be running".into());
@@ -526,9 +564,7 @@ fn set_device_identity(
     }
     if let Some(v) = &sim_serial { set_prop("gsm.sim.serial", v)?; }
 
-    // Persist the identity so it is passed to the emulator at startup
-    // (`-prop`) on the next boot — runtime setprop alone does not change
-    // the modem's IMEI.
+    // Persist the identity so it is re-applied after the next boot.
     store.set_identity(&device_id, crate::device::DeviceIdentity {
         imei: imei.clone(),
         imei2: imei2.clone(),
@@ -540,11 +576,46 @@ fn set_device_identity(
         sim_serial: sim_serial.clone(),
     });
 
-    // Restart the radio so the telephony stack re-reads the identity
-    // properties on the running phone (best-effort).
-    let _ = adb_bridge::restart_radio(&sdk_path, &serial, use_magisk);
+    // Restart the radio (vendor.ril-daemon on Android 15) so the
+    // telephony stack re-queries the modem instead of keeping a cached
+    // Unknown IMEI. Failures are reported, not swallowed.
+    adb_bridge::restart_radio(&sdk_path, &serial, use_magisk)
+        .map_err(|e| format!("身份属性已写入，但重启 radio 失败：{}", e))?;
 
-    Ok(())
+    // Read back what actually took effect and report it honestly.
+    // The stock modem simulator hardcodes its IMEI and ignores
+    // persist.radio.imei, so Settings shows the modem's fixed IMEI,
+    // not the custom value — say so instead of claiming success.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let prop_imei = adb_bridge::getprop(&sdk_path, &serial, "persist.radio.imei")
+        .unwrap_or_default();
+    let telephony_imei = adb_bridge::telephony_imei(&sdk_path, &serial);
+    let mut msg = String::from("身份已应用，radio 已重启");
+    if let Some(want) = &imei {
+        if !want.is_empty() && prop_imei != *want {
+            return Err(format!(
+                "IMEI 属性回读不一致：写入 {}，读回 {}",
+                want,
+                if prop_imei.is_empty() { "<空>" } else { &prop_imei }
+            ));
+        }
+    }
+    match &telephony_imei {
+        Some(actual) => {
+            msg.push_str(&format!("；系统当前报告 IMEI {}", actual));
+            if let Some(want) = &imei {
+                if !want.is_empty() && actual != want {
+                    msg.push_str(
+                        "（模拟器 modem 的 IMEI 是写死的，设置里显示的是这个固定值，                         自定义 IMEI 只能写进属性、改不了 modem 本身）",
+                    );
+                }
+            }
+        }
+        None => {
+            msg.push_str("；未能回读系统 IMEI，请到设置→关于手机确认（若仍 Unknown，请重启手机后再看）");
+        }
+    }
+    Ok(msg)
 }
 
 // ── Extras: Recording, Clipboard, GPS, Logcat ──
@@ -807,8 +878,7 @@ async fn batch_start(
             fingerprint::list_profiles(&paths::profiles_dir())
                 .into_iter().find(|p| &p.name == name)
         });
-        let identity_props = dev.identity.as_ref().map(|i| i.to_props()).unwrap_or_default();
-        match emu_store.start(&sdk_path, &dev.avd_name, headless, &identity_props) {
+        match emu_store.start(&sdk_path, &dev.avd_name, headless) {
             Ok(port) => {
                 store.update_port(id, port);
                 store.update_status(id, "running");

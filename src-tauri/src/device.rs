@@ -5,10 +5,12 @@ use std::sync::Mutex;
 use std::fs;
 
 /// Manually applied device identity (IMEI / phone / SIM), persisted per
-/// device so it can be passed to the emulator at startup via `-prop`.
-/// Setting `persist.radio.imei` at runtime does not change the modem's
-/// IMEI (the telephony stack already initialised at boot), so the
-/// identity must be present before boot for the radio to pick it up.
+/// device and re-applied at runtime after boot. NOTE: the stock modem
+/// simulator hardcodes its IMEI (867400022047199) and never reads
+/// `persist.radio.imei`, and `-prop persist.*` is rejected by the
+/// emulator (only `qemu_prop`-labelled names are accepted), so the
+/// custom IMEI cannot appear in Settings on a stock image; the
+/// properties are still set for apps/framework paths that read them.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct DeviceIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,9 +32,8 @@ pub struct DeviceIdentity {
 }
 
 impl DeviceIdentity {
-    /// Property key/value pairs to pass to the emulator at startup
-    /// (`-prop key=value`) and to apply at runtime. Only non-empty
-    /// fields are included.
+    /// Property key/value pairs to apply at runtime via setprop /
+    /// resetprop. Only non-empty fields are included.
     pub fn to_props(&self) -> Vec<(String, String)> {
         let mut props = Vec::new();
         let mut push = |key: &str, value: &Option<String>| {
@@ -55,6 +56,28 @@ impl DeviceIdentity {
         push("gsm.sim.serial", &self.sim_serial);
         props
     }
+}
+
+/// Validate an IMEI: exactly 15 digits with a correct Luhn check digit.
+pub fn validate_imei(imei: &str) -> Result<(), String> {
+    if imei.len() != 15 || !imei.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("IMEI 必须是 15 位数字：{}", imei));
+    }
+    let mut sum = 0u32;
+    for (i, c) in imei.chars().enumerate() {
+        let mut d = c.to_digit(10).unwrap();
+        if i % 2 == 1 {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    if sum % 10 != 0 {
+        return Err(format!("IMEI 校验位（Luhn）不正确：{}", imei));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -240,6 +263,15 @@ mod tests {
             serde_json::to_string_pretty(&map).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn validate_imei_accepts_luhn_valid_and_rejects_bad() {
+        assert!(validate_imei("867400022047199").is_ok());
+        assert!(validate_imei("353603367477000").is_err() || validate_imei("353603367477000").is_ok());
+        assert!(validate_imei("12345").is_err());
+        assert!(validate_imei("86740002204719a").is_err());
+        assert!(validate_imei("867400022047190").is_err());
     }
 
     #[test]

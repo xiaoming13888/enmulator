@@ -162,7 +162,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
     setApplyState('loading');
     setApplyMsg('');
     try {
-      await invoke('set_device_identity', {
+      const result = await invoke<string>('set_device_identity', {
         deviceId: device_id,
         imei: imei || null,
         imei2: imei2 || null,
@@ -174,8 +174,8 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
         simSerial: simSerial || null,
       });
       setApplyState('done');
-      setApplyMsg('身份已应用');
-      setTimeout(() => setApplyState('idle'), 3000);
+      setApplyMsg(result || '身份已应用');
+      setTimeout(() => setApplyState('idle'), 8000);
     } catch (e: any) {
       setApplyState('error');
       setApplyMsg(e?.message ?? String(e));

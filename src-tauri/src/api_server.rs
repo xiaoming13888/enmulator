@@ -118,8 +118,7 @@ async fn start_device(
         Some(d) => d,
         None => return not_found("Device not found"),
     };
-    let identity_props = dev.identity.as_ref().map(|i| i.to_props()).unwrap_or_default();
-    match state.emulator_store.start(&sdk_path, &dev.avd_name, true, &identity_props) {
+    match state.emulator_store.start(&sdk_path, &dev.avd_name, true) {
         Ok(port) => {
             state.device_store.update_port(&id, port);
             state.device_store.update_status(&id, "running");
