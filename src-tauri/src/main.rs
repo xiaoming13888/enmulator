@@ -250,6 +250,7 @@ fn clone_device(
         root_enabled: false,
         adb_enabled: source.adb_enabled,
         writable_system: false,
+        identity: source.identity.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     store.insert(cloned.clone());
@@ -279,7 +280,10 @@ fn start_device(
             .find(|p| &p.name == name)
     });
 
-    let port = emu_store.start(&sdk_path, &dev.avd_name, headless)?;
+    // Identity properties passed at startup (`-prop`) so the radio picks
+    // up the IMEI / SIM during boot initialisation.
+    let identity_props = dev.identity.as_ref().map(|i| i.to_props()).unwrap_or_default();
+    let port = emu_store.start(&sdk_path, &dev.avd_name, headless, &identity_props)?;
     store.update_port(&id, port);
     store.update_status(&id, "running");
 
@@ -521,6 +525,24 @@ fn set_device_identity(
         set_prop("gsm.operator.iso-country", v)?;
     }
     if let Some(v) = &sim_serial { set_prop("gsm.sim.serial", v)?; }
+
+    // Persist the identity so it is passed to the emulator at startup
+    // (`-prop`) on the next boot — runtime setprop alone does not change
+    // the modem's IMEI.
+    store.set_identity(&device_id, crate::device::DeviceIdentity {
+        imei: imei.clone(),
+        imei2: imei2.clone(),
+        meid: meid.clone(),
+        phone_number: phone_number.clone(),
+        sim_operator: sim_operator.clone(),
+        sim_operator_name: sim_operator_name.clone(),
+        sim_country: sim_country.clone(),
+        sim_serial: sim_serial.clone(),
+    });
+
+    // Restart the radio so the telephony stack re-reads the identity
+    // properties on the running phone (best-effort).
+    let _ = adb_bridge::restart_radio(&sdk_path, &serial, use_magisk);
 
     Ok(())
 }
@@ -785,7 +807,8 @@ async fn batch_start(
             fingerprint::list_profiles(&paths::profiles_dir())
                 .into_iter().find(|p| &p.name == name)
         });
-        match emu_store.start(&sdk_path, &dev.avd_name, headless) {
+        let identity_props = dev.identity.as_ref().map(|i| i.to_props()).unwrap_or_default();
+        match emu_store.start(&sdk_path, &dev.avd_name, headless, &identity_props) {
             Ok(port) => {
                 store.update_port(id, port);
                 store.update_status(id, "running");

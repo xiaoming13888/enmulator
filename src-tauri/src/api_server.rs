@@ -118,7 +118,8 @@ async fn start_device(
         Some(d) => d,
         None => return not_found("Device not found"),
     };
-    match state.emulator_store.start(&sdk_path, &dev.avd_name, true) {
+    let identity_props = dev.identity.as_ref().map(|i| i.to_props()).unwrap_or_default();
+    match state.emulator_store.start(&sdk_path, &dev.avd_name, true, &identity_props) {
         Ok(port) => {
             state.device_store.update_port(&id, port);
             state.device_store.update_status(&id, "running");
@@ -221,6 +222,7 @@ async fn clone_device(
         root_enabled: false,
         adb_enabled: source.adb_enabled,
         writable_system: false,
+        identity: source.identity.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     state.device_store.insert(cloned.clone());

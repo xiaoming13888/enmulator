@@ -336,6 +336,11 @@ pub fn apply_to_device(
     if applied == 0 && !failed.is_empty() {
         return Err(format!("Identity apply failed: {}", failed.join("; ")));
     }
+
+    // Restart the radio so the telephony stack re-reads the identity
+    // properties (runtime setprop alone does not update the modem IMEI).
+    let _ = adb_bridge::restart_radio(sdk_path, serial, use_magisk);
+
     if failed.is_empty() {
         Ok(format!("Applied {} identity properties{}", applied, persist_note))
     } else {

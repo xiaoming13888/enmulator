@@ -4,6 +4,59 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::fs;
 
+/// Manually applied device identity (IMEI / phone / SIM), persisted per
+/// device so it can be passed to the emulator at startup via `-prop`.
+/// Setting `persist.radio.imei` at runtime does not change the modem's
+/// IMEI (the telephony stack already initialised at boot), so the
+/// identity must be present before boot for the radio to pick it up.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct DeviceIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imei: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imei2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_operator_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_serial: Option<String>,
+}
+
+impl DeviceIdentity {
+    /// Property key/value pairs to pass to the emulator at startup
+    /// (`-prop key=value`) and to apply at runtime. Only non-empty
+    /// fields are included.
+    pub fn to_props(&self) -> Vec<(String, String)> {
+        let mut props = Vec::new();
+        let mut push = |key: &str, value: &Option<String>| {
+            if let Some(v) = value {
+                if !v.is_empty() {
+                    props.push((key.to_string(), v.clone()));
+                }
+            }
+        };
+        push("persist.radio.imei", &self.imei);
+        push("persist.radio.imei2", &self.imei2);
+        push("persist.radio.meid", &self.meid);
+        push("gsm.sim.phone_number", &self.phone_number);
+        push("gsm.sim.operator.numeric", &self.sim_operator);
+        push("gsm.operator.numeric", &self.sim_operator);
+        push("gsm.sim.operator.alpha", &self.sim_operator_name);
+        push("gsm.operator.alpha", &self.sim_operator_name);
+        push("gsm.sim.operator.iso-country", &self.sim_country);
+        push("gsm.operator.iso-country", &self.sim_country);
+        push("gsm.sim.serial", &self.sim_serial);
+        props
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Device {
     pub id: String,
@@ -18,6 +71,8 @@ pub struct Device {
     pub adb_enabled: bool,
     #[serde(default)]
     pub writable_system: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<DeviceIdentity>,
     pub created_at: String,
 }
 
@@ -139,6 +194,13 @@ impl DeviceStore {
         }
         self.save_to_disk();
     }
+
+    pub fn set_identity(&self, id: &str, identity: DeviceIdentity) {
+        if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
+            dev.identity = Some(identity);
+        }
+        self.save_to_disk();
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +220,7 @@ mod tests {
             root_enabled: false,
             adb_enabled: true,
             writable_system: false,
+            identity: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }
     }

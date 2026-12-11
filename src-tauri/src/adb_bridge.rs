@@ -50,6 +50,23 @@ pub fn setprop(sdk_path: &PathBuf, serial: &str, key: &str, value: &str) -> Resu
     shell(sdk_path, serial, &format!("setprop {} '{}'", key, escaped)).map(|_| ())
 }
 
+/// Restart the radio daemon so the telephony stack re-reads the identity
+/// properties (`persist.radio.imei` etc.). Setting those properties at
+/// runtime does not update the modem on its own — the radio already
+/// initialised at boot — so a restart is needed for the new identity to
+/// take effect without rebooting the phone. Best-effort: callers ignore
+/// failure (the properties are still set for the next boot).
+pub fn restart_radio(sdk_path: &PathBuf, serial: &str, use_magisk: bool) -> Result<(), String> {
+    // `stop`/`start` of a system service needs root: adbd is already root
+    // on google_apis images; on Play Store images go through Magisk `su`.
+    let cmd = "stop ril-daemon; sleep 1; start ril-daemon";
+    if use_magisk {
+        su_shell(sdk_path, serial, cmd).map(|_| ())
+    } else {
+        shell(sdk_path, serial, cmd).map(|_| ())
+    }
+}
+
 /// Returns true if Magisk (with `su`) is available on the device.
 /// When Magisk is installed, `su -c 'magisk -v'` prints a version string.
 pub fn has_magisk(sdk_path: &PathBuf, serial: &str) -> bool {

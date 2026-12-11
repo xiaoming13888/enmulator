@@ -36,6 +36,7 @@ impl EmulatorStore {
         sdk_path: &PathBuf,
         avd_name: &str,
         headless: bool,
+        identity_props: &[(String, String)],
     ) -> Result<u16, String> {
         let emulator = sdk::get_emulator_path(sdk_path);
         let port = {
@@ -59,6 +60,13 @@ impl EmulatorStore {
         // Writable system overlay — required for `adb remount` (overlayfs) so the
         // identity can be persisted into /system/build.prop across reboots.
         cmd.arg("-writable-system");
+
+        // Identity properties (IMEI / phone / SIM) set before boot so the
+        // radio picks them up during initialisation. Setting
+        // `persist.radio.imei` at runtime does not change the modem's IMEI.
+        for (key, value) in identity_props {
+            cmd.arg("-prop").arg(format!("{}={}", key, value));
+        }
 
         // Enable KVM hardware acceleration on Linux
         #[cfg(target_os = "linux")]
@@ -356,7 +364,7 @@ mod tests {
             "echo \"PANIC: Avd's CPU Architecture 'arm64' is not supported by the QEMU2 emulator on x86_64 host\" >&2; exit 1",
         );
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_gamma_instance", false).unwrap_err();
+        let err = store.start(&sdk, "enmulator_gamma_instance", false, &[]).unwrap_err();
         assert!(err.contains("PANIC"), "stderr is surfaced: {}", err);
         assert!(err.contains("arm64"), "stderr names the bad ABI: {}", err);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_gamma_instance"));
@@ -368,7 +376,7 @@ mod tests {
         let dir = tmp_dir("start-silent-exit");
         let sdk = fake_emulator_sdk(&dir, "exit 3");
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_silent", false).unwrap_err();
+        let err = store.start(&sdk, "enmulator_silent", false, &[]).unwrap_err();
         assert!(err.contains("立即退出"), "silent early exit is still an error: {}", err);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_silent"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -379,7 +387,7 @@ mod tests {
         let dir = tmp_dir("start-ok");
         let sdk = fake_emulator_sdk(&dir, "sleep 30");
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_healthy", false).unwrap();
+        let port = store.start(&sdk, "enmulator_healthy", false, &[]).unwrap();
         assert!(port >= 5554);
         assert!(store.has_live_process("enmulator_healthy"));
         // Clean up the sleeper.
@@ -405,7 +413,7 @@ mod tests {
             &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
         );
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_headless", true).unwrap();
+        let port = store.start(&sdk, "enmulator_headless", true, &[]).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
@@ -438,7 +446,7 @@ mod tests {
             &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
         );
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_windowed", false).unwrap();
+        let port = store.start(&sdk, "enmulator_windowed", false, &[]).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
