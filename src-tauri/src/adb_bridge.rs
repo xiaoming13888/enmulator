@@ -15,6 +15,36 @@ pub fn shell(sdk_path: &PathBuf, serial: &str, cmd: &str) -> Result<String, Stri
     }
 }
 
+/// Restart adbd as root via the top-level `adb root` command.
+///
+/// NOTE: `adb shell root` does NOT do this — it runs a command named `root`
+/// inside the device shell, which does not exist, so it silently fails.
+/// The correct call is `adb -s <serial> root` (no `shell`).
+/// Returns Ok(true) if adbd restarted as root, Ok(false) if already root.
+/// Err if adb root is refused (Play Store / production image) or fails.
+pub fn adb_root(sdk_path: &PathBuf, serial: &str) -> Result<bool, String> {
+    let adb = sdk::get_adb_path(sdk_path);
+    let output = sdk::new_command(&adb)
+        .args(["-s", serial, "root"])
+        .output()
+        .map_err(|e| format!("ADB error: {}", e))?;
+    let out = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    let err = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    let combined = format!("{}{}", out, err);
+    if combined.contains("already running as root") {
+        Ok(false)
+    } else if combined.contains("restarting adbd as root") || output.status.success() {
+        Ok(true)
+    } else if combined.contains("cannot run as root")
+        || combined.contains("production build")
+        || combined.contains("not allowed")
+    {
+        Err("adb root refused (Play Store / production image)".into())
+    } else {
+        Err(format!("adb root failed: {}", combined.trim()))
+    }
+}
+
 pub fn setprop(sdk_path: &PathBuf, serial: &str, key: &str, value: &str) -> Result<(), String> {
     let escaped = value.replace('\'', "'\\''");
     shell(sdk_path, serial, &format!("setprop {} '{}'", key, escaped)).map(|_| ())

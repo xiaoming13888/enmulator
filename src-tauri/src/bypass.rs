@@ -9,7 +9,8 @@ use std::path::PathBuf;
 /// 2. If system is writable (adb remount was done), patch /system/build.prop directly
 ///    — this is the only method that reliably works on google_apis images
 pub fn bypass_detection(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
-    let _ = adb_bridge::shell(sdk_path, serial, "root");
+    // `adb shell root` is a no-op — use the top-level `adb root` command.
+    let _ = adb_bridge::adb_root(sdk_path, serial);
 
     let props = [
         ("ro.debuggable", "0"),

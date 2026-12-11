@@ -475,10 +475,27 @@ fn set_device_identity(
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
     let serial = format!("emulator-{}", dev.port);
 
-    // Restart adbd as root (google_apis only); Magisk `su` is the fallback for
-    // Play Store images where `adb root` is refused.
-    let _ = adb_bridge::shell(&sdk_path, &serial, "root");
-    let use_magisk = adb_bridge::has_magisk(&sdk_path, &serial);
+    // Restart adbd as root via `adb root` (google_apis images only).
+    // NOTE: `adb shell root` is a no-op (no `root` binary in the shell) — it
+    // must be the top-level `adb root` command. Magisk `su` is the fallback
+    // for Play Store images where `adb root` is refused.
+    let adb_root_ok = match adb_bridge::adb_root(&sdk_path, &serial) {
+        Ok(restarted) => {
+            if restarted {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    let use_magisk = !adb_root_ok && adb_bridge::has_magisk(&sdk_path, &serial);
+    if !adb_root_ok && !use_magisk {
+        return Err(
+            "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\n\
+            请先用“Magisk Root”给手机 root（需先停止手机），或改用 google_apis（非 Play Store）镜像。"
+                .into(),
+        );
+    }
     let set_prop = |key: &str, value: &str| -> Result<(), String> {
         if use_magisk {
             adb_bridge::magisk_resetprop(&sdk_path, &serial, key, value)

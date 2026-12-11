@@ -241,7 +241,8 @@ pub fn persist_identity(
     serial: &str,
     profile: &FingerprintProfile,
 ) -> Result<usize, String> {
-    let _ = adb_bridge::shell(sdk_path, serial, "root");
+    // `adb shell root` is a no-op — use the top-level `adb root` command.
+    let _ = adb_bridge::adb_root(sdk_path, serial);
     let _ = sdk::new_command(&sdk::get_adb_path(sdk_path))
         .args(["-s", serial, "remount"])
         .output();
@@ -262,9 +263,26 @@ pub fn apply_to_device(
     serial: &str,
     profile: &FingerprintProfile,
 ) -> Result<String, String> {
-    // Restart adbd as root (google_apis images only; Magisk `su` is the fallback)
-    let _ = adb_bridge::shell(sdk_path, serial, "root");
-    let use_magisk = adb_bridge::has_magisk(sdk_path, serial);
+    // Restart adbd as root via `adb root` (google_apis images only).
+    // NOTE: `adb shell root` is a no-op — it must be the top-level `adb root`.
+    // Magisk `su` is the fallback for Play Store images where `adb root` is refused.
+    let adb_root_ok = match adb_bridge::adb_root(sdk_path, serial) {
+        Ok(restarted) => {
+            if restarted {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    let use_magisk = !adb_root_ok && adb_bridge::has_magisk(sdk_path, serial);
+    if !adb_root_ok && !use_magisk {
+        return Err(
+            "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\
+            请先用“Magisk Root”给手机 root（需先停止手机），或改用 google_apis（非 Play Store）镜像。"
+                .into(),
+        );
+    }
 
     // (label, prop, value) — only non-empty fields are attempted
     let mut attempts: Vec<(&str, String, String)> = Vec::new();
