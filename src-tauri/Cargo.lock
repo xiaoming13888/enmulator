@@ -1007,26 +1007,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enmulator"
-version = "0.3.0"
-dependencies = [
- "actix-rt",
- "actix-web",
- "bytes",
- "chrono",
- "dirs 5.0.1",
- "dunce",
- "futures",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tokio",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2025,6 +2005,26 @@ dependencies = [
  "bitflags 2.11.1",
  "serde",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "laiyu-phone"
+version = "0.3.0"
+dependencies = [
+ "actix-rt",
+ "actix-web",
+ "bytes",
+ "chrono",
+ "dirs 5.0.1",
+ "dunce",
+ "futures",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tokio",
 ]
 
 [[package]]

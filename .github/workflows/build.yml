@@ -72,19 +72,19 @@ jobs:
           OUT="$BUNDLE/out"
           mkdir -p "$OUT"
           # macOS
-          ls "$BUNDLE"/dmg/*.dmg >/dev/null 2>&1 && cp "$BUNDLE"/dmg/*.dmg "$OUT/Enmulator_aarch64.dmg"
+          ls "$BUNDLE"/dmg/*.dmg >/dev/null 2>&1 && cp "$BUNDLE"/dmg/*.dmg "$OUT/LaiyuPhone_aarch64.dmg"
           # Windows
-          ls "$BUNDLE"/msi/*.msi >/dev/null 2>&1 && cp "$BUNDLE"/msi/*.msi "$OUT/Enmulator_x64_en-US.msi"
+          ls "$BUNDLE"/msi/*.msi >/dev/null 2>&1 && cp "$BUNDLE"/msi/*.msi "$OUT/LaiyuPhone_x64_en-US.msi"
           # Linux
-          ls "$BUNDLE"/deb/*.deb >/dev/null 2>&1 && cp "$BUNDLE"/deb/*.deb "$OUT/enmulator_amd64.deb"
-          ls "$BUNDLE"/appimage/*.AppImage >/dev/null 2>&1 && cp "$BUNDLE"/appimage/*.AppImage "$OUT/enmulator_amd64.AppImage"
+          ls "$BUNDLE"/deb/*.deb >/dev/null 2>&1 && cp "$BUNDLE"/deb/*.deb "$OUT/laiyu-phone_amd64.deb"
+          ls "$BUNDLE"/appimage/*.AppImage >/dev/null 2>&1 && cp "$BUNDLE"/appimage/*.AppImage "$OUT/laiyu-phone_amd64.AppImage"
           echo "=== staged artifacts ==="
           ls -la "$OUT"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: enmulator-${{ matrix.target }}
+          name: laiyu-phone-${{ matrix.target }}
           path: src-tauri/target/${{ matrix.target }}/release/bundle/out/*
           if-no-files-found: error
 

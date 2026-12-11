@@ -1,9 +1,13 @@
 [package]
-name = "enmulator"
+name = "laiyu-phone"
 version = "0.3.0"
-description = "Android Emulator Manager"
+description = "Laiyu virtual phone manager"
 authors = []
 edition = "2021"
+
+[[bin]]
+name = "LaiyuPhone"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

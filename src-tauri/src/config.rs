@@ -14,6 +14,9 @@ pub struct Config {
     pub default_tag: String,
     #[serde(default)]
     pub api_token: String,
+    /// Previous effective devices_dir awaiting data migration on next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_devices_migration_from: Option<String>,
 }
 
 impl Default for Config {
@@ -28,6 +31,7 @@ impl Default for Config {
             default_abi: "x86_64".to_string(),
             default_tag: "google_apis".to_string(),
             api_token: String::new(),
+            pending_devices_migration_from: None,
         }
     }
 }

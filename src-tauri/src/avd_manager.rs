@@ -152,7 +152,7 @@ pub fn create_avd(
     // an arm64 AVD created on an x86_64 PC would panic at start time.
     check_abi_host_compatible(abi)?;
 
-    let avd_name = format!("enmulator_{}", device_id);
+    let avd_name = format!("laiyu_{}", device_id);
     let avd_path = devices_dir.join(device_id);
     let avdmanager = sdk::get_avdmanager_path(sdk_path);
 

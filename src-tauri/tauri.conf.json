@@ -1,7 +1,7 @@
 {
-  "productName": "Enmulator",
+  "productName": "LaiyuPhone",
   "version": "0.3.0",
-  "identifier": "com.enmulator.manager",
+  "identifier": "com.laiyu.phone",
   "build": {
     "devUrl": "http://localhost:1420",
     "frontendDist": "../dist"
@@ -34,8 +34,8 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "Cross-platform Android Emulator Manager",
-    "longDescription": "Create, manage & spoof Android Virtual Devices with 66 pre-loaded device profiles. Built with Tauri 2 + React + Rust.",
+    "shortDescription": "Laiyu virtual phone manager",
+    "longDescription": "Create and manage Android virtual devices with 66 pre-loaded device profiles.",
     "macOS": {
       "minimumSystemVersion": "12.0"
     },

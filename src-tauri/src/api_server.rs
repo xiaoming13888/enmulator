@@ -205,7 +205,7 @@ async fn clone_device(
         return err(&e);
     }
 
-    let new_avd_name = format!("enmulator_{}", target_id);
+    let new_avd_name = format!("laiyu_{}", target_id);
     if let Err(e) = crate::avd_manager::register_avd_at_path(&new_avd_name, &dst_dir) {
         return err(&e);
     }
@@ -519,7 +519,7 @@ async fn screenshot(
         Ok(s) => s,
         Err(e) => return err(&e),
     };
-    let tmp = std::env::temp_dir().join(format!("enmulator_screenshot_{}.png", id));
+    let tmp = std::env::temp_dir().join(format!("laiyu_screenshot_{}.png", id));
     match adb_bridge::screenshot(&sdk_path, &serial, &tmp.to_string_lossy()) {
         Ok(()) => match std::fs::read(&tmp) {
             Ok(bytes) => {

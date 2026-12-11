@@ -218,7 +218,7 @@ pub fn patch_build_prop_identity(
     let new_content = new_lines.join("\n");
     let adb = sdk::get_adb_path(sdk_path);
     let tmp_local = std::env::temp_dir().join(format!(
-        "enmulator_build_{}.prop",
+        "laiyu_build_{}.prop",
         serial.replace([':', '/', '\\'], "_")
     ));
     std::fs::write(&tmp_local, new_content.as_bytes()).map_err(|e| e.to_string())?;

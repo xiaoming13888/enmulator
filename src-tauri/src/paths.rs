@@ -1,23 +1,80 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Base config directory:
-///   macOS  — ~/Library/Application Support/enmulator
-///   Linux  — ~/.config/enmulator
-///   Windows — %APPDATA%\enmulator
-pub fn config_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("enmulator")
-}
+fn base_config() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")) }
+fn base_data() -> PathBuf { dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")) }
+
+/// Base config directory (Laiyu branding; legacy name was "enmulator"):
+///   macOS ~/Library/Application Support/laiyu, Linux ~/.config/laiyu,
+///   Windows %APPDATA%\laiyu
+pub fn config_dir() -> PathBuf { base_config().join("laiyu") }
 
 /// Base data directory:
-///   macOS  — ~/Library/Application Support/enmulator
-///   Linux  — ~/.local/share/enmulator
-///   Windows — %LOCALAPPDATA%\enmulator
-pub fn data_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("enmulator")
+///   macOS ~/Library/Application Support/laiyu, Linux ~/.local/share/laiyu,
+///   Windows %APPDATA%\laiyu (dirs::data_dir is Roaming on Windows)
+pub fn data_dir() -> PathBuf { base_data().join("laiyu") }
+
+/// Move `old` to `new` only when old exists and new does not. Never merges
+/// into or deletes an existing new directory. Returns true if moved.
+pub fn migrate_dir(old: &Path, new: &Path) -> bool {
+    if !old.is_dir() || new.exists() { return false; }
+    if let Some(parent) = new.parent() { let _ = std::fs::create_dir_all(parent); }
+    std::fs::rename(old, new).is_ok()
+}
+
+/// One-time rebrand migration enmulator -> laiyu for config and data bases.
+/// Must run before any config/device load creates the new directories.
+pub fn migrate_legacy_dirs() {
+    migrate_dir(&base_config().join("enmulator"), &config_dir());
+    // On Windows/macOS config and data bases coincide; second call no-ops.
+    migrate_dir(&base_data().join("enmulator"), &data_dir());
+}
+
+fn tree_stats(path: &Path) -> (u64, u64) {
+    let mut files = 0u64; let mut bytes = 0u64;
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.is_file() { return (1, md.len()); }
+    }
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd.flatten() { let (f,b)=tree_stats(&e.path()); files+=f; bytes+=b; }
+    }
+    (files, bytes)
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? { let e=e?; copy_tree(&e.path(), &dst.join(e.file_name()))?; }
+        Ok(())
+    } else {
+        if let Some(parent)=dst.parent() { std::fs::create_dir_all(parent)?; }
+        std::fs::copy(src, dst)?; Ok(())
+    }
+}
+
+/// Move every entry of `old` into `new` without overwriting existing entries.
+/// Cross-drive safe: copy, verify file count + bytes, only then remove the
+/// source entry. Returns true when old is fully drained (or absent/equal).
+pub fn migrate_dir_contents(old: &Path, new: &Path) -> bool {
+    if old == new || !old.is_dir() { return true; }
+    if std::fs::create_dir_all(new).is_err() { return false; }
+    let mut complete = true;
+    let entries: Vec<_> = match std::fs::read_dir(old) { Ok(r)=>r.flatten().collect(), Err(_)=>return false };
+    for entry in entries {
+        let src = entry.path();
+        let dst = new.join(entry.file_name());
+        if dst.exists() { complete = false; continue; }
+        // Fast path: same-filesystem rename.
+        if std::fs::rename(&src, &dst).is_ok() { continue; }
+        let before = tree_stats(&src);
+        match copy_tree(&src, &dst) {
+            Ok(()) if tree_stats(&dst) == before => {
+                let removed = if src.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
+                if removed.is_err() { complete = false; }
+            }
+            _ => { complete = false; }
+        }
+    }
+    complete
 }
 
 pub fn config_file() -> PathBuf {
@@ -133,4 +190,36 @@ fn find_bundled_profiles() -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    fn tmp(name:&str)->PathBuf{ let d=std::env::temp_dir().join(format!("laiyu-mig-{}-{}",name,std::process::id())); let _=std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    #[test] fn migrate_dir_moves_only_when_new_absent(){
+        let base=tmp("dir"); let old=base.join("enmulator"); let new=base.join("laiyu");
+        std::fs::create_dir_all(old.join("devices")).unwrap();
+        std::fs::write(old.join("config.json"),"{}").unwrap();
+        assert!(migrate_dir(&old,&new));
+        assert!(new.join("config.json").exists() && !old.exists());
+        // both exist: no-op, nothing deleted
+        std::fs::create_dir_all(&old).unwrap(); std::fs::write(old.join("x"),"1").unwrap();
+        assert!(!migrate_dir(&old,&new));
+        assert!(old.join("x").exists() && new.join("config.json").exists());
+        let _=std::fs::remove_dir_all(&base);
+    }
+    #[test] fn migrate_contents_moves_and_never_overwrites(){
+        let base=tmp("contents"); let old=base.join("old"); let new=base.join("new");
+        std::fs::create_dir_all(old.join("dev1")).unwrap();
+        std::fs::write(old.join("devices.json"),"[]").unwrap();
+        std::fs::write(old.join("dev1/userdata.img"),vec![7u8;4096]).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("devices.json"),"keep").unwrap();
+        assert!(!migrate_dir_contents(&old,&new)); // devices.json conflict
+        assert_eq!(std::fs::read_to_string(new.join("devices.json")).unwrap(),"keep");
+        assert!(old.join("devices.json").exists()); // source kept
+        assert_eq!(std::fs::metadata(new.join("dev1/userdata.img")).unwrap().len(),4096);
+        assert!(!old.join("dev1").exists()); // moved entry drained
+        let _=std::fs::remove_dir_all(&base);
+    }
 }

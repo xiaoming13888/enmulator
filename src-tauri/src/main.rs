@@ -234,7 +234,7 @@ fn clone_device(
     }
     copy_dir(&src_dir, &dst_dir)?;
 
-    let new_avd_name = format!("enmulator_{}", target_id);
+    let new_avd_name = format!("laiyu_{}", target_id);
     // Register the cloned AVD with avdmanager so the emulator can find it by name
     avd_manager::register_avd_at_path(&new_avd_name, &dst_dir)?;
 
@@ -571,7 +571,7 @@ fn stop_screen_record(
     let dev = store.get(&id).ok_or("Device not found")?;
     let serial = format!("emulator-{}", dev.port);
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
-    let local_dir = std::env::temp_dir().join("enmulator_recordings");
+    let local_dir = std::env::temp_dir().join("laiyu_recordings");
     extras::stop_recording(&sdk_path, &serial, &id, &rec_store, &local_dir)
         .map(|p| p.to_string_lossy().to_string())
 }
@@ -1100,7 +1100,7 @@ fn root_with_magisk(
     );
 
     // Locate the ramdisk for this device's system image
-    // avd_name format: enmulator_{id}
+    // avd_name format: laiyu_{id} (legacy: enmulator_{id})
     let avd_dir = store.devices_dir.join(&dev.id);
     let config_ini = avd_dir.join("config.ini");
 
@@ -1252,7 +1252,7 @@ fn take_screenshot(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let out = std::env::temp_dir().join(format!("enmulator_{}_{}.png", id, stamp));
+    let out = std::env::temp_dir().join(format!("laiyu_{}_{}.png", id, stamp));
     adb_bridge::screenshot(&sdk_path, &serial, &out.to_string_lossy())?;
     Ok(out.to_string_lossy().to_string())
 }
@@ -1328,6 +1328,16 @@ fn set_sdk_path(config: tauri::State<Arc<Mutex<Config>>>, config_path_state: tau
     Ok(())
 }
 
+
+/// Effective devices directory for a config value ("devices" = platform default).
+fn effective_devices_dir(cfg: &Config) -> PathBuf {
+    if cfg.devices_dir != Config::default().devices_dir {
+        PathBuf::from(&cfg.devices_dir)
+    } else {
+        paths::devices_dir()
+    }
+}
+
 #[tauri::command]
 fn update_config(
     config: tauri::State<Arc<Mutex<Config>>>,
@@ -1343,7 +1353,20 @@ fn update_config(
 ) -> Result<(), String> {
     let mut cfg = config.lock().unwrap();
     if let Some(v) = sdk_path { cfg.sdk_path = Some(v); }
-    if let Some(v) = devices_dir { cfg.devices_dir = v; }
+    if let Some(v) = devices_dir {
+        // Record where the data currently lives so next startup can move it
+        // to the new location and rewrite AVD pointers (auto-migration).
+        let old_effective = effective_devices_dir(&cfg);
+        let new_effective = if v != Config::default().devices_dir {
+            PathBuf::from(&v)
+        } else {
+            paths::devices_dir()
+        };
+        if old_effective != new_effective {
+            cfg.pending_devices_migration_from = Some(old_effective.to_string_lossy().to_string());
+        }
+        cfg.devices_dir = v;
+    }
     if let Some(v) = api_server_port { cfg.api_server_port = v; }
     if let Some(v) = default_headless { cfg.default_headless = v; }
     if let Some(v) = auto_start_api { cfg.auto_start_api = v; }
@@ -1479,6 +1502,9 @@ fn install_cert(
 }
 
 fn main() {
+    // Rebrand migration: %APPDATA%\enmulator -> %APPDATA%\laiyu (etc.),
+    // before anything creates/loads the new directories.
+    paths::migrate_legacy_dirs();
     // Copy default profiles on first run
     paths::ensure_default_profiles();
 
@@ -1493,19 +1519,32 @@ fn main() {
         }
     }
 
-    // Use the configured devices_dir, or fall back to platform data dir
-    let devices_dir = if cfg.devices_dir != Config::default().devices_dir {
-        PathBuf::from(&cfg.devices_dir)
-    } else {
-        paths::devices_dir()
-    };
+    // Use the configured devices_dir, or fall back to platform data dir.
+    // If the user changed it in settings, move the existing device data to
+    // the new location first (copy-verify-then-remove; never overwrites).
+    let devices_dir = effective_devices_dir(&cfg);
+    if let Some(from) = cfg.pending_devices_migration_from.clone() {
+        let from_path = PathBuf::from(&from);
+        if paths::migrate_dir_contents(&from_path, &devices_dir) {
+            cfg.pending_devices_migration_from = None;
+            config::save(&config_path, &cfg);
+        }
+    }
 
     let running_emulators = cfg
         .sdk_path
         .as_ref()
         .map(|path| EmulatorStore::discover_running(&PathBuf::from(path.as_str())))
         .unwrap_or_default();
-    let store = Arc::new(DeviceStore::new(devices_dir, &running_emulators));
+    let store = Arc::new(DeviceStore::new(devices_dir.clone(), &running_emulators));
+    // Rewrite ~/.android/avd/<name>.ini pointers to the current data
+    // location so phones still start after a data-directory move.
+    for dev in store.list() {
+        let avd_dir = devices_dir.join(&dev.id);
+        if avd_dir.is_dir() {
+            let _ = avd_manager::register_avd_at_path(&dev.avd_name, &avd_dir);
+        }
+    }
     let existing = store.list();
     let emu_store = Arc::new(EmulatorStore::new(&existing));
     let rec_store = Arc::new(RecordingStore::new());
@@ -1595,5 +1634,5 @@ fn main() {
             list_host_files,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running enmulator");
+        .expect("error while running LaiyuPhone");
 }
