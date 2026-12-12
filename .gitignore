@@ -26,3 +26,6 @@ Desktop.ini
 *.AppImage
 *.deb
 *.rpm
+
+# IMEI module build intermediates (built zip is committed)
+src-tauri/imei-module/out/

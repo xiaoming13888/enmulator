@@ -1,0 +1,403 @@
+package com.laiyu.imei;
+
+import android.os.IBinder;
+import android.os.IInterface;
+import android.os.Parcel;
+import android.os.RemoteException;
+import android.telephony.SubscriptionManager;
+
+import java.io.FileDescriptor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * Binder-level IMEI interception, loaded by the Zygisk native module
+ * into selected processes (Settings, phone, SystemUI, dialer, ...).
+ *
+ * Why binder level: Settings -> About phone reads the IMEI through
+ * TelephonyManager.getImei(slot) / getPrimaryImei(), which crosses
+ * binder to com.android.phone (IPhoneSubInfo "iphonesubinfo" and
+ * ITelephony "phone" services). The stock emulator modem hardcodes
+ * its IMEI and ignores persist.radio.imei, so the only layer that can
+ * present each phone's own custom IMEI without patching the modem,
+ * framework, or TeleServices APK is the binder reply itself.
+ *
+ * Two installation points, both pass-through except for the IMEI /
+ * MEID / line-1-number transaction codes:
+ *  1. In com.android.phone: re-publish wrapped binders for
+ *     "iphonesubinfo" and "phone" via ServiceManager.addService, so
+ *     every client (Settings, privileged apps, `service call`) sees
+ *     the custom value.
+ *  2. In client processes: replace the ServiceManager.sCache entries
+ *     with wrapped binders, covering clients that cached the original
+ *     binder before (1) happened and the case where re-publishing is
+ *     refused by SELinux.
+ *
+ * Transaction codes are discovered at runtime from the AIDL Stub
+ * TRANSACTION_* fields and classified by method name (ImeiLogic), so
+ * no Android-version-specific code table is baked in. The custom
+ * values are read from system properties on every call via JNI
+ * (__system_property_get), so changing the identity in LaiyuPhone
+ * takes effect without reinstalling the module; only installing or
+ * updating the module itself needs a reboot (Zygisk injection).
+ *
+ * Everything is fail-open: any reflection/binder failure logs and
+ * leaves the stock behaviour untouched.
+ */
+public final class ImeiHook {
+
+    private static final String[] SERVICES = {"iphonesubinfo", "phone"};
+    private static final String[] STUB_CLASSES = {
+            "com.android.internal.telephony.IPhoneSubInfo$Stub",
+            "com.android.internal.telephony.ITelephony$Stub",
+    };
+
+    private static String processName = "";
+    private static boolean loggedRewrite = false;
+    private static boolean loggedPassThrough = false;
+
+    /** service name -> (transaction code -> {action, argKind}) */
+    private static final Map<String, Map<Integer, int[]>> CODE_MAPS =
+            new HashMap<String, Map<Integer, int[]>>();
+
+    private ImeiHook() {
+    }
+
+    // Implemented in the Zygisk native library (registered via JNI).
+    public static native String nativeGetProp(String key);
+
+    public static native void nativeLog(String message);
+
+    private static void log(String message) {
+        try {
+            nativeLog(message);
+        } catch (Throwable ignored) {
+            // Native lib not registered (host tests): stay silent.
+        }
+    }
+
+    /** Entry point called from native postAppSpecialize. */
+    public static void init(String proc) {
+        processName = proc == null ? "" : proc;
+        try {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    installLoop();
+                }
+            }, "laiyu-imei");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable e) {
+            log("init failed in " + processName + ": " + e);
+        }
+    }
+
+    /**
+     * The telephony services may not be published yet when this
+     * process starts (early boot), so poll until both are wrapped.
+     * Settings/phone get a long window; other processes a shorter
+     * one. The thread exits as soon as installation completes.
+     */
+    private static void installLoop() {
+        boolean important = processName.equals("com.android.phone")
+                || processName.equals("com.android.settings")
+                || processName.equals("com.android.systemui");
+        long deadline = System.currentTimeMillis()
+                + (important ? 10 * 60 * 1000L : 2 * 60 * 1000L);
+        boolean[] done = new boolean[SERVICES.length];
+        while (System.currentTimeMillis() < deadline) {
+            boolean all = true;
+            for (int i = 0; i < SERVICES.length; i++) {
+                if (!done[i]) {
+                    done[i] = installOne(SERVICES[i]);
+                }
+                all &= done[i];
+            }
+            if (all) {
+                log("installed in " + processName);
+                return;
+            }
+            try {
+                Thread.sleep(1000L);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+        log("install timed out in " + processName
+                + " iphonesubinfo=" + done[0] + " phone=" + done[1]);
+    }
+
+    private static boolean installOne(String service) {
+        try {
+            IBinder real = serviceManagerGet(service);
+            if (real == null) {
+                return false; // not published yet
+            }
+            if (real instanceof WrapperBinder) {
+                return true; // server-side wrapper already in place
+            }
+            WrapperBinder wrapper = new WrapperBinder(real, service);
+            if (processName.equals("com.android.phone")) {
+                // Server side: re-publish so all clients get the
+                // wrapper. Fall through to the cache wrap as well so
+                // this process's own TelephonyManager calls are
+                // covered even if addService is refused.
+                boolean published = serviceManagerAdd(service, wrapper);
+                log("phone: republish " + service + " -> " + published);
+                cachePut(service, wrapper);
+                return true;
+            }
+            return cachePut(service, wrapper);
+        } catch (Throwable e) {
+            log("installOne " + service + " failed in " + processName + ": " + e);
+            return false;
+        }
+    }
+
+    // ---- ServiceManager reflection (hidden API; platform processes
+    // ---- such as Settings/phone are exempt from hidden-API blocks,
+    // ---- other processes fail open) ----
+
+    private static Class<?> serviceManagerClass() throws Exception {
+        return Class.forName("android.os.ServiceManager");
+    }
+
+    private static IBinder serviceManagerGet(String name) throws Exception {
+        Method m = serviceManagerClass().getMethod("getService", String.class);
+        return (IBinder) m.invoke(null, name);
+    }
+
+    private static boolean serviceManagerAdd(String name, IBinder binder) {
+        try {
+            Method m = serviceManagerClass().getMethod(
+                    "addService", String.class, IBinder.class);
+            m.invoke(null, name, binder);
+            return true;
+        } catch (Throwable e1) {
+            try {
+                Method m = serviceManagerClass().getMethod("addService",
+                        String.class, IBinder.class, boolean.class, int.class);
+                m.invoke(null, name, binder, false, 0);
+                return true;
+            } catch (Throwable e2) {
+                log("addService " + name + " refused: " + e2);
+                return false;
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean cachePut(String name, IBinder binder) {
+        try {
+            Field f = serviceManagerClass().getDeclaredField("sCache");
+            f.setAccessible(true);
+            Map<String, IBinder> cache = (Map<String, IBinder>) f.get(null);
+            synchronized (cache) {
+                cache.put(name, binder);
+            }
+            return true;
+        } catch (Throwable e) {
+            log("sCache put " + name + " failed in " + processName + ": " + e);
+            return false;
+        }
+    }
+
+    // ---- Transaction-code discovery ----
+
+    private static Map<Integer, int[]> codeMap(String service) {
+        synchronized (CODE_MAPS) {
+            Map<Integer, int[]> map = CODE_MAPS.get(service);
+            if (map != null) {
+                return map;
+            }
+            map = new HashMap<Integer, int[]>();
+            String stubName = service.equals(SERVICES[0])
+                    ? STUB_CLASSES[0] : STUB_CLASSES[1];
+            try {
+                Class<?> stub = Class.forName(stubName);
+                for (Field f : stub.getDeclaredFields()) {
+                    String name = f.getName();
+                    if (!name.startsWith("TRANSACTION_")) {
+                        continue;
+                    }
+                    String method = name.substring("TRANSACTION_".length());
+                    int action = ImeiLogic.classifyMethod(method);
+                    if (action == ImeiLogic.ACTION_NONE) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    int code = f.getInt(null);
+                    map.put(code, new int[]{action, ImeiLogic.argKind(method)});
+                }
+                log("codeMap " + service + " entries=" + map.size()
+                        + " in " + processName);
+            } catch (Throwable e) {
+                log("codeMap " + service + " failed in " + processName + ": " + e);
+            }
+            CODE_MAPS.put(service, map);
+            return map;
+        }
+    }
+
+    private static int resolveSlot(int argKind, Parcel data) {
+        if (argKind == ImeiLogic.ARG_NONE || data == null) {
+            return 0;
+        }
+        int value;
+        Parcel copy = Parcel.obtain();
+        try {
+            copy.appendFrom(data, 0, data.dataSize());
+            copy.setDataPosition(0);
+            // Interface token layout (Parcel.writeInterfaceToken):
+            // int strict-mode mask + String descriptor. Parsed manually
+            // because readInterfaceToken() is a hidden API.
+            copy.readInt();
+            copy.readString();
+            value = copy.readInt();
+        } catch (Throwable e) {
+            return 0;
+        } finally {
+            copy.recycle();
+        }
+        if (argKind == ImeiLogic.ARG_SLOT) {
+            return value;
+        }
+        // Subscription id -> slot index; fall back to slot 0 (the
+        // emulator is single-SIM in practice, and slot 0 is the
+        // identity LaiyuPhone writes to persist.radio.imei).
+        try {
+            int slot = SubscriptionManager.getSlotIndex(value);
+            return slot >= 0 ? slot : 0;
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    private static String prop(String key) {
+        try {
+            String v = nativeGetProp(key);
+            return v == null ? "" : v.trim();
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    /** Rewrite a String reply parcel in place when a custom value applies. */
+    private static void maybeRewrite(String service, int[] actionAndArg,
+                                     Parcel data, Parcel reply) {
+        try {
+            reply.setDataPosition(0);
+            int exception = reply.readInt();
+            if (exception != 0) {
+                reply.setDataPosition(0);
+                return; // error reply: pass through untouched
+            }
+            String original = reply.readString();
+            int slot = resolveSlot(actionAndArg[1], data);
+            String replacement = ImeiLogic.replacement(
+                    actionAndArg[0], slot, original,
+                    prop("persist.radio.imei"),
+                    prop("persist.radio.imei2"),
+                    prop("persist.radio.meid"),
+                    prop("gsm.sim.phone_number"));
+            if (replacement == null || replacement.equals(original)) {
+                reply.setDataPosition(0);
+                if (!loggedPassThrough) {
+                    loggedPassThrough = true;
+                    log("pass-through " + service + " slot=" + slot
+                            + " stock=" + ImeiLogic.mask(original)
+                            + " in " + processName
+                            + " (no valid custom value)");
+                }
+                return;
+            }
+            reply.setDataSize(0);
+            reply.setDataPosition(0);
+            reply.writeNoException();
+            reply.writeString(replacement);
+            reply.setDataPosition(0);
+            if (!loggedRewrite) {
+                loggedRewrite = true;
+                log("rewrite " + service + " slot=" + slot
+                        + " stock=" + ImeiLogic.mask(original)
+                        + " custom=" + ImeiLogic.mask(replacement)
+                        + " in " + processName);
+            }
+        } catch (Throwable e) {
+            try {
+                reply.setDataPosition(0);
+            } catch (Throwable ignored) {
+            }
+            log("rewrite failed in " + processName + ": " + e);
+        }
+    }
+
+    /** Pass-through IBinder that rewrites selected String replies. */
+    static final class WrapperBinder implements IBinder {
+        private final IBinder real;
+        private final String service;
+
+        WrapperBinder(IBinder real, String service) {
+            this.real = real;
+            this.service = service;
+        }
+
+        @Override
+        public boolean transact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            int[] actionAndArg = codeMap(service).get(code);
+            boolean ok = real.transact(code, data, reply, flags);
+            if (ok && actionAndArg != null && reply != null
+                    && (flags & FLAG_ONEWAY) == 0) {
+                maybeRewrite(service, actionAndArg, data, reply);
+            }
+            return ok;
+        }
+
+        @Override
+        public String getInterfaceDescriptor() throws RemoteException {
+            return real.getInterfaceDescriptor();
+        }
+
+        @Override
+        public boolean pingBinder() {
+            return real.pingBinder();
+        }
+
+        @Override
+        public boolean isBinderAlive() {
+            return real.isBinderAlive();
+        }
+
+        @Override
+        public IInterface queryLocalInterface(String descriptor) {
+            // Force the AIDL Proxy path so transact() above is always
+            // in the loop, including inside com.android.phone itself.
+            return null;
+        }
+
+        @Override
+        public void dump(FileDescriptor fd, String[] args) throws RemoteException {
+            real.dump(fd, args);
+        }
+
+        @Override
+        public void dumpAsync(FileDescriptor fd, String[] args) throws RemoteException {
+            real.dumpAsync(fd, args);
+        }
+
+        @Override
+        public void linkToDeath(DeathRecipient recipient, int flags)
+                throws RemoteException {
+            real.linkToDeath(recipient, flags);
+        }
+
+        @Override
+        public boolean unlinkToDeath(DeathRecipient recipient, int flags) {
+            return real.unlinkToDeath(recipient, flags);
+        }
+    }
+}

@@ -1,0 +1,6 @@
+id=laiyu_imei
+name=Laiyu IMEI (per-phone custom IMEI)
+version=v1.0.0
+versionCode=100
+author=LaiyuPhone
+description=Shows each virtual phone's own custom IMEI (persist.radio.imei) in Settings and to privileged apps, instead of the emulator modem's hardcoded IMEI. Reboot required after install/update.

@@ -76,6 +76,23 @@ function generateIMEI(): string {
 
 type ApplyState = 'idle' | 'loading' | 'done' | 'error';
 
+interface ImeiModuleStatus {
+  magisk: boolean;
+  magisk_version: string | null;
+  zygisk_enabled: boolean | null;
+  module_installed: boolean;
+  module_version_code: number | null;
+  module_pending_reboot: boolean;
+  module_disabled: boolean;
+  bundled_version_code: number;
+  needs_update: boolean;
+  prop_imei: string;
+  telephony_imei: string | null;
+  android_api: number | null;
+  log_tail: string | null;
+  summary: string;
+}
+
 export default function DeviceIdentityPanel({ device_id, device_status, current_profile }: Props) {
   const [profiles, setProfiles] = useState<FingerprintProfile[]>([]);
   const [mode, setMode] = useState<'preset' | 'custom'>('preset');
@@ -103,6 +120,20 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
   const [applyMsg, setApplyMsg] = useState('');
   const [extrasState, setExtrasState] = useState<ApplyState>('idle');
   const [extrasMsg, setExtrasMsg] = useState('');
+
+  // Custom IMEI Magisk/Zygisk module
+  const [moduleStatus, setModuleStatus] = useState<ImeiModuleStatus | null>(null);
+  const [moduleState, setModuleState] = useState<ApplyState>('idle');
+  const [moduleMsg, setModuleMsg] = useState('');
+
+  useEffect(() => {
+    if (device_status === 'running') {
+      invoke<ImeiModuleStatus>('imei_module_status', { id: device_id })
+        .then(setModuleStatus)
+        .catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [device_id, device_status]);
 
   useEffect(() => {
     invoke<FingerprintProfile[]>('list_profiles').then(p => {
@@ -180,6 +211,45 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
       setApplyState('error');
       setApplyMsg(e?.message ?? String(e));
       setTimeout(() => setApplyState('idle'), 5000);
+    }
+  };
+
+  const refreshModuleStatus = async () => {
+    if (device_status !== 'running') {
+      setModuleMsg('请先启动手机再查看 IMEI 模块状态');
+      setModuleState('error');
+      return;
+    }
+    setModuleState('loading');
+    try {
+      const st = await invoke<ImeiModuleStatus>('imei_module_status', { id: device_id });
+      setModuleStatus(st);
+      setModuleMsg('');
+      setModuleState('idle');
+    } catch (e: any) {
+      setModuleMsg(e?.message ?? String(e));
+      setModuleState('error');
+    }
+  };
+
+  const handleInstallModule = async () => {
+    if (device_status !== 'running') {
+      setModuleMsg('请先启动手机再安装 IMEI 模块');
+      setModuleState('error');
+      return;
+    }
+    setModuleState('loading');
+    setModuleMsg('');
+    try {
+      const result = await invoke<string>('install_imei_module', { id: device_id });
+      setModuleMsg(result);
+      setModuleState('done');
+      const st = await invoke<ImeiModuleStatus>('imei_module_status', { id: device_id })
+        .catch(() => null);
+      if (st) setModuleStatus(st);
+    } catch (e: any) {
+      setModuleMsg(e?.message ?? String(e));
+      setModuleState('error');
     }
   };
 
@@ -390,6 +460,56 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
           style={{ marginLeft: 'auto' }}
         >
           {applyState === 'loading' ? '应用中…' : applyState === 'done' ? '✓ 已应用' : '应用身份'}
+        </button>
+      </div>
+
+      {/* ── Custom IMEI module (Magisk/Zygisk) ── */}
+      <div className="identity-extras-divider">自定义 IMEI 显示（Magisk 模块）</div>
+      <div className="identity-fields">
+        <div className="identity-field-row">
+          <span className="identity-hint" style={{ whiteSpace: 'pre-line' }}>
+            模拟器 modem 的 IMEI 是写死的，上面「应用身份」只能把自定义 IMEI 写进属性。
+            安装 IMEI 模块（需 Magisk + Zygisk）并重启手机后，设置→关于手机才会显示每台手机自己的 IMEI；
+            之后改 IMEI 只需重新「应用身份」，不用重装模块。没有 Magisk 时请先停机用「Magisk Root」root
+            （Play Store 镜像 adb root 会被拒绝，rootAVD 改 ramdisk 这条路可以），开机打开一次 Magisk App 后再装模块。
+          </span>
+        </div>
+        {moduleStatus && (
+          <div className="identity-field-row">
+            <span className="identity-hint" style={{ whiteSpace: 'pre-line' }}>
+              {moduleStatus.summary}
+              {moduleStatus.log_tail ? `\n模块日志（尾部）：\n${moduleStatus.log_tail}` : ''}
+            </span>
+          </div>
+        )}
+        {moduleMsg && (
+          <div className="identity-field-row">
+            <span
+              className={`identity-msg ${moduleState === 'error' ? 'identity-msg-error' : 'identity-msg-ok'}`}
+              style={{ whiteSpace: 'pre-line' }}
+            >
+              {moduleMsg}
+            </span>
+          </div>
+        )}
+      </div>
+      <div className="identity-actions">
+        <button
+          className="btn-primary"
+          onClick={refreshModuleStatus}
+          disabled={!isRunning || moduleState === 'loading'}
+        >
+          {moduleState === 'loading' ? '处理中…' : '刷新状态'}
+        </button>
+        <button
+          className="btn-primary"
+          onClick={handleInstallModule}
+          disabled={!isRunning || moduleState === 'loading'}
+          style={{ marginLeft: 'auto' }}
+        >
+          {moduleStatus?.module_installed && !moduleStatus?.needs_update
+            ? '重装 IMEI 模块'
+            : '安装/更新 IMEI 模块'}
         </button>
       </div>
 

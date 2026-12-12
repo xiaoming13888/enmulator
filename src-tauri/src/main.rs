@@ -12,6 +12,7 @@ mod api_server;
 mod set_proxy;
 mod bypass;
 mod paths;
+mod imei_module;
 
 use config::Config;
 use device::{Device, DeviceStore};
@@ -584,8 +585,11 @@ fn set_device_identity(
 
     // Read back what actually took effect and report it honestly.
     // The stock modem simulator hardcodes its IMEI and ignores
-    // persist.radio.imei, so Settings shows the modem's fixed IMEI,
-    // not the custom value — say so instead of claiming success.
+    // persist.radio.imei; the Laiyu IMEI Magisk/Zygisk module is what
+    // makes Settings report the custom value. Note the service-call
+    // read-back may bypass the module's client-side intercept, so a
+    // mismatch here is guidance, not proof of failure — Settings is
+    // authoritative.
     std::thread::sleep(std::time::Duration::from_millis(1500));
     let prop_imei = adb_bridge::getprop(&sdk_path, &serial, "persist.radio.imei")
         .unwrap_or_default();
@@ -605,9 +609,23 @@ fn set_device_identity(
             msg.push_str(&format!("；系统当前报告 IMEI {}", actual));
             if let Some(want) = &imei {
                 if !want.is_empty() && actual != want {
-                    msg.push_str(
-                        "（模拟器 modem 的 IMEI 是写死的，设置里显示的是这个固定值，                         自定义 IMEI 只能写进属性、改不了 modem 本身）",
-                    );
+                    let st = imei_module::status(&sdk_path, &serial);
+                    if st.module_installed && !st.module_pending_reboot {
+                        msg.push_str(
+                            "（service call 回读可能绕过模块的客户端拦截，请以设置→关于手机显示为准；\
+                             若设置里仍是固定值，确认已重启手机并查看下方模块状态/日志）",
+                        );
+                    } else if st.magisk {
+                        msg.push_str(
+                            "（模拟器 modem 的 IMEI 是写死的，需安装下方「IMEI 模块」并重启手机，\
+                             设置里才会显示自定义 IMEI）",
+                        );
+                    } else {
+                        msg.push_str(
+                            "（未检测到 Magisk：设置里只能显示 modem 固定 IMEI。\
+                             先用「Magisk Root」root 后安装 IMEI 模块并重启，才能显示自定义 IMEI）",
+                        );
+                    }
                 }
             }
         }
@@ -1302,6 +1320,46 @@ fn hide_root(
     adb_bridge::hide_root_core(&sdk_path, &serial, &packages)
 }
 
+// ── Custom IMEI module (Magisk/Zygisk) ──
+
+/// Honest status of the custom-IMEI chain: Magisk? Zygisk enabled?
+/// module installed/version? property value? telephony-reported IMEI?
+#[tauri::command]
+fn imei_module_status(
+    config: tauri::State<Arc<Mutex<Config>>>,
+    store: tauri::State<Arc<DeviceStore>>,
+    id: String,
+) -> Result<imei_module::ImeiModuleStatus, String> {
+    let dev = store.get(&id).ok_or("Device not found")?;
+    if dev.status != "running" {
+        return Err("请先启动手机再查看 IMEI 模块状态".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    Ok(imei_module::status(&sdk_path, &serial))
+}
+
+/// Install/update the bundled Laiyu IMEI module (enables Zygisk,
+/// pushes laiyu-imei.zip, magisk --install-module). Reboot required.
+#[tauri::command]
+fn install_imei_module(
+    config: tauri::State<Arc<Mutex<Config>>>,
+    store: tauri::State<Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let dev = store.get(&id).ok_or("Device not found")?;
+    if dev.status != "running" {
+        return Err("请先启动手机再安装 IMEI 模块".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    imei_module::install(&sdk_path, &serial)
+}
+
 // ── Screenshot ──
 
 #[tauri::command]
@@ -1698,6 +1756,8 @@ fn main() {
             root_with_magisk,
             install_magisk_apk,
             hide_root,
+            imei_module_status,
+            install_imei_module,
             take_screenshot,
             bypass_detection,
             install_cert,
