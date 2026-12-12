@@ -26,7 +26,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
 
       - name: Setup Node
         uses: actions/setup-node@v5
