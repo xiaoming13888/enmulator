@@ -13,6 +13,7 @@ mod set_proxy;
 mod bypass;
 mod paths;
 mod imei_module;
+mod magisk_root;
 
 use config::Config;
 use device::{Device, DeviceStore};
@@ -191,6 +192,7 @@ fn delete_device(
             if dev.status == "running" {
                 emu_store.stop(&sdk_path, &dev.avd_name, dev.port);
             }
+            set_proxy::stop_forwarder(&id);
             // Unregister from avdmanager to avoid orphaned .ini files
             let _ = avd_manager::delete_avd(&sdk_path, &dev.avd_name);
         }
@@ -251,11 +253,30 @@ fn clone_device(
         root_enabled: false,
         adb_enabled: source.adb_enabled,
         writable_system: false,
+        magisk_root_enabled: source.magisk_root_enabled,
         identity: source.identity.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     store.insert(cloned.clone());
     Ok(cloned)
+}
+
+/// This device's own Magisk-patched ramdisk, when Magisk Root is
+/// enabled for it and the file exists. Passed as `-ramdisk` on
+/// LaiyuPhone launches only; external launches boot stock (no root).
+fn patched_ramdisk_for(store: &DeviceStore, dev: &Device) -> Option<PathBuf> {
+    if !dev.magisk_root_enabled {
+        return None;
+    }
+    let path = store
+        .devices_dir
+        .join(&dev.id)
+        .join(magisk_root::PATCHED_RAMDISK_NAME);
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 // ── Emulator lifecycle ──
@@ -281,11 +302,17 @@ fn start_device(
             .find(|p| &p.name == name)
     });
 
-    let port = emu_store.start(&sdk_path, &dev.avd_name, headless)?;
+    let ramdisk = patched_ramdisk_for(&store, &dev);
+    let proxy_cfg_saved = proxy_store.get(&id);
+    let launch_proxy = set_proxy::launch_proxy_url(&id, proxy_cfg_saved.as_ref());
+    let port = emu_store.start(&sdk_path, &dev.avd_name, headless, ramdisk.as_ref(), launch_proxy.as_deref())?;
     store.update_port(&id, port);
     store.update_status(&id, "running");
 
-    // Re-apply identity (IMEI, operator, phone) and persisted proxy after boot.
+    // Re-apply identity after boot. The proxy itself is applied via
+    // the emulator -http-proxy launch argument (auth/SOCKS5 capable);
+    // clear any guest global http_proxy left from a live toggle so
+    // traffic is not proxied twice.
     let proxy_cfg = proxy_store.get(&id).filter(|p| p.enabled);
     let identity = dev.identity.clone();
     if profile.is_some() || proxy_cfg.is_some() || identity.is_some() {
@@ -316,12 +343,11 @@ fn start_device(
                     eprintln!("identity re-apply: radio restart failed: {}", e);
                 }
             }
-            if let Some(pc) = proxy_cfg {
-                let _ = adb_bridge::shell(
-                    &sdk,
-                    &serial,
-                    &format!("settings put global http_proxy {}:{}", pc.host, pc.port),
-                );
+            if proxy_cfg.is_some() {
+                match apply_proxy_live(&sdk, &serial, None) {
+                    Ok(_) => eprintln!("proxy: launch-arg proxy active, guest global cleared"),
+                    Err(e) => eprintln!("proxy guest-global clear failed: {}", e),
+                }
             }
         });
     }
@@ -339,6 +365,7 @@ fn stop_device(
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
     let dev = store.get(&id).ok_or("Device not found")?;
     emu_store.stop(&sdk_path, &dev.avd_name, dev.port);
+    set_proxy::stop_forwarder(&id);
     store.update_status(&id, "stopped");
     Ok(())
 }
@@ -403,6 +430,100 @@ fn install_apk(config: tauri::State<Arc<Mutex<Config>>>, store: tauri::State<Arc
 }
 
 // ── Proxy ──
+
+/// Apply (or clear) the proxy on a running device and read it back.
+/// Retries a few times: right after boot the settings provider may
+/// not be ready yet. Honest result either way.
+fn apply_proxy_live(
+    sdk_path: &PathBuf,
+    serial: &str,
+    cfg: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let (cmd, expected) = match cfg {
+        Some(pc) => (
+            set_proxy::proxy_apply_command(&pc.host, pc.port),
+            Some(set_proxy::proxy_value(&pc.host, pc.port)),
+        ),
+        None => (set_proxy::PROXY_CLEAR_COMMAND.to_string(), None),
+    };
+    let mut last = String::new();
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        match adb_bridge::shell(sdk_path, serial, &cmd) {
+            Ok(_) => match adb_bridge::shell(sdk_path, serial, set_proxy::PROXY_GET_COMMAND) {
+                Ok(readback) => {
+                    if set_proxy::proxy_readback_ok(expected.as_deref(), &readback) {
+                        return Ok(match &expected {
+                            Some(v) => format!("代理已应用到运行中的手机（{}，已回读确认）", v),
+                            None => "代理已关闭（已回读确认，手机当前无代理）".to_string(),
+                        });
+                    }
+                    last = format!("回读为「{}」", readback.trim());
+                }
+                Err(e) => last = e,
+            },
+            Err(e) => last = e,
+        }
+    }
+    Err(format!(
+        "代理设置未能在手机上确认生效（{}）。配置已保存，手机下次启动时会自动重试应用。",
+        last
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceProxyState {
+    /// Saved config with the password removed (never echoed).
+    config: Option<ProxyConfig>,
+    has_password: bool,
+    running: bool,
+    /// What the running phone currently reports (`settings get
+    /// global http_proxy`), None = no proxy / not running / unreadable.
+    device_value: Option<String>,
+}
+
+/// Saved per-phone proxy + live device read-back for the UI.
+#[tauri::command]
+fn get_device_proxy(
+    config: tauri::State<Arc<Mutex<Config>>>,
+    store: tauri::State<Arc<DeviceStore>>,
+    proxy_store: tauri::State<Arc<ProxyStore>>,
+    id: String,
+) -> Result<DeviceProxyState, String> {
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    let running = dev.status == "running" && dev.port != 0;
+    let device_value = if running {
+        config
+            .lock()
+            .unwrap()
+            .sdk_path
+            .as_ref()
+            .and_then(|sdk| {
+                let serial = format!("emulator-{}", dev.port);
+                adb_bridge::shell(&PathBuf::from(sdk), &serial, set_proxy::PROXY_GET_COMMAND).ok()
+            })
+            .and_then(|out| set_proxy::parse_device_proxy(&out))
+    } else {
+        None
+    };
+    let saved = proxy_store.get(&id);
+    Ok(DeviceProxyState {
+        has_password: saved
+            .as_ref()
+            .and_then(|c| c.password.as_ref())
+            .map(|p| !p.is_empty())
+            .unwrap_or(false),
+        config: saved.map(|c| c.sanitized()),
+        running,
+        device_value,
+    })
+}
+
+/// Save this phone's proxy config (works while stopped — applied
+/// automatically on next start/boot) and live-apply + read back
+/// when the phone is running. Returns a Chinese status.
 #[tauri::command]
 fn set_device_proxy(
     config: tauri::State<Arc<Mutex<Config>>>,
@@ -412,23 +533,71 @@ fn set_device_proxy(
     host: String,
     port: u16,
     enabled: bool,
-) -> Result<(), String> {
-    let dev = store.get(&id).ok_or("Device not found")?;
-    if dev.status != "running" {
-        return Err("Device must be running to set proxy".into());
-    }
-    let serial = format!("emulator-{}", dev.port);
-    let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
-
-    if enabled {
-        let proxy_cmd = format!("{}:{}", host, port);
-        adb_bridge::shell(&sdk_path, &serial, &format!("settings put global http_proxy {}", proxy_cmd))?;
-        proxy_store.set(&id, ProxyConfig { host: host.clone(), port, enabled: true });
+    kind: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<String, String> {
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    set_proxy::validate_proxy(&host, port)?;
+    let kind = match kind.as_deref() {
+        None | Some("http") => "http".to_string(),
+        Some("socks5") => "socks5".to_string(),
+        Some(other) => return Err(format!("不支持的代理类型「{}」，只支持 HTTP/HTTPS 或 SOCKS5", other)),
+    };
+    let username = username.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    // Password: empty input keeps the saved one (UI never echoes it);
+    // clearing the username clears the password too.
+    let previous = proxy_store.get(&id);
+    let password = if username.is_none() {
+        None
     } else {
-        adb_bridge::shell(&sdk_path, &serial, "settings put global http_proxy :0")?;
-        proxy_store.remove(&id);
+        match password.filter(|p| !p.is_empty()) {
+            Some(p) => Some(p),
+            None => previous.and_then(|c| c.password),
+        }
+    };
+    let cfg = ProxyConfig {
+        host: host.trim().to_string(),
+        port,
+        enabled,
+        kind,
+        username,
+        password,
+    };
+    proxy_store.set(&id, cfg.clone());
+    let needs_restart = cfg.is_socks5() || cfg.has_auth();
+    if dev.status != "running" || dev.port == 0 {
+        return Ok(if enabled {
+            format!(
+                "代理 {} 已保存（手机未运行）。启动手机时自动应用{}。",
+                cfg.display(),
+                if needs_restart { "（带账号/SOCKS5 通过启动参数应用）" } else { "" }
+            )
+        } else {
+            "代理已关闭并保存（手机未运行，下次启动不走代理）。".to_string()
+        });
     }
-    Ok(())
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?,
+    );
+    let serial = format!("emulator-{}", dev.port);
+    if !enabled {
+        // Clear the guest global now; a launch-arg proxy from this
+        // session fully disappears on restart.
+        let _ = apply_proxy_live(&sdk_path, &serial, None);
+        set_proxy::stop_forwarder(&id);
+        return Ok(
+            "代理已关闭并保存。若本次运行启动时带了代理参数，停止再启动后完全移除。".to_string(),
+        );
+    }
+    if needs_restart {
+        return Ok(format!(
+            "代理 {} 已保存。带账号密码/SOCKS5 的代理通过启动参数应用，需重启手机后生效：请停止再启动这台手机（当前运行不受影响）。",
+            cfg.display()
+        ));
+    }
+    // Plain HTTP without auth can apply live via the guest setting.
+    apply_proxy_live(&sdk_path, &serial, Some(&cfg))
 }
 
 #[tauri::command]
@@ -533,11 +702,10 @@ fn set_device_identity(
     };
     let use_magisk = !adb_root_ok && adb_bridge::has_magisk(&sdk_path, &serial);
     if !adb_root_ok && !use_magisk {
-        return Err(
-            "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\n\
-            请先用“Magisk Root”给手机 root（需先停止手机），或改用 google_apis（非 Play Store）镜像。"
-                .into(),
-        );
+        return Err(format!(
+            "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\n{}",
+            magisk_root::ROOT_GUIDANCE
+        ));
     }
     let set_prop = |key: &str, value: &str| -> Result<(), String> {
         if use_magisk {
@@ -896,7 +1064,9 @@ async fn batch_start(
             fingerprint::list_profiles(&paths::profiles_dir())
                 .into_iter().find(|p| &p.name == name)
         });
-        match emu_store.start(&sdk_path, &dev.avd_name, headless) {
+        let ramdisk = patched_ramdisk_for(&store, &dev);
+        let launch_proxy = set_proxy::launch_proxy_url(id, proxy_store.get(id).as_ref());
+        match emu_store.start(&sdk_path, &dev.avd_name, headless, ramdisk.as_ref(), launch_proxy.as_deref()) {
             Ok(port) => {
                 store.update_port(id, port);
                 store.update_status(id, "running");
@@ -911,12 +1081,8 @@ async fn batch_start(
                         if let Some(fp) = profile {
                             let _ = fingerprint::apply_to_device(&sdk, &serial, &fp);
                         }
-                        if let Some(pc) = proxy_cfg {
-                            let _ = adb_bridge::shell(
-                                &sdk,
-                                &serial,
-                                &format!("settings put global http_proxy {}:{}", pc.host, pc.port),
-                            );
+                        if proxy_cfg.is_some() {
+                            let _ = apply_proxy_live(&sdk, &serial, None);
                         }
                     });
                 }
@@ -1097,10 +1263,11 @@ fn toggle_root(
             Ok("Root enabled (adb root — ADB daemon runs as root)".to_string())
         } else if combined.contains("cannot run as root") || combined.contains("production build") || combined.contains("not allowed") {
             Err(
-                "adb root is not supported on this system image.\n\n\
-                ✓ Use a 'google_apis' (non-Play Store) system image for adb root.\n\
-                ✓ For Play Store images, use 'Magisk Root' instead (device must be stopped first)."
-                .to_string()
+                format!(
+                    "此系统镜像不支持 adb root（Play Store 镜像会拒绝）。\n\
+                     可改用 google_apis（非 Play Store）镜像，或用 Magisk Root：{}",
+                    magisk_root::ROOT_GUIDANCE
+                )
             )
         } else {
             Err(format!(
@@ -1171,131 +1338,559 @@ fn toggle_writable_system(
     }
 }
 
-// ── rootAVD (Magisk) integration ──
+// ── Magisk Root (beta.131: headless, per-AVD, verified) ──
 
+/// Wait for `sys.boot_completed=1` on `serial`, logging progress.
+/// Hard timeout: a phone that never finishes booting is an error,
+/// not a silent success.
+fn wait_boot_completed_logged(
+    sdk_path: &PathBuf,
+    serial: &str,
+    timeout_secs: u64,
+    log_path: &PathBuf,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if let Ok(out) = magisk_root::adb(
+            sdk_path,
+            serial,
+            &["shell", "getprop", "sys.boot_completed"],
+            std::time::Duration::from_secs(15),
+            log_path,
+        ) {
+            if out.stdout.trim() == "1" {
+                magisk_root::log_line(log_path, "[boot_completed=1]");
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "等待手机开机完成超时（{} 秒，sys.boot_completed 未变为 1）",
+                timeout_secs
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+/// `su -c 'magisk -v'` with a few retries (the Magisk daemon may
+/// need a moment after boot). Returns the raw output, if any.
+fn magisk_version_via_su(
+    sdk_path: &PathBuf,
+    serial: &str,
+    log_path: &PathBuf,
+) -> Option<String> {
+    for attempt in 0..6 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        if let Ok(out) = magisk_root::adb(
+            sdk_path,
+            serial,
+            &["shell", "su -c 'magisk -v'"],
+            std::time::Duration::from_secs(20),
+            log_path,
+        ) {
+            let text = out.stdout.trim().to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// Stop the emulator process and cold-start it with the patched
+/// ramdisk, then verify boot + Magisk version. Updates the store.
+/// Returns the new port.
+#[allow(clippy::too_many_arguments)]
+fn cold_start_with_ramdisk(
+    sdk_path: &PathBuf,
+    store: &DeviceStore,
+    emu_store: &EmulatorStore,
+    dev: &Device,
+    headless: bool,
+    patched: &PathBuf,
+    stock_sha256: &str,
+    patched_sha256: &str,
+    log_path: &PathBuf,
+    launch_proxy: Option<&str>,
+) -> Result<u16, String> {
+    magisk_root::log_line(log_path, "[step] 停止模拟器进程，准备冷启动");
+    emu_store.stop(sdk_path, &dev.avd_name, dev.port);
+    store.update_status(&dev.id, "stopped");
+    // Give the old process/serial time to disappear so the new
+    // cold boot is not confused with the pre-root session.
+    for _ in 0..15 {
+        if dev.port == 0 || !EmulatorStore::is_alive(sdk_path, dev.port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    magisk_root::log_line(
+        log_path,
+        &format!("[step] 冷启动（-ramdisk {}）", patched.display()),
+    );
+    let port = emu_store
+        .start(sdk_path, &dev.avd_name, headless, Some(patched), launch_proxy)
+        .map_err(|e| format!("冷启动失败：{}", e))?;
+    store.update_port(&dev.id, port);
+    store.update_status(&dev.id, "running");
+    let serial = format!("emulator-{}", port);
+    magisk_root::log_line(log_path, &format!("[step] 等待开机完成（{}）", serial));
+    wait_boot_completed_logged(sdk_path, &serial, 300, log_path)?;
+    magisk_root::log_line(log_path, "[step] 验证 su / Magisk 版本");
+    let version_out = magisk_version_via_su(sdk_path, &serial, log_path);
+    magisk_root::verify_root_success(stock_sha256, Some(patched_sha256), version_out.as_deref())
+        .map_err(|e| {
+            format!(
+                "{}。若手机里 Magisk App 提示「需要附加设置」，请打开 Magisk App 一次完成设置，\
+                 然后在 LaiyuPhone 里停止再启动这台手机（不要用 Android Studio 启动），再点「Magisk Root」重新验证。",
+                e
+            )
+        })?;
+    Ok(port)
+}
+
+/// Magisk Root state machine:
+///   running device → verify asset/stock → patch in guest with the
+///   official boot_patch.sh on a fake boot image → per-AVD patched
+///   ramdisk → install Magisk App 30.6 → stop → cold start
+///   `-ramdisk` → verify `magisk -v` → enable Zygisk → cold start
+///   again → verify Magisk + Zygisk.
+/// Every step is logged to `<device dir>/magisk-root.log`; any
+/// failure is a Chinese error with the log tail.
 #[tauri::command]
 fn root_with_magisk(
     config: tauri::State<Arc<Mutex<Config>>>,
     store: tauri::State<Arc<DeviceStore>>,
+    emu_store: tauri::State<Arc<EmulatorStore>>,
+    proxy_store: tauri::State<Arc<ProxyStore>>,
     id: String,
 ) -> Result<String, String> {
-    let dev = store.get(&id).ok_or("Device not found")?;
-    if dev.status != "running" {
-        return Err("Device must be running to root with Magisk (rootAVD needs adb to install Magisk and reboot)".into());
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err(magisk_root::NOT_RUNNING_ERROR.into());
     }
-    let sdk_path = PathBuf::from(
-        config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?
+    let (sdk_path, headless) = {
+        let cfg = config.lock().unwrap();
+        (
+            PathBuf::from(cfg.sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?),
+            cfg.default_headless,
+        )
+    };
+    let avd_dir = store.devices_dir.join(&dev.id);
+    let log_path = avd_dir.join(magisk_root::ROOT_LOG_NAME);
+    let _ = std::fs::create_dir_all(&avd_dir);
+    let _ = std::fs::write(
+        &log_path,
+        format!(
+            "Magisk Root 日志（{}，Magisk {}）\nSDK: {}\n设备: {} ({})\n",
+            chrono::Utc::now().to_rfc3339(),
+            magisk_root::MAGISK_VERSION,
+            sdk_path.display(),
+            dev.display_name,
+            dev.avd_name
+        ),
+    );
+    let fail = |msg: String| -> String {
+        magisk_root::log_line(&log_path, &format!("[失败] {}", msg));
+        format!(
+            "{}\n\n日志文件：{}\n日志尾部：\n{}",
+            msg,
+            log_path.display(),
+            magisk_root::log_tail(&log_path, 30)
+        )
+    };
+
+    let adb_path = sdk::get_adb_path(&sdk_path);
+    if !adb_path.exists() {
+        return Err(fail(format!(
+            "找不到 adb：{}（请检查设置里的 SDK 路径，当前 {}）",
+            adb_path.display(),
+            sdk_path.display()
+        )));
+    }
+    let serial = format!("emulator-{}", dev.port);
+
+    // 1. Bundled Magisk 30.6 asset: exists + pinned SHA + version.
+    let apk = match magisk_root::bundled_magisk_apk() {
+        Some(p) => p,
+        None => {
+            return Err(fail(format!(
+                "内置 Magisk 资产 {} 未找到（打包资源缺失），无法 Root",
+                magisk_root::MAGISK_ASSET_NAME
+            )))
+        }
+    };
+    if let Err(e) = magisk_root::verify_magisk_asset(&apk) {
+        return Err(fail(e));
+    }
+    magisk_root::log_line(
+        &log_path,
+        &format!(
+            "[step] 内置 Magisk {} 资产校验通过：{}（SHA-256 {}）",
+            magisk_root::MAGISK_VERSION,
+            apk.display(),
+            magisk_root::MAGISK_ASSET_SHA256
+        ),
     );
 
-    // Locate the ramdisk for this device's system image
-    // avd_name format: laiyu_{id} (legacy: enmulator_{id})
-    let avd_dir = store.devices_dir.join(&dev.id);
-    let config_ini = avd_dir.join("config.ini");
+    // 2. Stock ramdisk (read-only source; shared image untouched).
+    let stock = match magisk_root::stock_ramdisk(&sdk_path, &avd_dir) {
+        Ok(s) => s,
+        Err(e) => return Err(fail(e)),
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(warning) = magisk_root::shared_image_warning(&stock) {
+        magisk_root::log_line(&log_path, &format!("[警告] {}", warning));
+        notes.push(warning);
+    }
+    let stock_sha256 = match magisk_root::file_sha256_hex(&stock.source) {
+        Ok(h) => h,
+        Err(e) => return Err(fail(e)),
+    };
+    let magic = match std::fs::read(&stock.source) {
+        Ok(bytes) => bytes.into_iter().take(8).collect::<Vec<u8>>(),
+        Err(e) => return Err(fail(format!("读取原版 ramdisk 失败：{}", e))),
+    };
+    let compression = match magisk_root::ramdisk_compression(&magic) {
+        Ok(c) => c,
+        Err(e) => return Err(fail(e)),
+    };
+    magisk_root::log_line(
+        &log_path,
+        &format!(
+            "[step] 原版 ramdisk 来源 {}（SHA-256 {}，压缩 {:?}）；共享镜像 {} 不会被修改",
+            stock.source.display(),
+            stock_sha256,
+            compression,
+            stock.shared.display()
+        ),
+    );
 
-    // Read the system image path from config.ini
-    let ini_content = std::fs::read_to_string(&config_ini)
-        .map_err(|e| format!("Cannot read config.ini: {}", e))?;
+    // 3. Guest must be booted; identify its ABI.
+    if let Err(e) = wait_boot_completed_logged(&sdk_path, &serial, 180, &log_path) {
+        return Err(fail(e));
+    }
+    let abi_out = match magisk_root::adb_ok(
+        &sdk_path,
+        &serial,
+        &["shell", "getprop", "ro.product.cpu.abi"],
+        std::time::Duration::from_secs(20),
+        &log_path,
+        "读取手机 CPU 架构",
+    ) {
+        Ok(o) => o,
+        Err(e) => return Err(fail(e)),
+    };
+    let guest_abi = abi_out.stdout.trim().to_string();
+    magisk_root::log_line(&log_path, &format!("[step] 手机 ABI {}", guest_abi));
 
-    // config.ini uses either "key=value" or "key = value" format
-    let image_sysdir = ini_content.lines()
-        .find(|l| {
-            let t = l.trim();
-            t.starts_with("image.sysdir.1")
-                && t[14..].trim_start().starts_with('=')
-        })
-        .and_then(|l| l.splitn(2, '=').nth(1))
-        .map(|v| v.trim().to_string())
-        .ok_or_else(|| format!(
-            "Cannot find image.sysdir.1 in config.ini.\nPath: {}\nContent preview: {}",
-            config_ini.display(),
-            ini_content.lines().take(10).collect::<Vec<_>>().join(" | ")
-        ))?;
+    // 4. Extract official patch assets on the host, push to guest.
+    let host_tmp = std::env::temp_dir().join(format!("laiyu-magisk-patch-{}", dev.id));
+    let _ = std::fs::remove_dir_all(&host_tmp);
+    let asset_names = match magisk_root::extract_patch_assets(&apk, &guest_abi, &host_tmp) {
+        Ok(n) => n,
+        Err(e) => return Err(fail(e)),
+    };
+    let guest_dir = "/data/local/tmp/laiyu-magisk-patch";
+    let push_timeout = std::time::Duration::from_secs(120);
+    let setup_cmd = format!("mkdir -p {} && rm -rf {}/*", guest_dir, guest_dir);
+    if let Err(e) = magisk_root::adb_ok(
+        &sdk_path, &serial, &["shell", &setup_cmd],
+        std::time::Duration::from_secs(30), &log_path, "准备手机内补丁目录",
+    ) {
+        return Err(fail(e));
+    }
+    for name in &asset_names {
+        let local = host_tmp.join(name);
+        let remote = format!("{}/{}", guest_dir, name);
+        if let Err(e) = magisk_root::adb_ok(
+            &sdk_path, &serial,
+            &["push", &local.to_string_lossy(), &remote],
+            push_timeout, &log_path, &format!("推送 {}", name),
+        ) {
+            return Err(fail(e));
+        }
+    }
+    if let Err(e) = magisk_root::adb_ok(
+        &sdk_path, &serial,
+        &["push", &stock.source.to_string_lossy(), &format!("{}/stock-ramdisk.img", guest_dir)],
+        push_timeout, &log_path, "推送原版 ramdisk 副本",
+    ) {
+        return Err(fail(e));
+    }
+    magisk_root::log_line(&log_path, "[step] Magisk 官方补丁资产与原版 ramdisk 副本已推送到手机");
 
-    let ramdisk = sdk_path.join(&image_sysdir).join("ramdisk.img");
-    if !ramdisk.exists() {
-        return Err(format!("ramdisk.img not found at: {}", ramdisk.display()));
+    // 5. Phase A in guest: decompress + cpio status + size.
+    let run_guest_script = |script: &str, name: &str, timeout_secs: u64| -> Result<magisk_root::Captured, String> {
+        let local = host_tmp.join(name);
+        std::fs::write(&local, script).map_err(|e| format!("写补丁脚本失败：{}", e))?;
+        magisk_root::adb_ok(
+            &sdk_path, &serial,
+            &["push", &local.to_string_lossy(), &format!("{}/{}", guest_dir, name)],
+            push_timeout, &log_path, "推送补丁脚本",
+        )?;
+        magisk_root::adb(
+            &sdk_path, &serial,
+            &["shell", &format!("sh {}/{}", guest_dir, name)],
+            std::time::Duration::from_secs(timeout_secs), &log_path,
+        )
+    };
+    let phase_a = match run_guest_script(&magisk_root::guest_phase_a_script(compression), "phase_a.sh", 180) {
+        Ok(o) => o,
+        Err(e) => return Err(fail(e)),
+    };
+    if !phase_a.success {
+        return Err(fail(format!(
+            "手机内解压原版 ramdisk 失败（exit {:?}）：{}{}",
+            phase_a.code, phase_a.stdout.trim(), phase_a.stderr.trim()
+        )));
+    }
+    let cpio_status: i32 = magisk_root::parse_marker(&phase_a.stdout, "CPIO_STATUS=")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-1);
+    if cpio_status & 3 == 1 {
+        return Err(fail(
+            "原版 ramdisk 来源已经被 Magisk 改过（共享系统镜像可能被旧版 rootAVD 就地 patch，且没有可用的 .backup 原版）。\
+             已中止，未修改任何文件。请先把系统镜像恢复原版（在 Android Studio 里重新安装该系统镜像，\
+             或把 ramdisk.img.backup 复制覆盖 ramdisk.img），再重新点「Magisk Root」。"
+                .into(),
+        ));
+    }
+    if cpio_status & 3 == 2 {
+        return Err(fail(
+            "原版 ramdisk 被不受支持的工具改过，已中止。请把系统镜像恢复原版后再试。".into(),
+        ));
+    }
+    let cpio_size: u64 = match magisk_root::parse_marker(&phase_a.stdout, "RAMDISK_CPIO_SIZE=")
+        .and_then(|v| v.parse().ok())
+    {
+        Some(n) if n > 0 => n,
+        _ => return Err(fail("未能读到解压后 ramdisk 的大小，补丁中止".into())),
+    };
+
+    // 6. Fake boot header (host-built) + phase B: official
+    //    boot_patch.sh on the fake boot image, headless in guest.
+    let header_path = host_tmp.join("fakebootheader.img");
+    if let Err(e) = std::fs::write(&header_path, magisk_root::fake_boot_header(cpio_size)) {
+        return Err(fail(format!("写 fake boot 头失败：{}", e)));
+    }
+    if let Err(e) = magisk_root::adb_ok(
+        &sdk_path, &serial,
+        &["push", &header_path.to_string_lossy(), &format!("{}/fakebootheader.img", guest_dir)],
+        push_timeout, &log_path, "推送 fake boot 头",
+    ) {
+        return Err(fail(e));
+    }
+    magisk_root::log_line(
+        &log_path,
+        "[step] 在手机内运行 Magisk 官方 boot_patch.sh（fake boot image，无需手动操作）",
+    );
+    let phase_b = match run_guest_script(&magisk_root::guest_phase_b_script(compression), "phase_b.sh", 300) {
+        Ok(o) => o,
+        Err(e) => return Err(fail(e)),
+    };
+    if !phase_b.success || !phase_b.stdout.contains("PATCH_OK") {
+        return Err(fail(format!(
+            "手机内 Magisk 补丁失败（exit {:?}）。输出尾部：\n{}",
+            phase_b.code,
+            phase_b.stdout.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+        )));
+    }
+    let patched_status: i32 = magisk_root::parse_marker(&phase_b.stdout, "PATCHED_CPIO_STATUS=")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-1);
+    if patched_status & 3 != 1 {
+        return Err(fail(format!(
+            "补丁后 ramdisk 的 Magisk 标记校验未通过（cpio test 状态 {}），已中止，未启用 Root",
+            patched_status
+        )));
     }
 
-    // rootAVD expects the path RELATIVE to $ANDROID_HOME (it prepends $ANDROID_HOME
-    // internally). image_sysdir from config.ini is already relative — pass it as-is.
-    let ramdisk_rel = format!("{}ramdisk.img", image_sysdir);
+    // 7. Pull the patched ramdisk into this device's own data dir.
+    let patched = avd_dir.join(magisk_root::PATCHED_RAMDISK_NAME);
+    let patched_tmp = avd_dir.join(format!("{}.tmp", magisk_root::PATCHED_RAMDISK_NAME));
+    if let Err(e) = magisk_root::adb_ok(
+        &sdk_path, &serial,
+        &["pull", &format!("{}/patched-ramdisk.img", guest_dir), &patched_tmp.to_string_lossy()],
+        push_timeout, &log_path, "拉回补丁后的 ramdisk",
+    ) {
+        return Err(fail(e));
+    }
+    let patched_sha256 = match magisk_root::file_sha256_hex(&patched_tmp) {
+        Ok(h) => h,
+        Err(e) => return Err(fail(e)),
+    };
+    if patched_sha256 == stock_sha256 {
+        let _ = std::fs::remove_file(&patched_tmp);
+        return Err(fail(
+            "补丁后的 ramdisk 与原版完全相同（哈希未变），说明补丁没有真正打上，已中止，未启用 Root".into(),
+        ));
+    }
+    if let Err(e) = std::fs::rename(&patched_tmp, &patched) {
+        return Err(fail(format!("保存补丁 ramdisk 失败：{}", e)));
+    }
+    store.set_magisk_root(&id, true);
+    magisk_root::log_line(
+        &log_path,
+        &format!(
+            "[step] 补丁 ramdisk 已保存到本机数据目录 {}（SHA-256 {}）",
+            patched.display(),
+            patched_sha256
+        ),
+    );
 
-    // Locate rootAVD script — platform-specific file
-    #[cfg(target_os = "windows")]
-    let script_name = "rootAVD.bat";
-    #[cfg(not(target_os = "windows"))]
-    let script_name = "rootAVD.sh";
-
-    let res_dir = paths::resource_dir();
-    let exe_dir = std::env::current_exe()
-        .unwrap_or_default()
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .to_path_buf();
-
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from("../src-tauri/rootAVD").join(script_name), // dev (project root)
-        PathBuf::from("src-tauri/rootAVD").join(script_name),    // dev alt
-        exe_dir.join("rootAVD").join(script_name),
-    ];
-    if let Some(ref rd) = res_dir {
-        candidates.push(rd.join("rootAVD").join(script_name));
+    // 8. Install the matching Magisk App 30.6 (core/app same
+    //    version; no in-app update dance).
+    match magisk_root::adb(
+        &sdk_path, &serial,
+        &["install", "-r", &apk.to_string_lossy()],
+        std::time::Duration::from_secs(180), &log_path,
+    ) {
+        Ok(out) if out.success && out.stdout.contains("Success") => {
+            magisk_root::log_line(&log_path, "[step] Magisk App 30.6 已安装");
+        }
+        Ok(out) => notes.push(format!(
+            "Magisk App 30.6 安装未确认成功（{}），冷启动后如桌面没有 Magisk 图标，请点「安装 Magisk 应用」补装",
+            out.stdout.trim()
+        )),
+        Err(e) => notes.push(format!("Magisk App 30.6 安装失败（{}），可稍后点「安装 Magisk 应用」补装", e)),
     }
 
-    let rootavd = candidates.iter().find(|p| p.exists())
-        .ok_or_else(|| format!(
-            "{} not found. Candidates checked:\n{}",
-            script_name,
-            candidates.iter().map(|p| format!("  {}", p.display())).collect::<Vec<_>>().join("\n")
-        ))?;
+    // 9. Cold start with -ramdisk + hard verification.
+    let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
+    let launch_proxy = set_proxy::launch_proxy_url(&id, proxy_store.get(&id).as_ref());
+    let port = match cold_start_with_ramdisk(
+        &sdk_path, &store, &emu_store, &dev_now, headless,
+        &patched, &stock_sha256, &patched_sha256, &log_path,
+        launch_proxy.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return Err(fail(e)),
+    };
+    let serial2 = format!("emulator-{}", port);
+    magisk_root::log_line(
+        &log_path,
+        &format!("[step] 冷启动验证通过：Magisk {}（{}）", magisk_root::MAGISK_VERSION, serial2),
+    );
 
-    // Canonicalize to absolute path — relative paths break when current_dir is set.
-    // dunce::canonicalize strips the Windows `\\?\` extended-length prefix that
-    // std::fs::canonicalize adds, which cmd.exe does not understand.
-    let rootavd_abs = dunce::canonicalize(rootavd)
-        .unwrap_or_else(|_| rootavd.clone());
-    let rootavd_dir = rootavd_abs.parent().unwrap_or(std::path::Path::new("."));
-
-    // rootAVD directly patches ramdisk.img in place with Magisk.
-    // The system image is shared — rooting once affects all AVDs using the same image.
-    #[cfg(target_os = "windows")]
-    let output = sdk::new_command("cmd")
-        .args(["/c", rootavd_abs.to_str().unwrap_or_default()])
-        .arg(&ramdisk_rel)
-        .current_dir(rootavd_dir)
-        .output()
-        .map_err(|e| format!("rootAVD execution error: {}", e))?;
-
-    #[cfg(not(target_os = "windows"))]
-    let output = sdk::new_command("bash")
-        .arg(&rootavd_abs)
-        .arg(&ramdisk_rel)
-        .current_dir(rootavd_dir)
-        .output()
-        .map_err(|e| format!("rootAVD execution error: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-    if output.status.success() || stdout.contains("Magisk") || stdout.contains("patched") {
-        // rootAVD shuts the AVD down itself after patching — mark it stopped.
-        store.update_status(&id, "stopped");
-        Ok(format!(
-            "Magisk patched into ramdisk.img ✓\n\n\
-            Next steps:\n\
-            1. Start this device (cold boot)\n\
-            2. Open the Magisk app once — it may ask 'Requires Additional Setup' (reboot if so)\n\
-            3. Root is active — apps can request su\n\n\
-            ⚠️  This system image is shared. All devices using the same image are affected.\n\n\
-            Image: {}",
-            ramdisk.display()
-        ))
-    } else {
-        Err(format!(
-            "rootAVD failed (exit: {:?})\n\nstdout:\n{}\nstderr:\n{}",
-            output.status.code(), stdout, stderr
-        ))
+    // 10. Enable Zygisk, cold start again, verify Magisk + Zygisk.
+    let zygisk_script = "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES ('zygisk',1)\"";
+    let zygisk_local = host_tmp.join("enable_zygisk.sh");
+    let _ = std::fs::write(&zygisk_local, zygisk_script);
+    let zygisk_write = magisk_root::adb_ok(
+        &sdk_path, &serial2,
+        &["push", &zygisk_local.to_string_lossy(), "/data/local/tmp/laiyu_enable_zygisk.sh"],
+        push_timeout, &log_path, "推送 Zygisk 开启脚本",
+    )
+    .and_then(|_| {
+        magisk_root::adb_ok(
+            &sdk_path, &serial2,
+            &["shell", "su -c 'sh /data/local/tmp/laiyu_enable_zygisk.sh'"],
+            std::time::Duration::from_secs(30), &log_path, "开启 Zygisk",
+        )
+    });
+    match zygisk_write {
+        Ok(_) => {
+            magisk_root::log_line(&log_path, "[step] Zygisk 已写入开启，再次冷启动验证");
+            let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
+            match cold_start_with_ramdisk(
+                &sdk_path, &store, &emu_store, &dev_now, headless,
+                &patched, &stock_sha256, &patched_sha256, &log_path,
+                launch_proxy.as_deref(),
+            ) {
+                Ok(port2) => {
+                    let serial3 = format!("emulator-{}", port2);
+                    let query = "magisk --sqlite \"SELECT value FROM settings WHERE key='zygisk'\"";
+                    let q_local = host_tmp.join("query_zygisk.sh");
+                    let _ = std::fs::write(&q_local, query);
+                    let zygisk_on = magisk_root::adb_ok(
+                        &sdk_path, &serial3,
+                        &["push", &q_local.to_string_lossy(), "/data/local/tmp/laiyu_query_zygisk.sh"],
+                        push_timeout, &log_path, "推送 Zygisk 查询脚本",
+                    )
+                    .and_then(|_| {
+                        magisk_root::adb(
+                            &sdk_path, &serial3,
+                            &["shell", "su -c 'sh /data/local/tmp/laiyu_query_zygisk.sh'"],
+                            std::time::Duration::from_secs(30), &log_path,
+                        )
+                    })
+                    .map(|out| out.stdout.contains("value=1"))
+                    .unwrap_or(false);
+                    if zygisk_on {
+                        magisk_root::log_line(&log_path, "[step] Zygisk 验证通过（value=1）");
+                        notes.push("Zygisk 已开启并验证".to_string());
+                    } else {
+                        notes.push(
+                            "Zygisk 开启状态未能回读确认：安装 IMEI 模块时会自动再开启一次，装完重启即可"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(e) => return Err(fail(format!("开启 Zygisk 后的冷启动验证失败：{}", e))),
+            }
+        }
+        Err(e) => notes.push(format!(
+            "自动开启 Zygisk 失败（{}）：安装 IMEI 模块时会自动开启，或在 Magisk App 设置里手动开启 Zygisk 后重启",
+            e
+        )),
     }
+
+    let _ = std::fs::remove_dir_all(&host_tmp);
+    magisk_root::log_line(&log_path, "[成功] Magisk Root 完成并验证通过");
+    Ok(format!(
+        "Magisk Root 成功 ✓（已验证：冷启动后 su 可用，Magisk {}）\n\n\
+         • Root 只对这台手机生效，补丁保存在 {}\n\
+         • 只在从 LaiyuPhone 启动时生效；用 Android Studio 等外部方式启动没有 Root\n\
+         • 共享系统镜像未被修改，其他手机不受影响\n\
+         • 不需要再在 Magisk App 里更新版本（核心与 App 都是 {}）\n\
+         • 接下来：应用身份 → 安装/更新 IMEI 模块 → 重启手机，设置里显示自定义 IMEI\n\
+         • 日志文件：{}{}",
+        magisk_root::MAGISK_VERSION,
+        patched.display(),
+        magisk_root::MAGISK_VERSION,
+        log_path.display(),
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n注意：\n{}", notes.join("\n"))
+        }
+    ))
+}
+
+/// Revoke Magisk Root for this device: future LaiyuPhone launches
+/// boot the stock ramdisk (no `-ramdisk` argument). The patched
+/// file is kept (never silently deleted), so re-rooting is one
+/// click; delete `ramdisk-magisk.img` manually to reclaim space.
+#[tauri::command]
+fn remove_magisk_root(
+    store: tauri::State<Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    if !dev.magisk_root_enabled {
+        return Ok("这台手机当前没有启用 Magisk Root，无需移除。".into());
+    }
+    store.set_magisk_root(&id, false);
+    let patched = store
+        .devices_dir
+        .join(&dev.id)
+        .join(magisk_root::PATCHED_RAMDISK_NAME);
+    Ok(format!(
+        "已移除这台手机的 Magisk Root：下次从 LaiyuPhone 启动将使用原版 ramdisk（无 Root）。{}\n\
+         补丁文件保留在 {}（未删除），重新点「Magisk Root」即可恢复；不需要时可手动删除该文件。",
+        if dev.status == "running" {
+            "当前这次运行仍带 Root，停止再启动后才完全移除。"
+        } else {
+            ""
+        },
+        patched.display()
+    ))
 }
 
 // ── Root hiding (Magisk denylist) ──
@@ -1385,51 +1980,49 @@ fn take_screenshot(
     Ok(out.to_string_lossy().to_string())
 }
 
-// ── Install Magisk Manager APK ──
+// ── Install Magisk App APK ──
 
+/// Install the bundled Magisk App (same 30.6 as the patched core —
+/// no in-app update needed). Normally done by Magisk Root itself;
+/// this button is the manual补装 path.
 #[tauri::command]
 fn install_magisk_apk(
     config: tauri::State<Arc<Mutex<Config>>>,
     store: tauri::State<Arc<DeviceStore>>,
     id: String,
 ) -> Result<String, String> {
-    let dev = store.get(&id).ok_or("Device not found")?;
-    if dev.status != "running" {
-        return Err("Device must be running to install Magisk app".into());
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再安装 Magisk 应用".into());
     }
     let sdk_path = PathBuf::from(
-        config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
     );
-
-    // Find bundled Magisk.zip
-    let res_dir = paths::resource_dir();
-    let exe_dir = std::env::current_exe()
-        .unwrap_or_default()
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .to_path_buf();
-
-    let zip_candidates = [
-        PathBuf::from("../src-tauri/rootAVD/Magisk.zip"),
-        PathBuf::from("src-tauri/rootAVD/Magisk.zip"),
-        exe_dir.join("rootAVD/Magisk.zip"),
-    ];
-    let mut zip_candidates = zip_candidates.to_vec();
-    if let Some(ref rd) = res_dir {
-        zip_candidates.push(rd.join("rootAVD/Magisk.zip"));
-    }
-    let magisk_zip = zip_candidates.iter().find(|p| p.exists())
-        .ok_or("Magisk.zip not found")?;
-
-    // Magisk.zip is itself an APK (APKs are ZIP files) — install it directly
-    let tmp_apk = std::env::temp_dir().join("Magisk.apk");
-    std::fs::copy(magisk_zip, &tmp_apk).map_err(|e| format!("Failed to copy Magisk: {}", e))?;
-
+    let apk = magisk_root::bundled_magisk_apk().ok_or_else(|| {
+        format!("内置 Magisk 资产 {} 未找到（打包资源缺失）", magisk_root::MAGISK_ASSET_NAME)
+    })?;
+    magisk_root::verify_magisk_asset(&apk)?;
     let serial = format!("emulator-{}", dev.port);
-    let result = adb_bridge::install_apk(&sdk_path, &serial, &tmp_apk.to_string_lossy())?;
-    let _ = std::fs::remove_file(&tmp_apk);
-
-    Ok(format!("Magisk Manager installed ✓\n{}", result.trim()))
+    let log_path = store.devices_dir.join(&dev.id).join(magisk_root::ROOT_LOG_NAME);
+    let out = magisk_root::adb(
+        &sdk_path,
+        &serial,
+        &["install", "-r", &apk.to_string_lossy()],
+        std::time::Duration::from_secs(180),
+        &log_path,
+    )?;
+    if out.success && out.stdout.contains("Success") {
+        Ok(format!(
+            "Magisk 应用 {} 已安装 ✓（与 Root 核心同版本，不需要在 App 里更新）",
+            magisk_root::MAGISK_VERSION
+        ))
+    } else {
+        Err(format!(
+            "安装 Magisk 应用失败：{}{}",
+            out.stdout.trim(),
+            out.stderr.trim()
+        ))
+    }
 }
 
 // ── Device Templates ──
@@ -1529,104 +2122,106 @@ fn install_cert(
     id: String,
     cert_path: String,
 ) -> Result<String, String> {
-    let dev = store.get(&id).ok_or("Device not found")?;
-    if dev.status != "running" {
-        return Err("Device must be running".into());
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再安装证书".into());
     }
-    let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?,
+    );
     let serial = format!("emulator-{}", dev.port);
-    let adb = sdk::get_adb_path(&sdk_path);
-
-    // Get the cert filename from the path
     let cert_file = std::path::Path::new(&cert_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .ok_or("Invalid cert path")?;
+        .ok_or("证书路径无效")?;
 
-    // 1. adb root
-    let root_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "root"])
-        .output()
-        .map_err(|e| format!("adb root error: {}", e))?;
-    if !root_out.status.success() {
-        return Err(format!("adb root failed: {}", String::from_utf8_lossy(&root_out.stderr)));
+    // Push cert to /sdcard/ first (no root needed).
+    adb_bridge::push(&sdk_path, &serial, &cert_path, &format!("/sdcard/{}", cert_file))
+        .map_err(|e| format!("推送证书到手机失败：{}", e))?;
+
+    // Android system CA certs must be named <subject_hash_old>.0.
+    let hash = adb_bridge::shell(
+        &sdk_path,
+        &serial,
+        &format!("openssl x509 -subject_hash_old -noout -in /sdcard/{} 2>/dev/null", cert_file),
+    )
+    .map(|o| o.trim().to_string())
+    .unwrap_or_default();
+    if !(hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err(
+            "无法计算证书的 subject hash（手机上 openssl 不可用或证书格式不对，请用 PEM/DER 的 .crt/.pem 证书）"
+                .into(),
+        );
+    }
+    let dest_name = format!("{}.0", hash);
+    let dest = format!("/system/etc/security/cacerts/{}", dest_name);
+
+    // Path A: adb root + remount (google_apis images).
+    let adb_root_ok = matches!(adb_bridge::adb_root(&sdk_path, &serial), Ok(_));
+    if adb_root_ok {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let adb = sdk::get_adb_path(&sdk_path);
+        let remount_ok = sdk::new_command(&adb)
+            .args(["-s", &serial, "remount"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if remount_ok {
+            let installed = adb_bridge::shell(
+                &sdk_path,
+                &serial,
+                &format!("cp /sdcard/{} {} && chmod 644 {}", cert_file, dest, dest),
+            );
+            let _ = adb_bridge::shell(&sdk_path, &serial, "mount -o remount,ro /system");
+            if installed.is_ok() {
+                let _ = adb_bridge::shell(&sdk_path, &serial, &format!("rm /sdcard/{}", cert_file));
+                return Ok(format!(
+                    "证书已安装为 {}（adb root 路径）。重启手机或重启目标应用后生效。",
+                    dest
+                ));
+            }
+        }
     }
 
-    // 2. adb remount (makes /system rw)
-    let remount_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "remount"])
-        .output()
-        .map_err(|e| format!("adb remount error: {}", e))?;
-    if !remount_out.status.success() {
-        return Err(format!("adb remount failed: {}. Device must be rooted.", String::from_utf8_lossy(&remount_out.stderr)));
+    // Path B: Magisk su (Play Store images rooted via Magisk Root).
+    // /system is read-only, so overlay a tmpfs copy of the cacerts
+    // dir with the new cert added. Honest limitation: tmpfs overlay
+    // lasts until reboot; Android 14+ APEX cacerts may also need the
+    // app restarted to pick it up.
+    if adb_bridge::has_magisk(&sdk_path, &serial) {
+        let script = format!(
+            "rm -rf /data/local/tmp/laiyu-cacerts && mkdir -p /data/local/tmp/laiyu-cacerts && \
+             cp /system/etc/security/cacerts/* /data/local/tmp/laiyu-cacerts/ && \
+             cp /sdcard/{cert} /data/local/tmp/laiyu-cacerts/{dest_name} && \
+             chmod 644 /data/local/tmp/laiyu-cacerts/* && \
+             mount -t tmpfs tmpfs /system/etc/security/cacerts && \
+             cp /data/local/tmp/laiyu-cacerts/* /system/etc/security/cacerts/ && \
+             chmod 644 /system/etc/security/cacerts/* && \
+             chcon -R u:object_r:system_file:s0 /system/etc/security/cacerts 2>/dev/null; \
+             test -f {dest} && echo CERT_OK",
+            cert = cert_file,
+            dest_name = dest_name,
+            dest = dest
+        );
+        let out = adb_bridge::su_shell(&sdk_path, &serial, &script)
+            .map_err(|e| format!("通过 Magisk su 安装证书失败：{}", e))?;
+        if out.contains("CERT_OK") {
+            let _ = adb_bridge::shell(&sdk_path, &serial, &format!("rm /sdcard/{}", cert_file));
+            return Ok(format!(
+                "证书已安装为 {}（Magisk su 路径）。注意：这是本次运行的临时挂载，重启手机后需要重新安装；重启目标应用后生效。",
+                dest
+            ));
+        }
+        return Err(format!(
+            "通过 Magisk su 安装证书未确认成功，输出：{}",
+            out.trim()
+        ));
     }
 
-    // 3. Push cert to /sdcard/
-    let push_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "push", &cert_path, &format!("/sdcard/{}", cert_file)])
-        .output()
-        .map_err(|e| format!("adb push error: {}", e))?;
-    if !push_out.status.success() {
-        return Err(format!("adb push failed: {}", String::from_utf8_lossy(&push_out.stderr)));
-    }
-
-    // 4. Compute the subject hash using the device's openssl binary.
-    // Android requires system CA certs to be named <subject_hash_old>.0
-    let hash_cmd = format!(
-        "openssl x509 -subject_hash_old -noout -in /sdcard/{} 2>/dev/null",
-        cert_file
-    );
-    let hash_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "shell", &hash_cmd])
-        .output()
-        .map_err(|e| format!("hash compute error: {}", e))?;
-    let hash = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
-
-    // Validate: openssl subject_hash_old produces an 8-char hex string
-    let dest_name = if hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        format!("{}.0", hash)
-    } else {
-        // openssl not available on device — fall back to original name with a warning
-        eprintln!("Warning: could not compute cert hash (openssl unavailable?). Using original filename — Android may not trust the cert.");
-        cert_file.clone()
-    };
-
-    // 5. Copy to /system/etc/security/cacerts/<hash>.0
-    let cp_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "shell", "cp",
-               &format!("/sdcard/{}", cert_file),
-               &format!("/system/etc/security/cacerts/{}", dest_name)])
-        .output()
-        .map_err(|e| format!("adb shell cp error: {}", e))?;
-    if !cp_out.status.success() {
-        return Err(format!("copy cert failed: {}", String::from_utf8_lossy(&cp_out.stderr)));
-    }
-
-    // 6. Set permissions 644
-    let chmod_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "shell", "chmod", "644",
-               &format!("/system/etc/security/cacerts/{}", dest_name)])
-        .output()
-        .map_err(|e| format!("adb shell chmod error: {}", e))?;
-    if !chmod_out.status.success() {
-        return Err(format!("chmod failed: {}", String::from_utf8_lossy(&chmod_out.stderr)));
-    }
-
-    // 7. Remount /system ro
-    let ro_out = sdk::new_command(&adb)
-        .args(["-s", &serial, "shell", "mount", "-o", "remount,ro", "/system"])
-        .output()
-        .map_err(|e| format!("adb shell mount ro error: {}", e))?;
-    if !ro_out.status.success() {
-        return Err(format!("remount ro failed: {}", String::from_utf8_lossy(&ro_out.stderr)));
-    }
-
-    // 8. Clean up /sdcard/ copy
-    let _ = sdk::new_command(&adb)
-        .args(["-s", &serial, "shell", "rm", &format!("/sdcard/{}", cert_file)])
-        .output();
-
-    Ok(format!("Certificate installed as {} in /system/etc/security/cacerts/", dest_name))
+    Err(format!(
+        "安装系统证书需要 Root：这台手机既不支持 adb root（Play Store 镜像会拒绝），也未检测到 Magisk。{}",
+        magisk_root::ROOT_GUIDANCE
+    ))
 }
 
 fn main() {
@@ -1729,6 +2324,7 @@ fn main() {
             adb_shell,
             install_apk,
             set_device_proxy,
+            get_device_proxy,
             enable_proxy,
             list_profiles,
             create_profile,
@@ -1754,6 +2350,7 @@ fn main() {
             toggle_root,
             toggle_writable_system,
             root_with_magisk,
+            remove_magisk_root,
             install_magisk_apk,
             hide_root,
             imei_module_status,

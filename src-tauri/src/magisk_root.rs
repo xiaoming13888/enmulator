@@ -1,0 +1,750 @@
+//! Magisk Root (beta.131): headless, per-AVD, verified.
+//!
+//! Replaces the old rootAVD script flow, which patched the *shared*
+//! system-image `ramdisk.img` in place, guessed the SDK location
+//! (`%LOCALAPPDATA%\Android\Sdk`), exited 0 on file-not-found, and
+//! reported success almost unconditionally. The bundled Magisk was
+//! also 26.4, whose manual ramdisk patch is broken on Android 15.
+//!
+//! New flow (all steps logged, every external command timed out):
+//!   1. Device must be RUNNING (patching happens inside the guest).
+//!   2. Verify the bundled Magisk 30.6 asset (SHA-256 pin + version
+//!      read from its own `util_functions.sh`).
+//!   3. Copy the *stock* ramdisk (never modified) into the guest
+//!      together with the official Magisk 30.6 patch assets extracted
+//!      from the APK, build a fake boot image around the decompressed
+//!      ramdisk cpio (the FAKEBOOTIMG approach rootAVD's README
+//!      requires for Magisk >= 26.x), and run Magisk's official
+//!      `boot_patch.sh` headlessly in the guest.
+//!   4. Pull the patched ramdisk back into the device's own data
+//!      directory (`ramdisk-magisk.img`). The shared system image is
+//!      never touched; other phones on the same image are unaffected.
+//!   5. Cold-start the emulator with `-ramdisk <patched.img>` (only
+//!      LaiyuPhone launches get root; an external launch such as
+//!      Android Studio boots the stock ramdisk and has no root).
+//!   6. Hard verification: patched hash != stock hash, boot
+//!      completed, `su -c 'magisk -v'` reports 30.6. Anything else
+//!      is a Chinese error with the log tail — never a fake success.
+//!
+//! Revoking root = start without `-ramdisk` (see
+//! `remove_magisk_root` in main.rs); the patched file is kept.
+
+use crate::paths;
+use crate::sdk;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+pub const MAGISK_VERSION: &str = "30.6";
+pub const MAGISK_VERSION_CODE: u32 = 30600;
+pub const MAGISK_ASSET_NAME: &str = "Magisk-v30.6.apk";
+/// SHA-256 of the official topjohnwu/Magisk v30.6 release asset
+/// (verified against the GitHub release API digest for v30.6).
+pub const MAGISK_ASSET_SHA256: &str =
+    "f1ffc3c9a5614c251ba6bada308163acc3c3d844cf01d33f55a8bc151adc34ce";
+pub const MAGISK_ASSET_SIZE: u64 = 12_919_431;
+
+/// Patched ramdisk file name inside each device's data directory.
+pub const PATCHED_RAMDISK_NAME: &str = "ramdisk-magisk.img";
+/// Per-device root-flow log file name (path is shown in the UI).
+pub const ROOT_LOG_NAME: &str = "magisk-root.log";
+const GUEST_DIR: &str = "/data/local/tmp/laiyu-magisk-patch";
+
+/// The one canonical guidance text. Every surface (identity panel,
+/// IMEI module status, errors) must say the same thing: the phone
+/// must be RUNNING, root is per-phone, and it only applies when the
+/// phone is started from LaiyuPhone. (beta.130 shipped contradictory
+/// "stop the phone first" copy; a test pins this text.)
+pub const ROOT_GUIDANCE: &str = "请先启动手机，在手机运行中点「Magisk Root」：\
+    它会在运行中的手机里用内置 Magisk 30.6 打补丁，自动冷启动并验证，\
+    全程不要关机。Root 只对这台手机生效，且只在从 LaiyuPhone 启动时生效；\
+    用 Android Studio 等外部方式启动没有 Root。Play Store 镜像 adb root \
+    会被拒绝，但这条路可以。";
+
+pub const NOT_RUNNING_ERROR: &str = "手机没有运行，无法执行 Magisk Root。\
+    请先启动手机，等开机完成后在手机运行中再点「Magisk Root」\
+    （补丁是在运行中的手机里打的，不要先停机）。";
+
+// ── SHA-256 (small, dependency-free; asset pin verification) ──
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+    h.iter().map(|v| format!("{:08x}", v)).collect()
+}
+
+pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
+    let data = std::fs::read(path)
+        .map_err(|e| format!("读取文件失败 {}：{}", path.display(), e))?;
+    Ok(sha256_hex(&data))
+}
+
+// ── Pure helpers (unit-tested) ──
+
+/// Environment for every external command in the root flow: the
+/// *configured* SDK (never a guessed default like the old
+/// `%LOCALAPPDATA%\Android\Sdk`), with platform-tools on PATH.
+pub fn build_env(sdk_path: &Path) -> Vec<(String, String)> {
+    let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let path = format!(
+        "{}{}{}{}{}",
+        sdk_path.join("platform-tools").display(),
+        sep,
+        sdk_path.join("emulator").display(),
+        sep,
+        old_path
+    );
+    vec![
+        ("ANDROID_HOME".to_string(), sdk_path.to_string_lossy().to_string()),
+        ("ANDROID_SDK_ROOT".to_string(), sdk_path.to_string_lossy().to_string()),
+        ("PATH".to_string(), path),
+    ]
+}
+
+/// Every adb invocation in the root flow is pinned to one serial.
+pub fn adb_args(serial: &str, rest: &[&str]) -> Vec<String> {
+    let mut args = vec!["-s".to_string(), serial.to_string()];
+    args.extend(rest.iter().map(|s| s.to_string()));
+    args
+}
+
+/// Ramdisk compression from the file magic. Returns the
+/// `magiskboot compress=<method>` name, `None` for an uncompressed
+/// cpio, and Err for anything we cannot faithfully reproduce.
+pub fn ramdisk_compression(magic: &[u8]) -> Result<Option<&'static str>, String> {
+    let starts = |pat: &[u8]| magic.len() >= pat.len() && &magic[..pat.len()] == pat;
+    if starts(&[0x02, 0x21, 0x4c, 0x18]) {
+        Ok(Some("lz4_legacy"))
+    } else if starts(&[0x1f, 0x8b]) {
+        Ok(Some("gzip"))
+    } else if starts(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+        Ok(Some("xz"))
+    } else if starts(b"070701") || starts(b"070702") {
+        Ok(None) // uncompressed newc cpio
+    } else {
+        Err(format!(
+            "无法识别 ramdisk.img 的压缩格式（文件头 {}），已中止，未做任何修改",
+            magic.iter().take(8).map(|b| format!("{:02x}", b)).collect::<String>()
+        ))
+    }
+}
+
+/// Minimal Android boot-image (v0) header wrapping a ramdisk cpio —
+/// the FAKEBOOTIMG construction rootAVD uses so Magisk's official
+/// patcher accepts an emulator ramdisk: magic `ANDROID!`, zero
+/// kernel/second/extra, the real ramdisk size, page size 2048.
+/// `magiskboot repack <header> fakeboot.img` fills in the ramdisk
+/// from `ramdisk.cpio` in the working directory.
+pub fn fake_boot_header(ramdisk_cpio_size: u64) -> [u8; 40] {
+    let mut hdr = [0u8; 40];
+    hdr[0..8].copy_from_slice(b"ANDROID!");
+    // 8..16 kernel_size + kernel_addr = 0
+    hdr[16..20].copy_from_slice(&(ramdisk_cpio_size as u32).to_le_bytes());
+    // 20..36 ramdisk_addr/second_size/second_addr/tags_addr = 0
+    hdr[36..40].copy_from_slice(&2048u32.to_le_bytes());
+    hdr
+}
+
+/// Parse `MAGISK_VER='30.6'` out of Magisk's util_functions.sh.
+pub fn parse_magisk_ver(util_functions: &str) -> Option<String> {
+    for line in util_functions.lines() {
+        if let Some(rest) = line.trim().strip_prefix("MAGISK_VER=") {
+            return Some(rest.trim().trim_matches('\'').trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// APK `lib/<abi>` directory for a guest `ro.product.cpu.abi`.
+pub fn apk_lib_dir(guest_abi: &str) -> Option<&'static str> {
+    match guest_abi.trim() {
+        "x86_64" => Some("lib/x86_64"),
+        "arm64-v8a" => Some("lib/arm64-v8a"),
+        "x86" => Some("lib/x86"),
+        "armeabi-v7a" => Some("lib/armeabi-v7a"),
+        _ => None,
+    }
+}
+
+/// The hard success判定. All three must hold; each failure is a
+/// distinct Chinese error (the old flow's "exit 0 or output contains
+/// Magisk" check is exactly what this replaces).
+pub fn verify_root_success(
+    stock_sha256: &str,
+    patched_sha256: Option<&str>,
+    magisk_version_output: Option<&str>,
+) -> Result<String, String> {
+    let patched = patched_sha256.ok_or("补丁后的 ramdisk 没有生成，Root 失败")?;
+    if patched == stock_sha256 {
+        return Err("补丁后的 ramdisk 与原版完全相同（哈希未变），说明补丁没有真正打上，Root 失败".into());
+    }
+    let out = magisk_version_output
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("冷启动后 `su -c 'magisk -v'` 没有返回版本，Root 未生效")?;
+    let version = out.split(':').next().unwrap_or("").trim();
+    if version != MAGISK_VERSION {
+        return Err(format!(
+            "冷启动后 Magisk 版本是「{}」，不是内置的 {}，Root 未按预期生效",
+            out, MAGISK_VERSION
+        ));
+    }
+    Ok(version.to_string())
+}
+
+/// Guest phase A: decompress the stock ramdisk copy, report the cpio
+/// patch status and size (host builds the fake-boot header from it).
+pub fn guest_phase_a_script(compression: Option<&str>) -> String {
+    let decompress = match compression {
+        Some(_) => "./magiskboot decompress stock-ramdisk.img ramdisk.cpio || exit 11",
+        None => "cp stock-ramdisk.img ramdisk.cpio || exit 11",
+    };
+    format!(
+        "cd {dir} || exit 10\n\
+         chmod 755 magiskboot busybox magisk magiskinit 2>/dev/null\n\
+         rm -f ramdisk.cpio fakeboot.img new-boot.img patched-ramdisk.img\n\
+         {decompress}\n\
+         ./magiskboot cpio ramdisk.cpio test\n\
+         echo CPIO_STATUS=$?\n\
+         echo RAMDISK_CPIO_SIZE=$(stat -c %s ramdisk.cpio)\n",
+        dir = GUEST_DIR,
+        decompress = decompress
+    )
+}
+
+/// Guest phase B: wrap the cpio in a fake boot image and run
+/// Magisk's official boot_patch.sh headlessly, then recompress the
+/// patched cpio with the stock ramdisk's original method.
+pub fn guest_phase_b_script(compression: Option<&str>) -> String {
+    let recompress = match compression {
+        Some(method) => format!(
+            "./magiskboot compress={} ramdisk.cpio patched-ramdisk.img || exit 16",
+            method
+        ),
+        None => "cp ramdisk.cpio patched-ramdisk.img || exit 16".to_string(),
+    };
+    format!(
+        "cd {dir} || exit 10\n\
+         chmod 755 magiskboot busybox magisk magiskinit 2>/dev/null\n\
+         ./magiskboot repack fakebootheader.img fakeboot.img\n\
+         if [ ! -f fakeboot.img ]; then\n\
+         echo 'minimal header repack failed, trying padded header'\n\
+         truncate -s 2048 fakebootheader.img\n\
+         cat ramdisk.cpio >> fakebootheader.img\n\
+         sz=$(stat -c %s fakebootheader.img)\n\
+         pad=$(( (sz + 2047) / 2048 * 2048 ))\n\
+         truncate -s $pad fakebootheader.img\n\
+         ./magiskboot repack fakebootheader.img fakeboot.img || exit 12\n\
+         fi\n\
+         test -f fakeboot.img || exit 12\n\
+         mkdir -p applets && ./busybox --install -s applets 2>/dev/null\n\
+         export PATH=\"$PWD/applets:$PWD:$PATH\"\n\
+         export KEEPVERITY=true KEEPFORCEENCRYPT=true RECOVERYMODE=false\n\
+         ./busybox sh boot_patch.sh fakeboot.img || exit 13\n\
+         test -f new-boot.img || exit 14\n\
+         rm -f ramdisk.cpio\n\
+         ./magiskboot unpack new-boot.img || exit 15\n\
+         test -f ramdisk.cpio || exit 15\n\
+         ./magiskboot cpio ramdisk.cpio test\n\
+         echo PATCHED_CPIO_STATUS=$?\n\
+         {recompress}\n\
+         echo PATCHED_RAMDISK_SIZE=$(stat -c %s patched-ramdisk.img)\n\
+         echo PATCH_OK\n",
+        dir = GUEST_DIR,
+        recompress = recompress
+    )
+}
+
+pub fn parse_marker(output: &str, marker: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(marker)
+            .map(|v| v.trim().to_string())
+    })
+}
+
+// ── Logged, timed-out command runner ──
+
+pub struct Captured {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn log_line(log_path: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+pub fn log_tail(log_path: &Path, max_lines: usize) -> String {
+    let content = std::fs::read_to_string(log_path).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+/// Run one external command with the root-flow environment, a hard
+/// timeout, and full stdout/stderr appended to the log file. No
+/// invisible prompts: stdin is closed.
+pub fn run_logged(
+    program: &Path,
+    args: &[String],
+    sdk_path: &Path,
+    timeout: Duration,
+    log_path: &Path,
+) -> Result<Captured, String> {
+    log_line(log_path, &format!("$ {} {}", program.display(), args.join(" ")));
+    let tmp = std::env::temp_dir().join(format!(
+        "laiyu-root-cmd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let out_file = std::fs::File::create(tmp.with_extension("out"))
+        .map_err(|e| format!("创建临时输出文件失败：{}", e))?;
+    let err_file = std::fs::File::create(tmp.with_extension("err"))
+        .map_err(|e| format!("创建临时输出文件失败：{}", e))?;
+    let mut cmd = sdk::new_command(program);
+    cmd.args(args)
+        .envs(build_env(sdk_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动命令失败 {}：{}", program.display(), e))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("等待命令失败：{}", e)),
+        }
+    };
+    let stdout = std::fs::read_to_string(tmp.with_extension("out")).unwrap_or_default();
+    let stderr = std::fs::read_to_string(tmp.with_extension("err")).unwrap_or_default();
+    let _ = std::fs::remove_file(tmp.with_extension("out"));
+    let _ = std::fs::remove_file(tmp.with_extension("err"));
+    if !stdout.trim().is_empty() {
+        log_line(log_path, stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        log_line(log_path, &format!("[stderr] {}", stderr.trim_end()));
+    }
+    match status {
+        Some(status) => {
+            log_line(log_path, &format!("[exit {:?}]", status.code()));
+            Ok(Captured {
+                success: status.success(),
+                code: status.code(),
+                stdout,
+                stderr,
+            })
+        }
+        None => {
+            log_line(log_path, &format!("[timeout after {:?}]", timeout));
+            Err(format!(
+                "命令超时（{} 秒）已终止：{} {}",
+                timeout.as_secs(),
+                program.display(),
+                args.join(" ")
+            ))
+        }
+    }
+}
+
+/// adb pinned to `serial`, logged + timed out. Err carries the
+/// command output so callers can show it.
+pub fn adb(
+    sdk_path: &Path,
+    serial: &str,
+    rest: &[&str],
+    timeout: Duration,
+    log_path: &Path,
+) -> Result<Captured, String> {
+    let adb = sdk::get_adb_path(&sdk_path.to_path_buf());
+    run_logged(&adb, &adb_args(serial, rest), sdk_path, timeout, log_path)
+}
+
+pub fn adb_ok(
+    sdk_path: &Path,
+    serial: &str,
+    rest: &[&str],
+    timeout: Duration,
+    log_path: &Path,
+    what: &str,
+) -> Result<Captured, String> {
+    let out = adb(sdk_path, serial, rest, timeout, log_path)?;
+    if out.success {
+        Ok(out)
+    } else {
+        Err(format!(
+            "{}失败（exit {:?}）：{}{}",
+            what,
+            out.code,
+            out.stdout.trim(),
+            if out.stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", out.stderr.trim())
+            }
+        ))
+    }
+}
+
+// ── Bundled asset ──
+
+/// Locate the bundled Magisk 30.6 APK (exe-dir layout first — that
+/// is how Laiyu packaging stages it — then bundle resources, then
+/// the dev tree).
+pub fn bundled_magisk_apk() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .unwrap_or_default()
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let mut candidates: Vec<PathBuf> = vec![
+        exe_dir.join("magisk").join(MAGISK_ASSET_NAME),
+        exe_dir.join(MAGISK_ASSET_NAME),
+        PathBuf::from("../src-tauri/magisk").join(MAGISK_ASSET_NAME),
+        PathBuf::from("src-tauri/magisk").join(MAGISK_ASSET_NAME),
+    ];
+    if let Some(rd) = paths::resource_dir() {
+        candidates.push(rd.join("magisk").join(MAGISK_ASSET_NAME));
+        candidates.push(rd.join(MAGISK_ASSET_NAME));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Verify the asset exists, matches the pinned official SHA-256,
+/// and self-reports version 30.6. Returns the extracted
+/// util_functions.sh text for reuse.
+pub fn verify_magisk_asset(apk: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(apk)
+        .map_err(|e| format!("内置 Magisk 资产不可读 {}：{}", apk.display(), e))?;
+    if meta.len() != MAGISK_ASSET_SIZE {
+        return Err(format!(
+            "内置 Magisk 资产大小不对（{} 字节，应为 {}），打包资源可能损坏，已中止",
+            meta.len(),
+            MAGISK_ASSET_SIZE
+        ));
+    }
+    let sha = file_sha256_hex(apk)?;
+    if sha != MAGISK_ASSET_SHA256 {
+        return Err(format!(
+            "内置 Magisk 资产 SHA-256 校验失败（{}），与官方 v{} 发布资产不一致，已中止",
+            sha, MAGISK_VERSION
+        ));
+    }
+    let util = read_apk_entry(apk, "assets/util_functions.sh")?;
+    let util_text = String::from_utf8_lossy(&util).to_string();
+    match parse_magisk_ver(&util_text).as_deref() {
+        Some(v) if v == MAGISK_VERSION => Ok(util_text),
+        other => Err(format!(
+            "内置 Magisk 资产自报版本 {:?}，不是 {}，已中止",
+            other, MAGISK_VERSION
+        )),
+    }
+}
+
+fn read_apk_entry(apk: &Path, entry: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(apk)
+        .map_err(|e| format!("打开 Magisk 资产失败：{}", e))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Magisk 资产不是有效的 APK/ZIP：{}", e))?;
+    let mut f = zip
+        .by_name(entry)
+        .map_err(|e| format!("Magisk 资产缺少 {}：{}", entry, e))?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut buf)
+        .map_err(|e| format!("读取 {} 失败：{}", entry, e))?;
+    Ok(buf)
+}
+
+/// Extract the official patch assets for `guest_abi` into `dir`,
+/// renamed to the names boot_patch.sh expects. Returns file names.
+pub fn extract_patch_assets(apk: &Path, guest_abi: &str, dir: &Path) -> Result<Vec<String>, String> {
+    let lib = apk_lib_dir(guest_abi).ok_or_else(|| {
+        format!("不支持的手机 CPU 架构「{}」，无法选择 Magisk 二进制", guest_abi)
+    })?;
+    let entries: Vec<(String, &str)> = vec![
+        ("assets/boot_patch.sh".into(), "boot_patch.sh"),
+        ("assets/util_functions.sh".into(), "util_functions.sh"),
+        ("assets/stub.apk".into(), "stub.apk"),
+        (format!("{}/libmagisk.so", lib), "magisk"),
+        (format!("{}/libmagiskinit.so", lib), "magiskinit"),
+        (format!("{}/libmagiskboot.so", lib), "magiskboot"),
+        (format!("{}/libinit-ld.so", lib), "init-ld"),
+        (format!("{}/libbusybox.so", lib), "busybox"),
+    ];
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建临时目录失败：{}", e))?;
+    let mut names = Vec::new();
+    for (entry, name) in entries {
+        let data = read_apk_entry(apk, &entry)?;
+        if data.is_empty() {
+            return Err(format!("Magisk 资产 {} 为空，已中止", entry));
+        }
+        std::fs::write(dir.join(name), &data)
+            .map_err(|e| format!("写出 {} 失败：{}", name, e))?;
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+// ── Stock ramdisk location ──
+
+pub struct StockRamdisk {
+    /// File actually used as the patch source (read-only).
+    pub source: PathBuf,
+    /// The shared system image's ramdisk.img (never modified).
+    pub shared: PathBuf,
+    /// `ramdisk.img.backup` next to it: evidence the shared image
+    /// was patched in place by the old rootAVD flow.
+    pub backup: Option<PathBuf>,
+}
+
+/// Resolve the stock ramdisk from the AVD config.ini
+/// `image.sysdir.1`, as an absolute path under the configured SDK.
+pub fn stock_ramdisk(sdk_path: &Path, avd_dir: &Path) -> Result<StockRamdisk, String> {
+    let config_ini = avd_dir.join("config.ini");
+    let ini = std::fs::read_to_string(&config_ini)
+        .map_err(|e| format!("读取 {} 失败：{}", config_ini.display(), e))?;
+    let sysdir = ini
+        .lines()
+        .find_map(|l| {
+            let t = l.trim();
+            let rest = t.strip_prefix("image.sysdir.1")?;
+            let rest = rest.trim_start().strip_prefix('=')?;
+            Some(rest.trim().to_string())
+        })
+        .ok_or_else(|| format!("{} 里没有 image.sysdir.1，无法定位系统镜像", config_ini.display()))?;
+    let sysdir_path = PathBuf::from(&sysdir);
+    let image_dir = if sysdir_path.is_absolute() {
+        sysdir_path
+    } else {
+        sdk_path.join(sysdir_path)
+    };
+    let shared = image_dir.join("ramdisk.img");
+    if !shared.exists() {
+        return Err(format!(
+            "系统镜像的 ramdisk.img 不存在：{}（SDK 路径是否正确？当前配置 {}）",
+            shared.display(),
+            sdk_path.display()
+        ));
+    }
+    let backup_path = image_dir.join("ramdisk.img.backup");
+    let backup = if backup_path.exists() {
+        Some(backup_path)
+    } else {
+        None
+    };
+    // If the old flow patched the shared image in place, its
+    // .backup is the stock copy — patch from that (read-only) and
+    // tell the user; never delete or overwrite either file.
+    let source = backup.clone().unwrap_or_else(|| shared.clone());
+    Ok(StockRamdisk { source, shared, backup })
+}
+
+pub fn shared_image_warning(stock: &StockRamdisk) -> Option<String> {
+    stock.backup.as_ref().map(|backup| {
+        format!(
+            "检测到共享系统镜像旁有旧版 rootAVD 留下的备份 {}，说明共享的 {} 可能已被旧版就地改过。\
+             本次补丁改用该备份（原版）作为来源，两个文件都不会被修改或删除。\
+             如需把共享镜像恢复原版，请手动把 ramdisk.img.backup 复制覆盖 ramdisk.img\
+             （恢复后用 Android Studio 启动的手机也不再带旧 Root）；不恢复也不影响本次每台手机独立的 Root。",
+            backup.display(),
+            stock.shared.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn env_uses_configured_sdk_and_platform_tools_path() {
+        let sdk = PathBuf::from("/opt/custom-sdk");
+        let env = build_env(&sdk);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("ANDROID_HOME"), "/opt/custom-sdk");
+        assert_eq!(get("ANDROID_SDK_ROOT"), "/opt/custom-sdk");
+        assert!(get("PATH").starts_with("/opt/custom-sdk/platform-tools"));
+        assert!(get("PATH").contains("/opt/custom-sdk/emulator"));
+    }
+
+    #[test]
+    fn adb_args_always_pin_serial() {
+        assert_eq!(
+            adb_args("emulator-5554", &["shell", "id"]),
+            vec!["-s", "emulator-5554", "shell", "id"]
+        );
+    }
+
+    #[test]
+    fn compression_detection() {
+        assert_eq!(ramdisk_compression(&[0x02, 0x21, 0x4c, 0x18, 0]).unwrap(), Some("lz4_legacy"));
+        assert_eq!(ramdisk_compression(&[0x1f, 0x8b, 0x08]).unwrap(), Some("gzip"));
+        assert_eq!(ramdisk_compression(b"070701rest").unwrap(), None);
+        assert!(ramdisk_compression(&[0xde, 0xad]).is_err());
+    }
+
+    #[test]
+    fn fake_boot_header_layout() {
+        let hdr = fake_boot_header(0x12345678);
+        assert_eq!(&hdr[0..8], b"ANDROID!");
+        assert_eq!(&hdr[8..16], &[0u8; 8]); // kernel size/addr
+        assert_eq!(&hdr[16..20], &0x12345678u32.to_le_bytes());
+        assert_eq!(&hdr[20..36], &[0u8; 16]);
+        assert_eq!(&hdr[36..40], &2048u32.to_le_bytes());
+    }
+
+    #[test]
+    fn parse_magisk_ver_from_util_functions() {
+        assert_eq!(
+            parse_magisk_ver("MAGISK_VER='30.6'\nMAGISK_VER_CODE=30600\n").as_deref(),
+            Some("30.6")
+        );
+        assert_eq!(parse_magisk_ver("nothing"), None);
+    }
+
+    #[test]
+    fn success判定_requires_changed_hash_and_version() {
+        // Happy path.
+        assert_eq!(
+            verify_root_success("aaa", Some("bbb"), Some("30.6:MAGISK:R")).unwrap(),
+            "30.6"
+        );
+        // No patched file.
+        assert!(verify_root_success("aaa", None, Some("30.6")).is_err());
+        // Unchanged hash (the old silent-failure mode).
+        let e = verify_root_success("aaa", Some("aaa"), Some("30.6")).unwrap_err();
+        assert!(e.contains("哈希未变"), "{}", e);
+        // No version back from su.
+        assert!(verify_root_success("aaa", Some("bbb"), None).is_err());
+        assert!(verify_root_success("aaa", Some("bbb"), Some("")).is_err());
+        assert!(verify_root_success("aaa", Some("bbb"), Some("su: not found")).is_err());
+        // Wrong (old) version still resident.
+        assert!(verify_root_success("aaa", Some("bbb"), Some("26.4:MAGISK:R")).is_err());
+    }
+
+    #[test]
+    fn guest_scripts_run_official_boot_patch_on_fake_boot() {
+        let a = guest_phase_a_script(Some("lz4_legacy"));
+        assert!(a.contains("magiskboot decompress stock-ramdisk.img ramdisk.cpio"));
+        assert!(a.contains("CPIO_STATUS="));
+        let b = guest_phase_b_script(Some("lz4_legacy"));
+        assert!(b.contains("magiskboot repack fakebootheader.img fakeboot.img"));
+        assert!(b.contains("busybox sh boot_patch.sh fakeboot.img"));
+        assert!(b.contains("magiskboot compress=lz4_legacy ramdisk.cpio patched-ramdisk.img"));
+        assert!(b.contains("PATCH_OK"));
+        let b2 = guest_phase_b_script(None);
+        assert!(b2.contains("cp ramdisk.cpio patched-ramdisk.img"));
+    }
+
+    #[test]
+    fn guidance_copy_is_running_device_and_consistent() {
+        assert!(ROOT_GUIDANCE.contains("运行中"));
+        assert!(ROOT_GUIDANCE.contains("LaiyuPhone"));
+        assert!(!ROOT_GUIDANCE.contains("停机"));
+        assert!(!ROOT_GUIDANCE.contains("停止手机"));
+        assert!(!ROOT_GUIDANCE.contains("27+"));
+        assert!(NOT_RUNNING_ERROR.contains("先启动手机"));
+        assert!(!NOT_RUNNING_ERROR.contains("must be stopped"));
+    }
+
+    #[test]
+    fn marker_parsing() {
+        let out = "noise\nCPIO_STATUS=0\nRAMDISK_CPIO_SIZE=12345\n";
+        assert_eq!(parse_marker(out, "CPIO_STATUS=").as_deref(), Some("0"));
+        assert_eq!(parse_marker(out, "RAMDISK_CPIO_SIZE=").as_deref(), Some("12345"));
+        assert_eq!(parse_marker(out, "NOPE="), None);
+    }
+
+    #[test]
+    fn apk_lib_dir_mapping() {
+        assert_eq!(apk_lib_dir("x86_64"), Some("lib/x86_64"));
+        assert_eq!(apk_lib_dir("arm64-v8a"), Some("lib/arm64-v8a"));
+        assert_eq!(apk_lib_dir("riscv64"), None);
+    }
+}

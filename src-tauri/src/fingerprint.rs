@@ -277,11 +277,10 @@ pub fn apply_to_device(
     };
     let use_magisk = !adb_root_ok && adb_bridge::has_magisk(sdk_path, serial);
     if !adb_root_ok && !use_magisk {
-        return Err(
-            "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\
-            请先用“Magisk Root”给手机 root（需先停止手机），或改用 google_apis（非 Play Store）镜像。"
-                .into(),
-        );
+        return Err(format!(
+            "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\n{}",
+            crate::magisk_root::ROOT_GUIDANCE
+        ));
     }
 
     // (label, prop, value) — only non-empty fields are attempted

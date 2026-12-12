@@ -21,9 +21,7 @@
     "targets": "all",
     "resources": {
       "../profiles": "profiles",
-      "rootAVD/rootAVD.sh": "rootAVD/rootAVD.sh",
-      "rootAVD/rootAVD.bat": "rootAVD/rootAVD.bat",
-      "rootAVD/Magisk.zip": "rootAVD/Magisk.zip",
+      "magisk/Magisk-v30.6.apk": "magisk/Magisk-v30.6.apk",
       "NoHello.zip": "NoHello.zip",
       "laiyu-imei.zip": "laiyu-imei.zip"
     },

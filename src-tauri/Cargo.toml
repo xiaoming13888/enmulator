@@ -26,6 +26,8 @@ bytes = "1"
 futures = "0.3"
 dunce = "1"
 rand = "0.8"
+# Read the bundled Magisk APK to extract its official patch assets
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [features]
 default = ["custom-protocol"]

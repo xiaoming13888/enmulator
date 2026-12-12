@@ -99,9 +99,11 @@ pub fn needs_update(installed_version_code: Option<u32>) -> bool {
     }
 }
 
-/// Android 15+ needs Magisk 27+ for Zygisk (maintained rootAVD forks
-/// select Magisk v30 for API 35+; the bundled rootAVD/Magisk.zip is
-/// 26.4). Warn instead of silently failing.
+/// Android 15+ needs Magisk 27+ for Zygisk. LaiyuPhone bundles
+/// Magisk 30.6 (core + app), so a too-old resident Magisk means the
+/// phone was rooted by something else — re-running Magisk Root
+/// re-patches it with the bundled 30.6. Warn instead of silently
+/// failing; never tell the user to update inside the Magisk app.
 pub fn magisk_too_old_for_android(
     magisk_version: Option<(u32, u32)>,
     android_api: Option<u32>,
@@ -261,11 +263,10 @@ fn summarize(
     android_api: Option<u32>,
 ) -> String {
     if !magisk {
-        return "未检测到 Magisk：自定义 IMEI 只能写进属性，设置里仍显示模拟器 modem 的固定 IMEI。\
-                请先给手机 root：停机后用「Magisk Root」（rootAVD 改 ramdisk，Play Store 镜像也走这条路，\
-                adb root 在 Play 镜像上会被拒绝），开机后打开一次 Magisk App 完成附加设置，再回来安装 IMEI 模块。\
-                注意：系统镜像是共享的，root 会影响使用同一镜像的所有手机。"
-            .to_string();
+        return format!(
+            "未检测到 Magisk：自定义 IMEI 只能写进属性，设置里仍显示模拟器 modem 的固定 IMEI。{}",
+            crate::magisk_root::ROOT_GUIDANCE
+        );
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some((major, minor)) = magisk_version {
@@ -275,8 +276,8 @@ fn summarize(
     }
     if magisk_too_old_for_android(magisk_version, android_api) {
         parts.push(
-            "警告：Android 15+ 的 Zygisk 需要 Magisk 27+（内置 rootAVD 的 Magisk.zip 是 26.4），\
-             请先在 Magisk App 里更新 Magisk（直接安装）并重启，否则模块可能不加载"
+            "警告：当前 Magisk 版本太旧，Android 15+ 的 Zygisk 需要 Magisk 27+。\
+             请在手机运行中重新点「Magisk Root」，用内置 Magisk 30.6 重新 Root             （不要在 Magisk App 里更新），否则模块可能不加载"
                 .to_string(),
         );
     }
@@ -352,15 +353,10 @@ pub fn bundled_module_zip() -> Option<PathBuf> {
 /// Magisk's modules_update merge both happen at boot).
 pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
     if !adb_bridge::has_magisk(sdk_path, serial) {
-        return Err(
-            "未检测到 Magisk，无法安装 IMEI 模块。\n\
-            请先给手机 root：停止手机后用「Magisk Root」（rootAVD 改 ramdisk.img；\
-            Play Store 镜像 adb root 会被拒绝，但 rootAVD 这条路可以），\
-            开机后打开一次 Magisk App（如提示「需要附加设置」按提示重启），\
-            再回来点「安装/更新 IMEI 模块」。\n\
-            注意：系统镜像是共享的，root 会影响使用同一镜像的所有手机。"
-                .to_string(),
-        );
+        return Err(format!(
+            "未检测到 Magisk，无法安装 IMEI 模块。\n{}",
+            crate::magisk_root::ROOT_GUIDANCE
+        ));
     }
     let zip = bundled_module_zip().ok_or_else(|| {
         "内置 laiyu-imei.zip 未找到（打包资源缺失），无法安装 IMEI 模块".to_string()
@@ -470,7 +466,9 @@ mod tests {
         let s = summarize(false, None, None, false, None, false, false,
                           "", None, Some(35));
         assert!(s.contains("未检测到 Magisk"));
-        assert!(s.contains("rootAVD"));
+        assert!(s.contains("运行中"), "guidance must say running device: {}", s);
+        assert!(!s.contains("停机"), "no contradictory stop-first copy: {}", s);
+        assert!(!s.contains("27+"), "no update-to-27+ guidance: {}", s);
     }
 
     #[test]

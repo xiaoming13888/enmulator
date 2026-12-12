@@ -470,8 +470,9 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
           <span className="identity-hint" style={{ whiteSpace: 'pre-line' }}>
             模拟器 modem 的 IMEI 是写死的，上面「应用身份」只能把自定义 IMEI 写进属性。
             安装 IMEI 模块（需 Magisk + Zygisk）并重启手机后，设置→关于手机才会显示每台手机自己的 IMEI；
-            之后改 IMEI 只需重新「应用身份」，不用重装模块。没有 Magisk 时请先停机用「Magisk Root」root
-            （Play Store 镜像 adb root 会被拒绝，rootAVD 改 ramdisk 这条路可以），开机打开一次 Magisk App 后再装模块。
+            之后改 IMEI 只需重新「应用身份」，不用重装模块。没有 Magisk 时请先启动手机，
+            在手机运行中点「Magisk Root」（内置 Magisk 30.6，自动冷启动并验证，不要先停机；
+            Root 只对这台手机、且只在从 LaiyuPhone 启动时生效），完成后再装模块。
           </span>
         </div>
         {moduleStatus && (

@@ -62,6 +62,7 @@ export default function QuickActions({
 
   const handleMagiskRoot = async () => {
     mark('magisk', 'loading');
+    setMagiskResult('正在执行 Magisk Root：手机运行中打补丁 → 自动冷启动 → 验证 Magisk/Zygisk，可能需要几分钟，请勿关闭 LaiyuPhone 或停止手机…');
     try {
       const result = await invoke<string>('root_with_magisk', { id: device_id });
       setMagiskResult(result);
@@ -139,16 +140,35 @@ export default function QuickActions({
         <button
           className={btnClass('magisk')}
           onClick={handleMagiskRoot}
-          title="用 Magisk（rootAVD）给系统镜像 Root。手机须处于停止状态，每个系统镜像只需操作一次。"
+          title="用内置 Magisk 30.6 给这台手机 Root：请在手机运行中点击（不要先停机），会自动冷启动并验证。Root 只对这台手机、且只在从 LaiyuPhone 启动时生效；外部启动（如 Android Studio）没有 Root。"
         >
           <span className="qa-btn-icon">🧲</span> Magisk Root
+        </button>
+
+        {/* Remove Magisk Root (revoke: next launch boots stock) */}
+        <button
+          className={btnClass('magisk_remove')}
+          onClick={async () => {
+            mark('magisk_remove', 'loading');
+            try {
+              const result = await invoke<string>('remove_magisk_root', { id: device_id });
+              setMagiskResult(result);
+              mark('magisk_remove', 'done');
+            } catch (e: any) {
+              setMagiskResult(`Error: ${e?.message ?? String(e)}`);
+              mark('magisk_remove', 'error');
+            }
+          }}
+          title="移除这台手机的 Magisk Root：下次从 LaiyuPhone 启动使用原版 ramdisk（无 Root）。补丁文件保留不删，重新点 Magisk Root 即可恢复。"
+        >
+          <span className="qa-btn-icon">🧹</span> 移除 Magisk Root
         </button>
 
         {/* Install Magisk App */}
         <button
           className={btnClass('magisk_apk')}
           onClick={() => act('magisk_apk', 'install_magisk_apk')}
-          title="在运行中的手机上安装 Magisk 管理器 APK（Magisk Root 之后）"
+          title="在运行中的手机上补装 Magisk 应用 30.6（与 Root 核心同版本，一般 Magisk Root 时已自动安装）"
         >
           <span className="qa-btn-icon">📦</span> 安装 Magisk 应用
         </button>

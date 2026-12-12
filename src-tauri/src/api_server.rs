@@ -118,7 +118,19 @@ async fn start_device(
         Some(d) => d,
         None => return not_found("Device not found"),
     };
-    match state.emulator_store.start(&sdk_path, &dev.avd_name, true) {
+    let ramdisk = if dev.magisk_root_enabled {
+        let p = state
+            .device_store
+            .devices_dir
+            .join(&dev.id)
+            .join(crate::magisk_root::PATCHED_RAMDISK_NAME);
+        if p.exists() { Some(p) } else { None }
+    } else {
+        None
+    };
+    let launch_proxy =
+        crate::set_proxy::launch_proxy_url(&id, state.proxy_store.get(&id).as_ref());
+    match state.emulator_store.start(&sdk_path, &dev.avd_name, true, ramdisk.as_ref(), launch_proxy.as_deref()) {
         Ok(port) => {
             state.device_store.update_port(&id, port);
             state.device_store.update_status(&id, "running");
@@ -221,6 +233,7 @@ async fn clone_device(
         root_enabled: false,
         adb_enabled: source.adb_enabled,
         writable_system: false,
+        magisk_root_enabled: false,
         identity: source.identity.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
@@ -473,7 +486,7 @@ async fn set_proxy(
         if let Err(e) = adb_bridge::shell(&sdk_path, &serial, &cmd) {
             return err(&e);
         }
-        state.proxy_store.set(&id, ProxyConfig { host: body.host.clone(), port: body.port, enabled: true });
+        state.proxy_store.set(&id, ProxyConfig { host: body.host.clone(), port: body.port, enabled: true, kind: "http".to_string(), username: None, password: None });
     } else {
         if let Err(e) = adb_bridge::shell(&sdk_path, &serial, "settings put global http_proxy :0") {
             return err(&e);

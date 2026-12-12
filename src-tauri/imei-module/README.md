@@ -69,17 +69,17 @@ Alternatives evaluated:
 
 ## User flow
 
-1. Root the phone with Magisk (LaiyuPhone "Magisk Root" / rootAVD
-   ramdisk patch — this is also the route for Play Store images,
-   where `adb root` is refused). Open the Magisk app once; if it asks
-   for additional setup, reboot as prompted.
-   - Android 15+ needs Magisk 27+ for Zygisk. The bundled
-     rootAVD `Magisk.zip` is 26.4 (its compatibility chart ends at
-     API 33); maintained rootAVD forks select Magisk v30 for
-     API 35+. If Zygisk does not activate on Android 15, update
-     Magisk from the Magisk app (Direct Install) and reboot.
-   - The system image is shared: rooting affects every phone using
-     the same image.
+1. Start the phone, then click LaiyuPhone "Magisk Root" **while it
+   is running** (this is also the route for Play Store images,
+   where `adb root` is refused). It patches a copy of the stock
+   ramdisk inside the guest with the bundled Magisk 30.6 official
+   `boot_patch.sh` (fake boot image), stores the patched ramdisk
+   per device, cold-starts with `-ramdisk`, and verifies
+   `su -c 'magisk -v'` = 30.6 plus Zygisk. Core and app are both
+   30.6 — never update Magisk inside the app. Root applies only to
+   this phone and only when started from LaiyuPhone; external
+   launches (Android Studio) boot stock and have no root. The
+   shared system image is never modified.
 2. In LaiyuPhone's identity panel, set the IMEI and "应用身份"
    (writes `persist.radio.imei`), then "安装/更新 IMEI 模块"
    (enables Zygisk in the Magisk DB, pushes the bundled
@@ -93,9 +93,8 @@ Alternatives evaluated:
    needs "应用身份" again (property is read per call; reopen the
    About page) — no module reinstall, no reboot.
 
-Manual steps that remain: the initial root (ramdisk patch + Magisk
-app first open) and the reboot after module install. Everything else
-is automated from LaiyuPhone.
+Manual steps that remain: the reboot after module install.
+Everything else is automated from LaiyuPhone.
 
 ## Diagnostics
 
@@ -125,7 +124,7 @@ the Android version.
 Needs Android NDK r26+, an `android.jar`, `d8`, JDK 17+. The built
 zip is committed and bundled into LaiyuPhone via `tauri.conf.json`
 resources (`laiyu-imei.zip`), alongside the already-bundled
-`rootAVD/` scripts + `Magisk.zip` and `NoHello.zip`.
+`magisk/Magisk-v30.6.apk` and `NoHello.zip`.
 
 ## Licenses
 

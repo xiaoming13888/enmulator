@@ -199,6 +199,7 @@ pub fn create_avd(
         root_enabled: false,
         adb_enabled: true,
         writable_system: false,
+        magisk_root_enabled: false,
         identity: None,
         created_at: chrono::Utc::now().to_rfc3339(),
     })

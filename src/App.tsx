@@ -328,6 +328,7 @@ export default function App() {
                     })()}</span>
                     <span>🔌 端口 {selectedDevice.port || '-'}</span>
                     {selectedDevice.root_enabled && <span>🔓 已 Root</span>}
+                    {selectedDevice.magisk_root_enabled && <span>🧲 Magisk Root（LaiyuPhone 启动时生效）</span>}
                     {selectedDevice.writable_system && <span>💾 系统可写</span>}
                   </div>
                 </div>
@@ -372,6 +373,8 @@ export default function App() {
                 <ProxyCard
                   device_id={selectedDevice.id}
                   rootEnabled={selectedDevice.root_enabled}
+                  magiskRootEnabled={selectedDevice.magisk_root_enabled}
+                  isRunning={selectedDevice.status === 'running'}
                 />
               </div>
             </div>

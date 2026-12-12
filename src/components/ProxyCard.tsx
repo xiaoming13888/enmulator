@@ -1,41 +1,111 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
 interface Props {
   device_id: string;
   rootEnabled?: boolean;
+  magiskRootEnabled?: boolean;
+  isRunning?: boolean;
 }
 
-type ActionState = 'idle' | 'loading' | 'done';
+interface ProxyConfig {
+  host: string;
+  port: number;
+  enabled: boolean;
+  kind?: string;
+  username?: string | null;
+  // password is never sent back by the backend
+}
 
-export default function ProxyCard({ device_id, rootEnabled }: Props) {
+
+interface DeviceProxyState {
+  config: ProxyConfig | null;
+  has_password: boolean;
+  running: boolean;
+  device_value: string | null;
+}
+
+type ActionState = 'idle' | 'loading' | 'done' | 'error';
+
+export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, isRunning }: Props) {
   const [proxyHost, setProxyHost] = useState('10.0.2.2');
   const [proxyPort, setProxyPort] = useState('8080');
   const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [proxyKind, setProxyKind] = useState('http');
+  const [proxyUser, setProxyUser] = useState('');
+  const [proxyPass, setProxyPass] = useState('');
+  const [hasPassword, setHasPassword] = useState(false);
+  const [showPass, setShowPass] = useState(false);
+  const [deviceValue, setDeviceValue] = useState<string | null>(null);
+  const [msg, setMsg] = useState('');
+  const [msgState, setMsgState] = useState<ActionState>('idle');
   const [states, setStates] = useState<Record<string, ActionState>>({});
 
   const mark = (key: string, s: ActionState) => {
     setStates((prev) => ({ ...prev, [key]: s }));
-    if (s === 'done') setTimeout(() => mark(key, 'idle'), 1200);
+    if (s === 'done' || s === 'error') setTimeout(() => mark(key, 'idle'), 2500);
   };
+
+  // Load the saved per-phone config + live read-back. (Previously the
+  // card always showed defaults and swallowed backend errors, so a
+  // stopped phone looked like the button was simply dead.)
+  useEffect(() => {
+    let cancelled = false;
+    invoke<DeviceProxyState>('get_device_proxy', { id: device_id })
+      .then((st) => {
+        if (cancelled) return;
+        if (st.config) {
+          setProxyHost(st.config.host);
+          setProxyPort(String(st.config.port));
+          setProxyEnabled(st.config.enabled);
+          setProxyKind(st.config.kind || 'http');
+          setProxyUser(st.config.username || '');
+        } else {
+          setProxyEnabled(false);
+        }
+        setHasPassword(Boolean(st.has_password));
+        setProxyPass('');
+        setDeviceValue(st.device_value);
+      })
+      .catch(() => { /* keep defaults; toggle will surface errors */ });
+    return () => { cancelled = true; };
+  }, [device_id, isRunning]);
 
   const handleProxyToggle = async () => {
     const key = 'proxy';
     const enabled = !proxyEnabled;
-    const portNum = parseInt(proxyPort, 10) || 8080;
+    const portNum = parseInt(proxyPort, 10);
+    if (!proxyHost.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
+      setMsg('请填写代理主机和端口（1–65535）。模拟器里访问电脑本机代理请填 10.0.2.2。');
+      setMsgState('error');
+      return;
+    }
     mark(key, 'loading');
+    setMsg('');
     try {
-      await invoke('set_device_proxy', {
+      const result = await invoke<string>('set_device_proxy', {
         id: device_id,
-        host: proxyHost || '10.0.2.2',
+        host: proxyHost.trim(),
         port: portNum,
         enabled,
+        kind: proxyKind,
+        username: proxyUser.trim() || null,
+        // Empty = keep the saved password (backend never echoes it).
+        password: proxyPass || null,
       });
+      if (proxyPass) setHasPassword(true);
+      if (!proxyUser.trim()) setHasPassword(false);
+      setProxyPass('');
       setProxyEnabled(enabled);
+      setMsg(result);
+      setMsgState('done');
       mark(key, 'done');
-    } catch (e) {
-      console.error('proxy toggle failed:', e);
-      mark(key, 'idle');
+      const st = await invoke<DeviceProxyState>('get_device_proxy', { id: device_id }).catch(() => null);
+      if (st) setDeviceValue(st.device_value);
+    } catch (e: any) {
+      setMsg(e?.message ?? String(e));
+      setMsgState('error');
+      mark(key, 'error');
     }
   };
 
@@ -57,20 +127,27 @@ export default function ProxyCard({ device_id, rootEnabled }: Props) {
         id: device_id,
         certPath: certPath as string,
       });
-      console.log('cert installed:', result);
+      setMsg(result);
+      setMsgState('done');
       mark(key, 'done');
-    } catch (e) {
-      console.error('install cert failed:', e);
-      mark(key, 'idle');
+    } catch (e: any) {
+      setMsg(e?.message ?? String(e));
+      setMsgState('error');
+      mark(key, 'error');
     }
   };
 
   const stateClass = (key: string) => {
     const s = states[key] || 'idle';
-    return `qa-btn${s === 'loading' ? ' loading' : ''}${s === 'done' ? ' done' : ''}`;
+    return `qa-btn${s === 'loading' ? ' loading' : ''}${s === 'done' ? ' done' : ''}${s === 'error' ? ' recording' : ''}`;
   };
 
-  const needsRoot = !rootEnabled;
+  const hasRoot = Boolean(rootEnabled || magiskRootEnabled);
+  const certDisabledReason = !isRunning
+    ? '请先启动手机再安装证书'
+    : !hasRoot
+      ? '需要 Root：先在手机运行中点「Magisk Root」（或用 google_apis 镜像开 ADB Root）'
+      : '';
 
   return (
     <div className="proxy-card">
@@ -79,7 +156,7 @@ export default function ProxyCard({ device_id, rootEnabled }: Props) {
           type="text"
           value={proxyHost}
           onChange={(e) => setProxyHost(e.target.value)}
-          placeholder="host"
+          placeholder="host（本机代理填 10.0.2.2）"
           disabled={proxyEnabled}
           className="proxy-input"
         />
@@ -95,25 +172,89 @@ export default function ProxyCard({ device_id, rootEnabled }: Props) {
         <button
           className={`qa-btn${proxyEnabled ? ' recording' : ''}${states['proxy'] === 'loading' ? ' loading' : ''}${states['proxy'] === 'done' ? ' done' : ''}`}
           onClick={handleProxyToggle}
-          title={proxyEnabled ? '关闭代理' : '启用代理'}
+          disabled={states['proxy'] === 'loading'}
+          title={proxyEnabled
+            ? '关闭这台手机的代理'
+            : isRunning
+              ? '启用代理并立即应用到运行中的手机（回读确认）'
+              : '保存代理配置，启动手机后自动应用'}
         >
           {proxyEnabled ? '关闭' : '启用'}
         </button>
+      </div>
+      <div className="proxy-card-row">
+        <select
+          value={proxyKind}
+          onChange={(e) => setProxyKind(e.target.value)}
+          disabled={proxyEnabled}
+          className="proxy-input"
+          title="代理类型"
+        >
+          <option value="http">HTTP/HTTPS</option>
+          <option value="socks5">SOCKS5</option>
+        </select>
+        <input
+          type="text"
+          value={proxyUser}
+          onChange={(e) => setProxyUser(e.target.value)}
+          placeholder="用户名（无认证可留空）"
+          disabled={proxyEnabled}
+          className="proxy-input"
+          autoComplete="off"
+        />
+        <input
+          type={showPass ? 'text' : 'password'}
+          value={proxyPass}
+          onChange={(e) => setProxyPass(e.target.value)}
+          placeholder={hasPassword ? '密码已保存（留空不改）' : '密码'}
+          disabled={proxyEnabled}
+          className="proxy-input"
+          autoComplete="new-password"
+        />
+        <button
+          className="qa-btn"
+          onClick={() => setShowPass(!showPass)}
+          title={showPass ? '隐藏密码' : '显示密码'}
+          type="button"
+        >
+          {showPass ? '隐藏' : '显示'}
+        </button>
+      </div>
+      <div className="proxy-card-row">
+        <span className="proxy-hint">
+          带账号密码或 SOCKS5 的代理在启动手机时应用，修改后需重启手机生效；清空用户名会同时清除已保存密码。
+        </span>
+      </div>
+      <div className="proxy-card-row">
+        <span className="proxy-hint">
+          {proxyEnabled
+            ? isRunning
+              ? `代理已启用${deviceValue ? `（手机当前：${deviceValue}）` : '（手机当前值未读到）'}`
+              : '代理已保存，启动手机后自动应用'
+            : isRunning
+              ? `代理未启用${deviceValue ? `（手机当前：${deviceValue}）` : ''}`
+              : '手机未运行也可保存代理，启动后自动应用'}
+        </span>
       </div>
 
       <div className="proxy-card-row">
         <button
           className={stateClass('cert')}
           onClick={handleInstallCert}
-          title={needsRoot ? '安装系统证书需要手机已 Root' : '安装 CA 证书到 /system/etc/security/cacerts/'}
-          disabled={needsRoot}
+          title={certDisabledReason || '安装 CA 证书到系统证书目录（adb root 或 Magisk su）'}
+          disabled={Boolean(certDisabledReason) || states['cert'] === 'loading'}
         >
           <span className="qa-btn-icon">📜</span> 安装证书
         </button>
-        {needsRoot && (
-          <span className="proxy-hint">需要 Root</span>
+        {certDisabledReason && (
+          <span className="proxy-hint">{certDisabledReason}</span>
         )}
       </div>
+      {msg && (
+        <div className={`qa-msg ${msgState === 'error' ? 'qa-msg-error' : 'qa-msg-ok'}`}>
+          {msg}
+        </div>
+      )}
     </div>
   );
 }

@@ -53,7 +53,7 @@ Managing Android emulators via command line is tedious. Android Studio is heavy 
 | **Open Source** | ✗ | ✗ | ✗ | ✗ | **✓** |
 | **Fingerprint Profiles** | ✗ | ✗ (manual) | ✗ | ✓ presets | **66 built-in, 16 brands** |
 | **Device Identity Panel** | ✗ | ✗ | ✗ | ✓ | **✓ IMEI + SIM + phone** |
-| **Magisk Root** | ✗ | ✗ | ✓ built-in | ✓ built-in | **✓ one-click rootAVD** |
+| **Magisk Root** | ✗ | ✗ | ✓ built-in | ✓ built-in | **✓ one-click Magisk 30.6, per-device** |
 | **Writable System** | ✗ | ✗ | ✓ | ✓ | **✓ toggle** |
 | **Batch Operations** | ✗ | ✓ (Pro) | ✓ | ✓ | **✓ start/stop/clone/APK** |
 | **REST API** | ✗ | ✓ (Pro) | ✗ | ✗ | **✓ built-in Actix-web** |
@@ -122,7 +122,7 @@ Additional spoofing via ADB root only — no Xposed/Magisk modules needed:
 | Feature | How it works | Requirement |
 |---|---|---|
 | **ADB Root** | `adb root` — restarts adbd as root | `google_apis` (non-Play Store) image |
-| **Magisk Root** | rootAVD patches ramdisk.img with Magisk | Device must be stopped; any image |
+| **Magisk Root** | Bundled Magisk 30.6 patches a per-device ramdisk copy (official boot_patch.sh in-guest, fake boot image), cold-starts with `-ramdisk` and verifies `magisk -v` | Device must be **running**; any image; root only on LaiyuPhone launches |
 | **Hide Root** | Magisk DenyList + Zygisk + NoHello — hides root and Zygisk traces from Google Play Services, Play Store, GSF & chosen apps | Magisk Root; reboot required |
 | **System RO/RW** | `adb root` + `adb remount` toggle | ADB root active; runtime only |
 
@@ -134,8 +134,8 @@ Additional spoofing via ADB root only — no Xposed/Magisk modules needed:
 - **📁 Files** — dual-pane file explorer (host ↔ device). Browse, upload, download files. Host panel supports full directory navigation.
 - **🔒 ADB Root / 🔓 Unroot** — toggle `adb root` (Google APIs images). Clear error message when image doesn't support it.
 - **💾 System RO / System RW** — toggle `/system` writable (requires ADB root). Runtime only — resets on reboot.
-- **🧲 Magisk Root** — patch the system image's ramdisk.img with Magisk via bundled rootAVD script. Device must be stopped.
-- **📦 Install Magisk App** — installs Magisk Manager APK from bundled Magisk.zip onto running device after root patching.
+- **🧲 Magisk Root** — while the device is **running**, patch a per-device ramdisk copy with bundled Magisk 30.6, cold-start with `-ramdisk`, verify root + Zygisk. Shared system image untouched; external launches (Android Studio) have no root. **🧹 移除 Magisk Root** revokes it (next launch boots stock).
+- **📦 Install Magisk App** — installs the bundled Magisk App 30.6 (same version as the root core) onto the running device; normally already installed by Magisk Root.
 - **🕶️ Hide Root** — configure Magisk DenyList (+ Zygisk) and install NoHello to hide root and Zygisk traces from Google Play Services, Play Store, GSF and chosen packages. Reboot required for enforcement.
 - **📸 Screenshot** — capture a PNG screenshot of the running device (saved to the temp dir).
 - **🛡️ Bypass Detection** — patches `/system/build.prop` directly when System RW is active (`ro.debuggable=0`, `ro.secure=1`, `ro.build.tags=release-keys` etc.). Requires ADB Root + System RW.
@@ -227,7 +227,7 @@ Configurable via ⚙ gear icon. **Settings take effect immediately** (no restart
 | **REST API** | Actix-web 4 (separate thread, shared state) |
 | **Styling** | CSS custom properties, Inter font, premium dark theme |
 | **Android** | SDK command-line tools (avdmanager, sdkmanager, adb, emulator) |
-| **Root** | rootAVD + Magisk (bundled) |
+| **Root** | Magisk 30.6 (bundled, per-device ramdisk) |
 
 ### Rust Modules
 
@@ -318,7 +318,7 @@ npm run tauri dev
 - **`ro.product.*` / `ro.build.*` identity** is persisted at boot via a `/system/build.prop` patch when System RW is active — the full fingerprint-derived identity (brand, model, manufacturer, device, build id/release/tags, `ro.build.product`, `ro.board.platform`) survives reboot. `ro.hardware` and `ro.kernel.*` remain set by the kernel image (they are not writable from userspace).
 - **`adb root`** only works on `google_apis` (non-Play Store) images. For Play Store images, use **Magisk Root**.
 - **Writable system** (`adb remount`) is runtime-only — changes reset on reboot. Affected by dm-verity on API 29+.
-- **Magisk Root** patches the shared ramdisk.img — all AVDs using the same system image are affected.
+- **Magisk Root** is per-device: the patched ramdisk lives in the device's data dir and is passed via `-ramdisk` on LaiyuPhone launches only. The shared system image is never modified; other AVDs and external launches are unaffected.
 - **ARM64 system images** only run natively on Apple Silicon. Use `x86_64` on Windows and Linux.
 - **Wayland** — headless mode works everywhere; windowed mode requires XWayland on Wayland-only desktops.
 
@@ -405,7 +405,7 @@ CI builds run automatically on tag push via GitHub Actions (macOS ARM64, Windows
 - [x] Cross-platform build (macOS ARM64, Windows, Linux)
 - [x] Device Identity Panel (brand/model picker, IMEI generator, SIM fields)
 - [x] Device Extras (Android ID, WiFi MAC, Timezone, Locale — no LSPosed)
-- [x] Magisk Root via bundled rootAVD + Install Magisk App button
+- [x] Magisk Root via bundled Magisk 30.6 (per-device ramdisk, verified) + Install Magisk App button
 - [x] Writable System toggle
 - [x] Bypass Detection via build.prop patch
 - [x] Boot-time identity persistence (full fingerprint → `ro.*` in build.prop)

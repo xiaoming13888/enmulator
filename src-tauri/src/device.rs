@@ -94,6 +94,12 @@ pub struct Device {
     pub adb_enabled: bool,
     #[serde(default)]
     pub writable_system: bool,
+    /// Per-device Magisk Root (beta.131): when true and
+    /// `ramdisk-magisk.img` exists in the device data dir, LaiyuPhone
+    /// starts the emulator with `-ramdisk <patched>`. External
+    /// launches boot the stock ramdisk (no root). Revoke = false.
+    #[serde(default)]
+    pub magisk_root_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
     pub created_at: String,
@@ -211,6 +217,13 @@ impl DeviceStore {
         self.save_to_disk();
     }
 
+    pub fn set_magisk_root(&self, id: &str, enabled: bool) {
+        if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
+            dev.magisk_root_enabled = enabled;
+        }
+        self.save_to_disk();
+    }
+
     pub fn set_writable_system(&self, id: &str, writable: bool) {
         if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
             dev.writable_system = writable;
@@ -243,6 +256,7 @@ mod tests {
             root_enabled: false,
             adb_enabled: true,
             writable_system: false,
+            magisk_root_enabled: false,
             identity: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }

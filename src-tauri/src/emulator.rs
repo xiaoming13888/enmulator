@@ -12,6 +12,75 @@ use std::time::Duration;
 /// to a healthy start.
 const START_GRACE: Duration = Duration::from_secs(1);
 
+
+/// Emulator command-line arguments (pure, unit-tested). The
+/// per-device patched ramdisk is passed with `-ramdisk` only when
+/// the device has Magisk Root enabled and the file exists — the
+/// caller decides; this function just wires it through.
+pub fn emulator_args(
+    avd_name: &str,
+    port: u16,
+    headless: bool,
+    ramdisk: Option<&PathBuf>,
+    http_proxy: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-avd".into(),
+        avd_name.to_string(),
+        "-port".into(),
+        port.to_string(),
+    ];
+    if let Some(rd) = ramdisk {
+        args.push("-ramdisk".into());
+        args.push(rd.to_string_lossy().to_string());
+    }
+    // Per-device proxy (beta.131): the emulator's -http-proxy is the
+    // only route that supports proxy authentication; SOCKS5 is fed
+    // through LaiyuPhone's local HTTP->SOCKS5 forwarder, so this is
+    // always an http:// URL here. Applied at launch: changing the
+    // proxy requires a phone restart (UI says so).
+    if let Some(proxy) = http_proxy {
+        args.push("-http-proxy".into());
+        args.push(proxy.to_string());
+    }
+    if headless {
+        args.push("-no-window".into());
+        // No window to show, and no audio device to grab
+        // (avoids the emulator seizing the mic / Bluetooth headset).
+        args.push("-no-audio".into());
+    }
+    args.push("-no-boot-anim".into());
+    // Cold boot every time: a snapshot would restore the pre-root
+    // kernel/ramdisk state and silently undo Magisk.
+    args.push("-no-snapshot-save".into());
+    args.push("-no-snapshot-load".into());
+    // Writable system overlay — required for `adb remount` (overlayfs) so the
+    // identity can be persisted into /system/build.prop across reboots.
+    args.push("-writable-system".into());
+    // NOTE: identity properties (persist.radio.* / gsm.*) must NOT be
+    // passed via `-prop`: the emulator only accepts properties with
+    // the `qemu_prop` SELinux label there, so radio/gsm properties
+    // are silently ignored (beta.128 bug). The modem simulator also
+    // hardcodes its IMEI and never reads persist.radio.imei, so a
+    // custom IMEI cannot reach Settings through properties at all.
+    // Identity is applied at runtime after boot instead.
+    //
+    // Explicitly enable the modem simulator backend (it is on by
+    // default in advancedFeatures.ini, but a user-level feature
+    // override could have turned it off, which leaves the radio
+    // HAL with no modem to answer AT+CGSN and Settings shows
+    // IMEI Unknown).
+    args.push("-feature".into());
+    args.push("ModemSimulator".into());
+    // Enable KVM hardware acceleration on Linux
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/dev/kvm").exists() {
+        args.push("-accel".into());
+        args.push("on".into());
+    }
+    args
+}
+
 pub struct EmulatorStore {
     pub processes: Mutex<HashMap<String, Child>>,
     next_port: Mutex<u16>,
@@ -31,11 +100,18 @@ impl EmulatorStore {
         }
     }
 
+    /// Start an AVD. `ramdisk` is this device's own Magisk-patched
+    /// ramdisk (beta.131): when present the emulator boots it via
+    /// `-ramdisk` instead of the shared system image's stock one.
+    /// External launches (Android Studio) never pass it, so they
+    /// boot stock and have no root — by design.
     pub fn start(
         &self,
         sdk_path: &PathBuf,
         avd_name: &str,
         headless: bool,
+        ramdisk: Option<&PathBuf>,
+        http_proxy: Option<&str>,
     ) -> Result<u16, String> {
         let emulator = sdk::get_emulator_path(sdk_path);
         let port = {
@@ -46,40 +122,8 @@ impl EmulatorStore {
         };
 
         let mut cmd = sdk::new_command(&emulator);
-        cmd.arg("-avd").arg(avd_name).arg("-port").arg(port.to_string());
-        if headless {
-            cmd.arg("-no-window");
-            // No window to show, and no audio device to grab
-            // (avoids the emulator seizing the mic / Bluetooth headset).
-            cmd.arg("-no-audio");
-        }
-        cmd.arg("-no-boot-anim");
-        cmd.arg("-no-snapshot-save");
-        cmd.arg("-no-snapshot-load");
-        // Writable system overlay — required for `adb remount` (overlayfs) so the
-        // identity can be persisted into /system/build.prop across reboots.
-        cmd.arg("-writable-system");
-
-        // NOTE: identity properties (persist.radio.* / gsm.*) must NOT be
-        // passed via `-prop`: the emulator only accepts properties with
-        // the `qemu_prop` SELinux label there, so radio/gsm properties
-        // are silently ignored (beta.128 bug). The modem simulator also
-        // hardcodes its IMEI and never reads persist.radio.imei, so a
-        // custom IMEI cannot reach Settings through properties at all.
-        // Identity is applied at runtime after boot instead.
-        //
-        // Explicitly enable the modem simulator backend (it is on by
-        // default in advancedFeatures.ini, but a user-level feature
-        // override could have turned it off, which leaves the radio
-        // HAL with no modem to answer AT+CGSN and Settings shows
-        // IMEI Unknown).
-        cmd.arg("-feature").arg("ModemSimulator");
-
-        // Enable KVM hardware acceleration on Linux
-        #[cfg(target_os = "linux")]
-        if std::path::Path::new("/dev/kvm").exists() {
-            cmd.arg("-accel").arg("on");
-        }
+        cmd.args(emulator_args(avd_name, port, headless, ramdisk, http_proxy));
+        cmd.envs(crate::magisk_root::build_env(sdk_path));
 
         // Pipe stderr so an immediate failure (e.g. the QEMU PANIC when an
         // arm64 AVD is started on an x86_64 host) can be surfaced instead
@@ -371,7 +415,7 @@ mod tests {
             "echo \"PANIC: Avd's CPU Architecture 'arm64' is not supported by the QEMU2 emulator on x86_64 host\" >&2; exit 1",
         );
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_gamma_instance", false).unwrap_err();
+        let err = store.start(&sdk, "enmulator_gamma_instance", false, None, None).unwrap_err();
         assert!(err.contains("PANIC"), "stderr is surfaced: {}", err);
         assert!(err.contains("arm64"), "stderr names the bad ABI: {}", err);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_gamma_instance"));
@@ -383,7 +427,7 @@ mod tests {
         let dir = tmp_dir("start-silent-exit");
         let sdk = fake_emulator_sdk(&dir, "exit 3");
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_silent", false).unwrap_err();
+        let err = store.start(&sdk, "enmulator_silent", false, None, None).unwrap_err();
         assert!(err.contains("立即退出"), "silent early exit is still an error: {}", err);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_silent"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -394,7 +438,7 @@ mod tests {
         let dir = tmp_dir("start-ok");
         let sdk = fake_emulator_sdk(&dir, "sleep 30");
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_healthy", false).unwrap();
+        let port = store.start(&sdk, "enmulator_healthy", false, None, None).unwrap();
         assert!(port >= 5554);
         assert!(store.has_live_process("enmulator_healthy"));
         // Clean up the sleeper.
@@ -420,7 +464,7 @@ mod tests {
             &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
         );
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_headless", true).unwrap();
+        let port = store.start(&sdk, "enmulator_headless", true, None, None).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
@@ -463,7 +507,7 @@ mod tests {
             &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
         );
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_windowed", false).unwrap();
+        let port = store.start(&sdk, "enmulator_windowed", false, None, None).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
@@ -476,6 +520,48 @@ mod tests {
             .lock()
             .unwrap()
             .remove("enmulator_windowed")
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emulator_args_wire_per_device_ramdisk() {
+        let rd = PathBuf::from("/data/devices/phone1/ramdisk-magisk.img");
+        let with = emulator_args("laiyu_phone1", 5554, true, Some(&rd), Some("http://127.0.0.1:18080"));
+        let joined = with.join(" ");
+        assert!(joined.contains("-ramdisk /data/devices/phone1/ramdisk-magisk.img"), "{}", joined);
+        assert!(joined.contains("-no-snapshot-load"), "cold boot: {}", joined);
+        let without = emulator_args("laiyu_phone1", 5554, true, None, None);
+        assert!(joined.contains("-http-proxy http://127.0.0.1:18080"), "{}", joined);
+        assert!(!without.iter().any(|a| a == "-http-proxy"));
+        assert!(!without.iter().any(|a| a == "-ramdisk"));
+    }
+
+    #[test]
+    fn start_passes_ramdisk_arg_when_given() {
+        let dir = tmp_dir("start-ramdisk");
+        let args_file = dir.join("args.txt");
+        let sdk = fake_emulator_sdk(
+            &dir,
+            &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
+        );
+        let store = EmulatorStore::new(&[]);
+        let rd = dir.join("ramdisk-magisk.img");
+        let port = store.start(&sdk, "enmulator_rooted", true, Some(&rd), None).unwrap();
+        assert!(port >= 5554);
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            args.contains(&format!("-ramdisk {}", rd.display())),
+            "start must pass -ramdisk <patched>, got: {}",
+            args
+        );
+        let mut child = store
+            .processes
+            .lock()
+            .unwrap()
+            .remove("enmulator_rooted")
             .unwrap();
         let _ = child.kill();
         let _ = child.wait();

@@ -10,6 +10,7 @@ export interface Device {
   port: number;
   root_enabled: boolean;
   writable_system: boolean;
+  magisk_root_enabled?: boolean;
 }
 
 interface Props {
