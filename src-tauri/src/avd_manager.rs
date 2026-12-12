@@ -200,6 +200,9 @@ pub fn create_avd(
         adb_enabled: true,
         writable_system: false,
         magisk_root_enabled: false,
+        magisk_root_state: crate::device::MAGISK_STATE_NONE.to_string(),
+        magisk_pending_reason: None,
+        perf: crate::device::PerfSettings::default(),
         identity: None,
         created_at: chrono::Utc::now().to_rfc3339(),
     })
@@ -306,6 +309,44 @@ pub fn list_device_definitions(sdk_path: &PathBuf) -> Result<Vec<String>, String
     Ok(stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
+
+/// Write perf settings into the AVD config.ini as well as passing
+/// them as launch args (beta.132): config.ini is what external
+/// launches (Android Studio) read, and hw.gpu.mode there can
+/// otherwise contradict `-gpu`. Existing keys are replaced, other
+/// lines preserved.
+pub fn write_perf_config(avd_path: &PathBuf, perf: &crate::device::PerfSettings) -> Result<(), String> {
+    let config_path = avd_path.join("config.ini");
+    let content = fs::read_to_string(&config_path)
+        .map_err(|e| format!("读取 config.ini 失败：{}", e))?;
+    let perf = perf.clamped();
+    let updates: Vec<(&str, String)> = vec![
+        ("hw.ramSize", perf.ram_mb.to_string()),
+        ("hw.cpu.ncore", perf.cpu_cores.to_string()),
+        ("hw.gpu.enabled", "yes".to_string()),
+        ("hw.gpu.mode", perf.gpu_arg().to_string()),
+    ];
+    let mut seen: Vec<&str> = Vec::new();
+    let mut new_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let key = line.split('=').next().unwrap_or("").trim();
+        if let Some((k, v)) = updates.iter().find(|(k, _)| *k == key) {
+            new_lines.push(format!("{}={}", k, v));
+            seen.push(k);
+        } else {
+            new_lines.push(line.to_string());
+        }
+    }
+    for (k, v) in &updates {
+        if !seen.contains(k) {
+            new_lines.push(format!("{}={}", k, v));
+        }
+    }
+    let eol = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
+    fs::write(&config_path, new_lines.join(eol))
+        .map_err(|e| format!("写入 config.ini 失败：{}", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +401,24 @@ mod tests {
         assert!(err.contains("不能在"), "create_avd fails early with Chinese message: {}", err);
         // No AVD directory must have been created.
         assert!(!devices_dir.join("gamma_instance").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_perf_config_replaces_and_appends() {
+        let dir = std::env::temp_dir().join("enmulator-perf-config-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.ini"), "hw.ramSize=2048\nAvdId=laiyu_x\nhw.gpu.mode=auto\n").unwrap();
+        let perf = crate::device::PerfSettings { ram_mb: 4096, cpu_cores: 4, gpu_mode: "host".into() };
+        write_perf_config(&dir, &perf).unwrap();
+        let out = std::fs::read_to_string(dir.join("config.ini")).unwrap();
+        assert!(out.contains("hw.ramSize=4096"), "{}", out);
+        assert!(out.contains("hw.cpu.ncore=4"), "{}", out);
+        assert!(out.contains("hw.gpu.mode=host"), "{}", out);
+        assert!(out.contains("hw.gpu.enabled=yes"), "{}", out);
+        assert!(out.contains("AvdId=laiyu_x"), "other lines preserved: {}", out);
+        assert_eq!(out.matches("hw.ramSize=").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

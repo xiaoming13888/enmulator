@@ -118,7 +118,9 @@ async fn start_device(
         Some(d) => d,
         None => return not_found("Device not found"),
     };
-    let ramdisk = if dev.magisk_root_enabled {
+    let ramdisk = if dev.magisk_root_enabled
+        || dev.magisk_root_state == crate::device::MAGISK_STATE_PENDING
+    {
         let p = state
             .device_store
             .devices_dir
@@ -128,9 +130,20 @@ async fn start_device(
     } else {
         None
     };
-    let launch_proxy =
-        crate::set_proxy::launch_proxy_url(&id, state.proxy_store.get(&id).as_ref());
-    match state.emulator_store.start(&sdk_path, &dev.avd_name, true, ramdisk.as_ref(), launch_proxy.as_deref()) {
+    let device_dir = state.device_store.devices_dir.join(&dev.id);
+    let launch_proxy = crate::set_proxy::launch_proxy_url(
+        &id,
+        state.proxy_store.get(&id).as_ref(),
+        Some(&device_dir),
+    );
+    let opts = crate::emulator::LaunchOptions {
+        headless: true,
+        ramdisk: ramdisk.as_ref(),
+        http_proxy: launch_proxy.as_deref(),
+        perf: dev.perf.clone(),
+        device_dir: Some(device_dir),
+    };
+    match state.emulator_store.start(&sdk_path, &dev.avd_name, &opts) {
         Ok(port) => {
             state.device_store.update_port(&id, port);
             state.device_store.update_status(&id, "running");
@@ -155,6 +168,7 @@ async fn stop_device(
         None => return not_found("Device not found"),
     };
     state.emulator_store.stop(&sdk_path, &dev.avd_name, dev.port);
+    crate::set_proxy::stop_forwarder(&id);
     state.device_store.update_status(&id, "stopped");
     ok_json(serde_json::json!({ "status": "stopped" }))
 }
@@ -168,6 +182,7 @@ async fn delete_device(
     if state.device_store.get(&id).is_none() {
         return not_found("Device not found");
     }
+    crate::set_proxy::stop_forwarder(&id);
     state.device_store.remove(&id);
     ok_json(serde_json::json!({ "deleted": id }))
 }
@@ -234,6 +249,24 @@ async fn clone_device(
         adb_enabled: source.adb_enabled,
         writable_system: false,
         magisk_root_enabled: false,
+        // copy_dir already copied ramdisk-magisk.img when present;
+        // the clone is unverified on its own data, so pending
+        // (never silently verified, never silently dropped).
+        magisk_root_state: if source.magisk_root_enabled
+            || source.magisk_root_state == crate::device::MAGISK_STATE_PENDING
+        {
+            crate::device::MAGISK_STATE_PENDING.to_string()
+        } else {
+            crate::device::MAGISK_STATE_NONE.to_string()
+        },
+        magisk_pending_reason: if source.magisk_root_enabled
+            || source.magisk_root_state == crate::device::MAGISK_STATE_PENDING
+        {
+            Some("克隆自已 Root 的手机，补丁文件已复制；请启动后点「继续验证 Magisk Root」确认。".to_string())
+        } else {
+            None
+        },
+        perf: source.perf.clone(),
         identity: source.identity.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };

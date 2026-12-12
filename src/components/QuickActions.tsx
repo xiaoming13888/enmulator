@@ -6,6 +6,7 @@ interface Props {
   device_port?: number;
   onOpenFiles?: () => void;
   rootEnabled?: boolean;
+  magiskState?: string;
   writableSystem?: boolean;
   onRootToggle?: () => Promise<boolean>;
   onWritableToggle?: () => Promise<boolean>;
@@ -18,6 +19,7 @@ export default function QuickActions({
   device_port,
   onOpenFiles,
   rootEnabled,
+  magiskState,
   writableSystem,
   onRootToggle,
   onWritableToggle,
@@ -57,6 +59,19 @@ export default function QuickActions({
       setGpsOpen(false);
     } catch {
       mark('gps', 'error');
+    }
+  };
+
+  const handleResumeMagisk = async () => {
+    mark('magisk_resume', 'loading');
+    setMagiskResult('正在继续验证 Magisk Root：冷启动（带补丁 ramdisk）→ 四探针验证 → 开启 Zygisk，不重新打补丁，可能需要几分钟…');
+    try {
+      const result = await invoke<string>('resume_magisk_verification', { id: device_id });
+      setMagiskResult(result);
+      mark('magisk_resume', 'done');
+    } catch (e: any) {
+      setMagiskResult(`Error: ${e?.message ?? String(e)}`);
+      mark('magisk_resume', 'error');
     }
   };
 
@@ -144,6 +159,17 @@ export default function QuickActions({
         >
           <span className="qa-btn-icon">🧲</span> Magisk Root
         </button>
+
+        {/* Resume verification (additional setup done / pending) */}
+        {magiskState === 'pending' && (
+          <button
+            className={btnClass('magisk_resume')}
+            onClick={handleResumeMagisk}
+            title="补丁已生成但尚未验证通过。若 Magisk App 提示「需要附加设置」，先打开 Magisk App 完成设置，再点这里继续验证（不重新打补丁）。"
+          >
+            <span className="qa-btn-icon">▶️</span> 继续验证 Magisk Root
+          </button>
+        )}
 
         {/* Remove Magisk Root (revoke: next launch boots stock) */}
         <button

@@ -320,6 +320,219 @@ pub fn parse_marker(output: &str, marker: &str) -> Option<String> {
     })
 }
 
+
+// ── Root probe classification (beta.132) ──
+//
+// beta.131 verified with one probe (`su -c 'magisk -v'`) retried 6
+// times. On the user's phone that printed the stock toybox error
+// `su: invalid uid/gid '-c'` six times and the UI still claimed
+// Magisk Root. beta.132 probes four things once, classifies the
+// failure, and only retries daemon-not-ready signals.
+
+/// Raw outputs of the four verification probes (stdout+stderr
+/// merged per probe, as adb shell reports them).
+#[derive(Debug, Clone, Default)]
+pub struct RootProbes {
+    /// `magisk -v` direct (no su).
+    pub magisk_direct: String,
+    /// `su -c 'magisk -v'`.
+    pub su_magisk: String,
+    /// `ls /data/adb/magisk` (shell user; permission denied is
+    /// itself a signal that Magisk's data dir exists).
+    pub ls_data_adb: String,
+    /// `ls -l /system/bin/su`.
+    pub ls_su: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RootProbeClass {
+    /// su works and reports the bundled version.
+    Verified,
+    /// Magisk core is present (direct `magisk -v` or /data/adb)
+    /// but su is not usable yet — Magisk App "additional setup"
+    /// （附加设置） is pending. Pause and instruct, don't re-patch.
+    AdditionalSetupPending,
+    /// No Magisk core at all: patched ramdisk did not take effect
+    /// (wrong ramdisk, external launch, patch broken).
+    CoreAbsent,
+    /// Core present, su exists but is denied (Magisk policy /
+    /// superuser prompt not granted).
+    SuDenied,
+    /// su works but reports a different Magisk version.
+    WrongVersion(String),
+    /// Daemon still starting; the only retryable class.
+    DaemonNotReady,
+}
+
+impl RootProbeClass {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RootProbeClass::Verified => "verified",
+            RootProbeClass::AdditionalSetupPending => "additional_setup_pending",
+            RootProbeClass::CoreAbsent => "core_absent",
+            RootProbeClass::SuDenied => "su_denied",
+            RootProbeClass::WrongVersion(_) => "wrong_version",
+            RootProbeClass::DaemonNotReady => "daemon_not_ready",
+        }
+    }
+    pub fn retryable(&self) -> bool {
+        matches!(self, RootProbeClass::DaemonNotReady)
+    }
+    /// One clear Chinese instruction/summary per class.
+    pub fn summary(&self) -> String {
+        match self {
+            RootProbeClass::Verified => {
+                format!("Magisk {} 已验证（su 可用）", MAGISK_VERSION)
+            }
+            RootProbeClass::AdditionalSetupPending => {
+                "Magisk 核心已在手机里，但还需要完成「附加设置」：请打开手机里的 Magisk App，\
+                 按提示点「确定/重启」完成附加设置；完成后回到 LaiyuPhone 点「继续验证 Magisk Root」\
+                 （不需要重新打补丁）。"
+                    .to_string()
+            }
+            RootProbeClass::CoreAbsent => {
+                "手机里没有检测到 Magisk 核心（su 是系统自带的 toybox su，不支持 -c）。\
+                 说明补丁 ramdisk 没有生效：请确认手机是从 LaiyuPhone 启动的（外部启动没有 Root），\
+                 然后重新点「Magisk Root」。"
+                    .to_string()
+            }
+            RootProbeClass::SuDenied => {
+                "Magisk 在运行，但 su 被拒绝：请打开 Magisk App → 超级用户，确认没有拒绝 Shell，\
+                 然后点「继续验证 Magisk Root」。"
+                    .to_string()
+            }
+            RootProbeClass::WrongVersion(v) => format!(
+                "手机里 Magisk 版本是「{}」，不是内置的 {}。请重新点「Magisk Root」用内置版本打补丁。",
+                v, MAGISK_VERSION
+            ),
+            RootProbeClass::DaemonNotReady => {
+                "Magisk 守护进程还在启动，稍等片刻自动重试".to_string()
+            }
+        }
+    }
+}
+
+fn version_of(output: &str) -> Option<String> {
+    let v = output.trim().split(':').next().unwrap_or("").trim();
+    // "30.6" / "30.6:MAGISK:R" shape: digits and dots only.
+    if !v.is_empty()
+        && v.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && v.chars().any(|c| c.is_ascii_digit())
+    {
+        Some(v.to_string())
+    } else {
+        None
+    }
+}
+
+/// Classify the four probe outputs. Pure and unit-tested with the
+/// exact strings from the user's beta.131 failure.
+pub fn classify_root_probes(p: &RootProbes) -> RootProbeClass {
+    let su = p.su_magisk.trim();
+    let direct = p.magisk_direct.trim();
+    let lower_su = su.to_ascii_lowercase();
+    let lower_direct = direct.to_ascii_lowercase();
+
+    // Daemon-not-ready signals are the only retryable ones.
+    let daemon_waiting = ["daemon", "not ready", "connection refused", "no such file or directory: /dev"]
+        .iter()
+        .any(|k| lower_su.contains(k) || lower_direct.contains(k))
+        && version_of(su).is_none()
+        && version_of(direct).is_none();
+    // (Checked after the definitive classes below where possible;
+    // a version answer always wins.)
+
+    // su works and reports a version.
+    if let Some(v) = version_of(su) {
+        return if v == MAGISK_VERSION {
+            RootProbeClass::Verified
+        } else {
+            RootProbeClass::WrongVersion(v)
+        };
+    }
+
+    // Stock toybox su: `su: invalid uid/gid '-c'` — Magisk's su is
+    // not installed/active. Core may still be present (additional
+    // setup pending) or absent entirely.
+    let toybox_su = lower_su.contains("invalid uid/gid");
+    let ls_lower = p.ls_data_adb.to_ascii_lowercase();
+    // "ls: /data/adb/magisk: No such file or directory" contains
+    // the word magisk but proves absence, not presence.
+    let data_adb_present = !ls_lower.contains("no such file")
+        && (ls_lower.contains("magisk") || ls_lower.contains("permission denied"));
+    let core_present = version_of(direct).is_some()
+        || data_adb_present
+        || p.ls_su.contains("magisk");
+    if toybox_su {
+        return if core_present {
+            RootProbeClass::AdditionalSetupPending
+        } else {
+            RootProbeClass::CoreAbsent
+        };
+    }
+
+    // su denied by Magisk policy.
+    if lower_su.contains("permission denied") || lower_su.contains("not allowed") {
+        return if core_present {
+            RootProbeClass::SuDenied
+        } else {
+            RootProbeClass::CoreAbsent
+        };
+    }
+
+    // Direct magisk works but su does not answer with a version:
+    // classic additional-setup-pending.
+    if version_of(direct).is_some() {
+        return RootProbeClass::AdditionalSetupPending;
+    }
+
+    if daemon_waiting {
+        return RootProbeClass::DaemonNotReady;
+    }
+
+    // Nothing answered: distinguish "core files exist" (setup
+    // pending) from "nothing there" (core absent).
+    if core_present {
+        RootProbeClass::AdditionalSetupPending
+    } else {
+        RootProbeClass::CoreAbsent
+    }
+}
+
+/// Summary block appended at the end of magisk-root.log and shown
+/// at the top of the result dialog: patch result, cold-start
+/// ramdisk path, probe classification.
+pub fn root_summary_block(
+    patch_ok: bool,
+    cpio_status: Option<i32>,
+    patched_size: Option<u64>,
+    patched_sha256: Option<&str>,
+    ramdisk_path: &std::path::Path,
+    class: &RootProbeClass,
+) -> String {
+    format!(
+        "── Magisk Root 摘要 ──\n\
+         补丁结果：{}\n\
+         冷启动 ramdisk：{}\n\
+         验证分类：{}（{}）\n\
+         {}",
+        if patch_ok {
+            format!(
+                "PATCH_OK（cpio 状态 {}，补丁文件 {} 字节，SHA-256 {}）",
+                cpio_status.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                patched_size.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                patched_sha256.unwrap_or("?")
+            )
+        } else {
+            "未打补丁（复用已有补丁文件）".to_string()
+        },
+        ramdisk_path.display(),
+        class.code(),
+        class.summary(),
+        if class.retryable() { "可自动重试" } else { "不自动重试（按上面说明处理）" }
+    )
+}
+
 // ── Logged, timed-out command runner ──
 
 pub struct Captured {
@@ -746,5 +959,81 @@ mod tests {
         assert_eq!(apk_lib_dir("x86_64"), Some("lib/x86_64"));
         assert_eq!(apk_lib_dir("arm64-v8a"), Some("lib/arm64-v8a"));
         assert_eq!(apk_lib_dir("riscv64"), None);
+    }
+
+    #[test]
+    fn classify_beta131_toybox_su_failure() {
+        // The user's exact beta.131 failure: stock toybox su.
+        let p = RootProbes {
+            magisk_direct: "magisk: inaccessible or not found".into(),
+            su_magisk: "su: invalid uid/gid '-c'".into(),
+            ls_data_adb: "ls: /data/adb/magisk: No such file or directory".into(),
+            ls_su: "ls: /system/bin/su: No such file or directory".into(),
+        };
+        let class = classify_root_probes(&p);
+        assert_eq!(class, RootProbeClass::CoreAbsent);
+        assert!(!class.retryable(), "classified failures must not retry-spam");
+        assert!(class.summary().contains("toybox"));
+    }
+
+    #[test]
+    fn classify_additional_setup_pending() {
+        // Core present (direct magisk answers / data dir exists)
+        // but su still toybox -> additional setup, not core absent.
+        let p = RootProbes {
+            magisk_direct: "30.6:MAGISK:R".into(),
+            su_magisk: "su: invalid uid/gid '-c'".into(),
+            ls_data_adb: "magisk magiskinit".into(),
+            ls_su: "lrwxr-xr-x 1 root root 8 /system/bin/su -> ../magisk".into(),
+        };
+        let class = classify_root_probes(&p);
+        assert_eq!(class, RootProbeClass::AdditionalSetupPending);
+        assert!(class.summary().contains("附加设置"));
+        assert!(class.summary().contains("继续验证 Magisk Root"));
+        assert!(!class.retryable());
+    }
+
+    #[test]
+    fn classify_verified_wrong_version_denied_daemon() {
+        let base = RootProbes::default();
+        assert_eq!(
+            classify_root_probes(&RootProbes { su_magisk: "30.6:MAGISK:R".into(), ..base.clone() }),
+            RootProbeClass::Verified
+        );
+        assert_eq!(
+            classify_root_probes(&RootProbes { su_magisk: "26.4:MAGISK:R".into(), ..base.clone() }),
+            RootProbeClass::WrongVersion("26.4".into())
+        );
+        assert_eq!(
+            classify_root_probes(&RootProbes {
+                su_magisk: "Permission denied".into(),
+                magisk_direct: "30.6".into(),
+                ..base.clone()
+            }),
+            RootProbeClass::SuDenied
+        );
+        let daemon = classify_root_probes(&RootProbes {
+            su_magisk: "magisk daemon not ready".into(),
+            ..base
+        });
+        assert_eq!(daemon, RootProbeClass::DaemonNotReady);
+        assert!(daemon.retryable(), "only daemon-not-ready retries");
+    }
+
+    #[test]
+    fn summary_block_carries_patch_and_classification() {
+        let block = root_summary_block(
+            true,
+            Some(1),
+            Some(12345),
+            Some("abc123"),
+            std::path::Path::new("/data/phone1/ramdisk-magisk.img"),
+            &RootProbeClass::AdditionalSetupPending,
+        );
+        assert!(block.contains("PATCH_OK"));
+        assert!(block.contains("12345"));
+        assert!(block.contains("abc123"));
+        assert!(block.contains("ramdisk-magisk.img"));
+        assert!(block.contains("additional_setup_pending"));
     }
 }

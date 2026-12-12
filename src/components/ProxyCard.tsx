@@ -20,6 +20,12 @@ interface ProxyConfig {
 
 interface DeviceProxyState {
   config: ProxyConfig | null;
+  device_value_note?: string;
+  forwarder_running?: boolean;
+  forwarder_port?: number | null;
+  forwarder_last_error?: string | null;
+  forwarder_warning?: string | null;
+  proxy_log_path?: string;
   has_password: boolean;
   running: boolean;
   device_value: string | null;
@@ -37,6 +43,10 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   const [hasPassword, setHasPassword] = useState(false);
   const [showPass, setShowPass] = useState(false);
   const [deviceValue, setDeviceValue] = useState<string | null>(null);
+  const [deviceValueNote, setDeviceValueNote] = useState('');
+  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string }>({
+    running: false, port: null, lastError: null, warning: null, logPath: '',
+  });
   const [msg, setMsg] = useState('');
   const [msgState, setMsgState] = useState<ActionState>('idle');
   const [states, setStates] = useState<Record<string, ActionState>>({});
@@ -66,6 +76,14 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         setHasPassword(Boolean(st.has_password));
         setProxyPass('');
         setDeviceValue(st.device_value);
+        setDeviceValueNote(st.device_value_note || '');
+        setForwarder({
+          running: Boolean(st.forwarder_running),
+          port: st.forwarder_port ?? null,
+          lastError: st.forwarder_last_error ?? null,
+          warning: st.forwarder_warning ?? null,
+          logPath: st.proxy_log_path || '',
+        });
       })
       .catch(() => { /* keep defaults; toggle will surface errors */ });
     return () => { cancelled = true; };
@@ -101,11 +119,45 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       setMsgState('done');
       mark(key, 'done');
       const st = await invoke<DeviceProxyState>('get_device_proxy', { id: device_id }).catch(() => null);
-      if (st) setDeviceValue(st.device_value);
+      if (st) {
+        setDeviceValue(st.device_value);
+        setDeviceValueNote(st.device_value_note || '');
+      }
     } catch (e: any) {
       setMsg(e?.message ?? String(e));
       setMsgState('error');
       mark(key, 'error');
+    }
+  };
+
+  // Host-side upstream test: works before saving and while the
+  // phone is stopped; shows classified Chinese result + exit IP.
+  const handleTestProxy = async () => {
+    const portNum = parseInt(proxyPort, 10);
+    if (!proxyHost.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
+      setMsg('请先填写代理主机和端口（1–65535）再测试。');
+      setMsgState('error');
+      return;
+    }
+    mark('proxy_test', 'loading');
+    setMsg('正在测试代理（从电脑直连上游验证握手/认证/出口 IP）…');
+    setMsgState('idle');
+    try {
+      const result = await invoke<{ ok: boolean; summary: string }>('test_device_proxy', {
+        id: device_id,
+        host: proxyHost.trim(),
+        port: portNum,
+        kind: proxyKind,
+        username: proxyUser.trim() || null,
+        password: proxyPass || null,
+      });
+      setMsg(result.summary);
+      setMsgState(result.ok ? 'done' : 'error');
+      mark('proxy_test', result.ok ? 'done' : 'error');
+    } catch (e: any) {
+      setMsg(e?.message ?? String(e));
+      setMsgState('error');
+      mark('proxy_test', 'error');
     }
   };
 
@@ -181,6 +233,14 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         >
           {proxyEnabled ? '关闭' : '启用'}
         </button>
+        <button
+          className={stateClass('proxy_test')}
+          onClick={handleTestProxy}
+          disabled={states['proxy_test'] === 'loading'}
+          title="从电脑测试这个代理上游是否可用（保存前/保存后、手机未运行都可测），显示出口 IP 或中文失败原因"
+        >
+          测试代理
+        </button>
       </div>
       <div className="proxy-card-row">
         <select
@@ -229,14 +289,26 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         <span className="proxy-hint">
           {proxyEnabled
             ? isRunning
-              ? `代理已启用${deviceValue ? `（手机当前：${deviceValue}）` : '（手机当前值未读到）'}`
-              : '代理已保存，启动手机后自动应用'
+              ? `代理已启用${deviceValue ? `（手机当前：${deviceValue}）` : ''}${deviceValueNote ? `。${deviceValueNote}` : ''}`
+              : '代理已保存，启动手机后自动应用（可先点「测试代理」确认上游可用）'
             : isRunning
               ? `代理未启用${deviceValue ? `（手机当前：${deviceValue}）` : ''}`
               : '手机未运行也可保存代理，启动后自动应用'}
         </span>
       </div>
 
+      {proxyKind === 'socks5' && (
+        <div className="proxy-card-row">
+          <span className="proxy-hint">
+            {forwarder.running
+              ? `SOCKS5 本地转发器运行中（127.0.0.1:${forwarder.port ?? '-'}）`
+              : 'SOCKS5 本地转发器未运行（启动手机时自动开启）'}
+            {forwarder.lastError ? `；最近错误：${forwarder.lastError}` : ''}
+            {forwarder.warning ? `；⚠️ ${forwarder.warning}` : ''}
+            {forwarder.logPath ? `；日志：${forwarder.logPath}` : ''}
+          </span>
+        </div>
+      )}
       <div className="proxy-card-row">
         <button
           className={stateClass('cert')}

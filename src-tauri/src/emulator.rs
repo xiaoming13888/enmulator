@@ -17,12 +17,64 @@ const START_GRACE: Duration = Duration::from_secs(1);
 /// per-device patched ramdisk is passed with `-ramdisk` only when
 /// the device has Magisk Root enabled and the file exists — the
 /// caller decides; this function just wires it through.
+/// Everything one launch needs (beta.132: perf + log dir added).
+pub struct LaunchOptions<'a> {
+    pub headless: bool,
+    pub ramdisk: Option<&'a PathBuf>,
+    pub http_proxy: Option<&'a str>,
+    pub perf: crate::device::PerfSettings,
+    /// Device data dir: receives emulator.log (launch args with
+    /// proxy credentials redacted + emulator stderr).
+    pub device_dir: Option<PathBuf>,
+}
+
+impl Default for LaunchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            headless: true,
+            ramdisk: None,
+            http_proxy: None,
+            perf: crate::device::PerfSettings::defaults_for_host(0, 4),
+            device_dir: None,
+        }
+    }
+}
+
+/// Redact credentials in a `-http-proxy` URL for logs:
+/// `http://user:pass@host:port` -> `http://***@host:port`.
+pub fn redact_proxy_url(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let rest = &url[scheme_end + 3..];
+        if let Some(at) = rest.rfind('@') {
+            return format!("{}://***@{}", &url[..scheme_end], &rest[at + 1..]);
+        }
+    }
+    url.to_string()
+}
+
+/// Launch args with the proxy URL redacted, for emulator.log.
+pub fn redacted_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push(redact_proxy_url(arg));
+            redact_next = false;
+        } else {
+            redact_next = arg == "-http-proxy";
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 pub fn emulator_args(
     avd_name: &str,
     port: u16,
     headless: bool,
     ramdisk: Option<&PathBuf>,
     http_proxy: Option<&str>,
+    perf: &crate::device::PerfSettings,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-avd".into(),
@@ -43,6 +95,21 @@ pub fn emulator_args(
         args.push("-http-proxy".into());
         args.push(proxy.to_string());
     }
+    // Performance (beta.132): explicit GPU/RAM/cores instead of
+    // silently inheriting AVD config. `-gpu host` uses the host
+    // GPU (gfxstream); with `-no-window` rendering is offscreen
+    // but still host-accelerated in current emulator builds — it
+    // does not fall back to CPU SwiftShader unless host GL is
+    // unavailable, which emulator.log now records. "software"
+    // (swiftshader_indirect) is the CPU path, only for broken
+    // host drivers.
+    let perf = perf.clamped();
+    args.push("-gpu".into());
+    args.push(perf.gpu_arg().into());
+    args.push("-memory".into());
+    args.push(perf.ram_mb.to_string());
+    args.push("-cores".into());
+    args.push(perf.cpu_cores.to_string());
     if headless {
         args.push("-no-window".into());
         // No window to show, and no audio device to grab
@@ -51,7 +118,10 @@ pub fn emulator_args(
     }
     args.push("-no-boot-anim".into());
     // Cold boot every time: a snapshot would restore the pre-root
-    // kernel/ramdisk state and silently undo Magisk.
+    // kernel/ramdisk state and silently undo Magisk, and would
+    // also freeze identity/proxy launch state. Quickboot stays
+    // OFF deliberately (beta.132 audit): boot speed is traded for
+    // root/identity/proxy correctness; UI perf section says so.
     args.push("-no-snapshot-save".into());
     args.push("-no-snapshot-load".into());
     // Writable system overlay — required for `adb remount` (overlayfs) so the
@@ -109,10 +179,11 @@ impl EmulatorStore {
         &self,
         sdk_path: &PathBuf,
         avd_name: &str,
-        headless: bool,
-        ramdisk: Option<&PathBuf>,
-        http_proxy: Option<&str>,
+        opts: &LaunchOptions,
     ) -> Result<u16, String> {
+        let headless = opts.headless;
+        let ramdisk = opts.ramdisk;
+        let http_proxy = opts.http_proxy;
         let emulator = sdk::get_emulator_path(sdk_path);
         let port = {
             let mut p = self.next_port.lock().unwrap();
@@ -121,8 +192,28 @@ impl EmulatorStore {
             current
         };
 
+        let args = emulator_args(avd_name, port, headless, ramdisk, http_proxy, &opts.perf);
+        // Launch observability (beta.132): full args (proxy
+        // credentials redacted) + stderr go to <device dir>/
+        // emulator.log. beta.131 discarded stderr after the grace
+        // period, hiding GPU/accel fallback warnings.
+        let log_path = opts.device_dir.as_ref().map(|d| d.join("emulator.log"));
+        if let Some(path) = &log_path {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(
+                path,
+                format!(
+                    "模拟器启动日志（{}）\n命令：{} {}\n",
+                    chrono::Utc::now().to_rfc3339(),
+                    emulator.display(),
+                    redacted_args(&args).join(" ")
+                ),
+            );
+        }
         let mut cmd = sdk::new_command(&emulator);
-        cmd.args(emulator_args(avd_name, port, headless, ramdisk, http_proxy));
+        cmd.args(&args);
         cmd.envs(crate::magisk_root::build_env(sdk_path));
 
         // Pipe stderr so an immediate failure (e.g. the QEMU PANIC when an
@@ -157,6 +248,12 @@ impl EmulatorStore {
             if let Some(mut err_pipe) = child.stderr.take() {
                 let _ = err_pipe.read_to_string(&mut detail);
             }
+            if let Some(path) = &log_path {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+                    let _ = writeln!(f, "[启动后立即退出 {}]\n{}", status, detail);
+                }
+            }
             let detail = detail.trim();
             if detail.is_empty() {
                 return Err(format!(
@@ -175,17 +272,26 @@ impl EmulatorStore {
             return Err(format!("模拟器启动失败：{}", shown));
         }
 
-        // Still alive past the grace period: drain stderr on a background
-        // thread so a full pipe can never block the emulator later. (The
-        // read end must not simply be dropped — the child would get EPIPE
-        // on its next stderr write.)
+        // Still alive past the grace period: drain stderr on a
+        // background thread into emulator.log (beta.132; previously
+        // discarded) so a full pipe can never block the emulator
+        // and GPU/accel warnings stay visible.
         if let Some(mut err_pipe) = child.stderr.take() {
             std::thread::spawn(move || {
+                use std::io::Write as _;
+                let mut file = log_path.as_ref().and_then(|p| {
+                    std::fs::OpenOptions::new().append(true).open(p).ok()
+                });
                 let mut buf = [0u8; 4096];
                 loop {
                     match err_pipe.read(&mut buf) {
                         Ok(0) | Err(_) => break,
-                        Ok(_) => continue,
+                        Ok(n) => {
+                            if let Some(f) = file.as_mut() {
+                                let _ = f.write_all(&buf[..n]);
+                                let _ = f.flush();
+                            }
+                        }
                     }
                 }
             });
@@ -278,6 +384,87 @@ impl EmulatorStore {
             true
         }
     }
+}
+
+
+/// Hardware-acceleration status from `emulator -accel-check`
+/// (WHPX on Windows, KVM on Linux, HVF on macOS). Without accel
+/// the phone runs under full CPU emulation (TCG) and is extremely
+/// slow — the single most likely cause of "虚拟手机很卡".
+/// Returns (accelerated, raw output).
+pub fn accel_check(sdk_path: &PathBuf) -> (bool, String) {
+    let emulator = sdk::get_emulator_path(sdk_path);
+    let mut cmd = sdk::new_command(&emulator);
+    cmd.arg("-accel-check")
+        .envs(crate::magisk_root::build_env(sdk_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, "无法运行 emulator -accel-check".to_string());
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return (false, "emulator -accel-check 超时".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return (false, format!("emulator -accel-check 失败：{}", e)),
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut out);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let mut err = String::new();
+        let _ = pipe.read_to_string(&mut err);
+        if !err.trim().is_empty() {
+            out.push_str(&err);
+        }
+    }
+    (parse_accel_check(&out), out.trim().to_string())
+}
+
+/// Parse `emulator -accel-check` output. Pure, unit-tested:
+/// exit code 0 + "is installed and usable" = accelerated; the
+/// tool prints e.g. "accel:\n0\nWHPX (10.0.19045) is installed
+/// and usable." or "accel:\n6\nWHPX is not installed on this
+/// machine".
+pub fn parse_accel_check(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("is installed and usable")
+        || lower.contains("kvm is installed")
+        || lower.contains("hvf is installed")
+}
+
+/// Chinese guidance when acceleration is unavailable.
+pub fn accel_guidance(accelerated: bool) -> String {
+    if accelerated {
+        "硬件加速已启用（WHPX/KVM/HVF），手机以接近真机速度运行。".to_string()
+    } else {
+        "未检测到硬件加速：手机正在用纯 CPU 模拟运行，会非常卡。\
+         Windows 请开启「Windows 虚拟机监控程序平台」（设置→应用→可选功能→更多 Windows 功能，\
+         勾选 Windows Hypervisor Platform 后重启），并确认 BIOS 已开启虚拟化（VT-x/AMD-V）；\
+         若装了 VirtualBox/VMware 旧版或杀毒软件占用虚拟化，也会挡住 WHPX。"
+            .to_string()
+    }
+}
+
+/// Animation-scale commands applied after boot (persist in the
+/// guest settings DB, so they survive reboots; re-applied each
+/// start in case a wipe/reset restored defaults).
+pub fn animation_off_commands() -> [&'static str; 3] {
+    [
+        "settings put global window_animation_scale 0",
+        "settings put global transition_animation_scale 0",
+        "settings put global animator_duration_scale 0",
+    ]
 }
 
 #[cfg(test)]
@@ -415,7 +602,7 @@ mod tests {
             "echo \"PANIC: Avd's CPU Architecture 'arm64' is not supported by the QEMU2 emulator on x86_64 host\" >&2; exit 1",
         );
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_gamma_instance", false, None, None).unwrap_err();
+        let err = store.start(&sdk, "enmulator_gamma_instance", &LaunchOptions { headless: false, ..Default::default() }).unwrap_err();
         assert!(err.contains("PANIC"), "stderr is surfaced: {}", err);
         assert!(err.contains("arm64"), "stderr names the bad ABI: {}", err);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_gamma_instance"));
@@ -427,7 +614,7 @@ mod tests {
         let dir = tmp_dir("start-silent-exit");
         let sdk = fake_emulator_sdk(&dir, "exit 3");
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_silent", false, None, None).unwrap_err();
+        let err = store.start(&sdk, "enmulator_silent", &LaunchOptions { headless: false, ..Default::default() }).unwrap_err();
         assert!(err.contains("立即退出"), "silent early exit is still an error: {}", err);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_silent"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -438,7 +625,7 @@ mod tests {
         let dir = tmp_dir("start-ok");
         let sdk = fake_emulator_sdk(&dir, "sleep 30");
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_healthy", false, None, None).unwrap();
+        let port = store.start(&sdk, "enmulator_healthy", &LaunchOptions { headless: false, ..Default::default() }).unwrap();
         assert!(port >= 5554);
         assert!(store.has_live_process("enmulator_healthy"));
         // Clean up the sleeper.
@@ -464,7 +651,7 @@ mod tests {
             &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
         );
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_headless", true, None, None).unwrap();
+        let port = store.start(&sdk, "enmulator_headless", &LaunchOptions { headless: true, ..Default::default() }).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
@@ -507,7 +694,7 @@ mod tests {
             &format!("echo \"$@\" > \"{}\"; sleep 30", args_file.display()),
         );
         let store = EmulatorStore::new(&[]);
-        let port = store.start(&sdk, "enmulator_windowed", false, None, None).unwrap();
+        let port = store.start(&sdk, "enmulator_windowed", &LaunchOptions { headless: false, ..Default::default() }).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
@@ -529,11 +716,12 @@ mod tests {
     #[test]
     fn emulator_args_wire_per_device_ramdisk() {
         let rd = PathBuf::from("/data/devices/phone1/ramdisk-magisk.img");
-        let with = emulator_args("laiyu_phone1", 5554, true, Some(&rd), Some("http://127.0.0.1:18080"));
+        let perf = crate::device::PerfSettings::defaults_for_host(16384, 8);
+        let with = emulator_args("laiyu_phone1", 5554, true, Some(&rd), Some("http://127.0.0.1:18080"), &perf);
         let joined = with.join(" ");
         assert!(joined.contains("-ramdisk /data/devices/phone1/ramdisk-magisk.img"), "{}", joined);
         assert!(joined.contains("-no-snapshot-load"), "cold boot: {}", joined);
-        let without = emulator_args("laiyu_phone1", 5554, true, None, None);
+        let without = emulator_args("laiyu_phone1", 5554, true, None, None, &perf);
         assert!(joined.contains("-http-proxy http://127.0.0.1:18080"), "{}", joined);
         assert!(!without.iter().any(|a| a == "-http-proxy"));
         assert!(!without.iter().any(|a| a == "-ramdisk"));
@@ -549,7 +737,7 @@ mod tests {
         );
         let store = EmulatorStore::new(&[]);
         let rd = dir.join("ramdisk-magisk.img");
-        let port = store.start(&sdk, "enmulator_rooted", true, Some(&rd), None).unwrap();
+        let port = store.start(&sdk, "enmulator_rooted", &LaunchOptions { headless: true, ramdisk: Some(&rd), ..Default::default() }).unwrap();
         assert!(port >= 5554);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(
@@ -566,5 +754,39 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perf_args_and_proxy_redaction() {
+        let perf = crate::device::PerfSettings {
+            ram_mb: 4096, cpu_cores: 4, gpu_mode: "host".into(),
+        };
+        let args = emulator_args(
+            "laiyu_phone1", 5554, true, None,
+            Some("http://alice:s3cret@10.0.2.2:8080"), &perf,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-gpu host"), "{}", joined);
+        assert!(joined.contains("-memory 4096"), "{}", joined);
+        assert!(joined.contains("-cores 4"), "{}", joined);
+        assert!(joined.contains("-no-snapshot-load"), "quickboot stays off: {}", joined);
+        // Redacted form never carries credentials.
+        let redacted = redacted_args(&args).join(" ");
+        assert!(redacted.contains("-http-proxy http://***@10.0.2.2:8080"), "{}", redacted);
+        assert!(!redacted.contains("s3cret") && !redacted.contains("alice"));
+        assert_eq!(redact_proxy_url("http://127.0.0.1:18080"), "http://127.0.0.1:18080");
+        // Software GPU maps to SwiftShader.
+        let soft = crate::device::PerfSettings { gpu_mode: "software".into(), ..perf };
+        assert!(emulator_args("a", 5554, false, None, None, &soft)
+            .join(" ").contains("-gpu swiftshader_indirect"));
+    }
+
+    #[test]
+    fn accel_check_parsing() {
+        assert!(parse_accel_check("accel:\n0\nWHPX (10.0.22631) is installed and usable."));
+        assert!(!parse_accel_check("accel:\n6\nWHPX is not installed on this machine"));
+        assert!(accel_guidance(false).contains("WHPX"));
+        assert_eq!(animation_off_commands().len(), 3);
+        assert!(animation_off_commands()[0].contains("window_animation_scale 0"));
     }
 }

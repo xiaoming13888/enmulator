@@ -11,6 +11,9 @@ export interface Device {
   root_enabled: boolean;
   writable_system: boolean;
   magisk_root_enabled?: boolean;
+  magisk_root_state?: string;
+  magisk_pending_reason?: string | null;
+  perf?: { ram_mb: number; cpu_cores: number; gpu_mode: string };
 }
 
 interface Props {

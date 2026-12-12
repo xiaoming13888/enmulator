@@ -135,6 +135,9 @@ Additional spoofing via ADB root only — no Xposed/Magisk modules needed:
 - **🔒 ADB Root / 🔓 Unroot** — toggle `adb root` (Google APIs images). Clear error message when image doesn't support it.
 - **💾 System RO / System RW** — toggle `/system` writable (requires ADB root). Runtime only — resets on reboot.
 - **🧲 Magisk Root** — while the device is **running**, patch a per-device ramdisk copy with bundled Magisk 30.6, cold-start with `-ramdisk`, verify root + Zygisk. Shared system image untouched; external launches (Android Studio) have no root. **🧹 移除 Magisk Root** revokes it (next launch boots stock).
+- **▶️ 继续验证 Magisk Root** — shown when root is patched but not yet verified (e.g. Magisk App additional setup pending): finish setup in the Magisk App, then resume verification without re-patching. Root is only claimed after verification passes.
+- **代理「测试代理」** — host-side test of the HTTP/SOCKS5 upstream (handshake/auth/CONNECT + exit IP) before or after saving; SOCKS5 forwarder logs classified failures to `<device dir>/proxy.log`, and a dead forwarder for a running phone is recovered on the same port.
+- **性能** — per-phone GPU mode (host/auto/software), RAM and CPU cores, applied at start (`-gpu`/`-memory`/`-cores` + config.ini), with hardware-acceleration (WHPX/KVM/HVF) status and guidance. Snapshot/quickboot stays off so root/identity/proxy launch state is never silently restored.
 - **📦 Install Magisk App** — installs the bundled Magisk App 30.6 (same version as the root core) onto the running device; normally already installed by Magisk Root.
 - **🕶️ Hide Root** — configure Magisk DenyList (+ Zygisk) and install NoHello to hide root and Zygisk traces from Google Play Services, Play Store, GSF and chosen packages. Reboot required for enforcement.
 - **📸 Screenshot** — capture a PNG screenshot of the running device (saved to the temp dir).

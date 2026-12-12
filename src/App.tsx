@@ -4,6 +4,7 @@ import DeviceCard, { Device } from './components/DeviceCard';
 import CreateWizard from './components/CreateWizard';
 import QuickActions from './components/QuickActions';
 import ProxyCard from './components/ProxyCard';
+import PerfCard from './components/PerfCard';
 import FileExplorer from './components/FileExplorer';
 import SettingsPanel from './components/SettingsPanel';
 import DeviceIdentityPanel from './components/DeviceIdentityPanel';
@@ -328,7 +329,10 @@ export default function App() {
                     })()}</span>
                     <span>🔌 端口 {selectedDevice.port || '-'}</span>
                     {selectedDevice.root_enabled && <span>🔓 已 Root</span>}
-                    {selectedDevice.magisk_root_enabled && <span>🧲 Magisk Root（LaiyuPhone 启动时生效）</span>}
+                    {selectedDevice.magisk_root_enabled && <span>🧲 Magisk Root 已验证（LaiyuPhone 启动时生效）</span>}
+                    {selectedDevice.magisk_root_state === 'pending' && (
+                      <span title={selectedDevice.magisk_pending_reason || ''}>⚠️ Magisk Root 待验证（点「继续验证 Magisk Root」）</span>
+                    )}
                     {selectedDevice.writable_system && <span>💾 系统可写</span>}
                   </div>
                 </div>
@@ -351,6 +355,7 @@ export default function App() {
                   device_port={selectedDevice.port || undefined}
                   onOpenFiles={() => setFileExplorerDeviceId(selectedDevice.id)}
                   rootEnabled={selectedDevice.root_enabled}
+                  magiskState={selectedDevice.magisk_root_state}
                   writableSystem={selectedDevice.writable_system}
                   onRootToggle={() => handleRootToggle(selectedDevice.id)}
                   onWritableToggle={() => handleWritableToggle(selectedDevice.id)}
@@ -364,6 +369,15 @@ export default function App() {
                   device_id={selectedDevice.id}
                   device_status={selectedDevice.status}
                   current_profile={selectedDevice.fingerprint_profile ?? undefined}
+                />
+              </div>
+
+              {/* Performance Section */}
+              <div className="panel-section">
+                <div className="panel-section-title">性能</div>
+                <PerfCard
+                  device_id={selectedDevice.id}
+                  isRunning={selectedDevice.status === 'running'}
                 />
               </div>
 
