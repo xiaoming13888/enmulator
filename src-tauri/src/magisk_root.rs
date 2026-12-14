@@ -1298,7 +1298,7 @@ mod tests {
         assert!(err.contains("278360"), "{}", err);
         // Merged recursive manifest passes; duplicates deduped.
         let manifest = parse_manifest(&format!("{}{}", top, sub));
-        assert_eq!(manifest.len(), 13 + 6);
+        assert_eq!(manifest.len(), 13 + 7);
         assert!(validate_patch_manifest(&manifest, cfg, Some(278360), Some(278360), Some(1)).is_ok());
         assert!(validate_patch_manifest(&manifest, "KEEPVERITY=false\n", Some(100), Some(100), Some(1)).is_err());
         assert!(validate_patch_manifest(&manifest, cfg, Some(99), Some(100), Some(1)).is_err());
