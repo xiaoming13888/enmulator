@@ -72,11 +72,13 @@ rm -f ramdisk.cpio
 ./magiskboot unpack new-boot.img 2>/dev/null
 # beta.135: align .backup/.magisk to official avd_patch 3 lines.
 ./magiskboot cpio ramdisk.cpio "extract .backup/.magisk config.orig" >/dev/null 2>&1
+chmod 644 config.orig
 echo "config before align:"; cat config.orig
 ./busybox grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)=' config.orig > config3
 test -s config3
 ./magiskboot cpio ramdisk.cpio "add 000 .backup/.magisk config3" >/dev/null 2>&1
 ./magiskboot cpio ramdisk.cpio "extract .backup/.magisk config.aligned" >/dev/null 2>&1
+chmod 644 config.aligned
 echo "config after align:"; cat config.aligned
 grep -q '^KEEPVERITY=true$' config.aligned
 grep -q '^KEEPFORCEENCRYPT=true$' config.aligned

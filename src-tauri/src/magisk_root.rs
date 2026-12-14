@@ -332,6 +332,7 @@ pub fn guest_phase_b_script() -> String {
          ./magiskboot unpack new-boot.img || exit 15\n\
          test -f ramdisk.cpio || exit 15\n\
          ./magiskboot cpio ramdisk.cpio \"extract .backup/.magisk config.orig\" >/dev/null 2>&1 || exit 17\n\
+         chmod 644 config.orig\n\
          ./busybox grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)=' config.orig > config3 || exit 17\n\
          test -s config3 || exit 17\n\
          ./magiskboot cpio ramdisk.cpio \"add 000 .backup/.magisk config3\" || exit 17\n\
@@ -345,6 +346,7 @@ pub fn guest_phase_b_script() -> String {
          cat manifest.txt\n\
          echo MANIFEST_END\n\
          ./magiskboot cpio ramdisk.cpio \"extract .backup/.magisk magisk-config.txt\" >/dev/null 2>&1\n\
+         chmod 644 magisk-config.txt 2>/dev/null\n\
          echo MAGISK_CONFIG_BEGIN\n\
          cat magisk-config.txt 2>/dev/null\n\
          echo MAGISK_CONFIG_END\n\
@@ -1293,6 +1295,8 @@ mod tests {
         assert!(b.contains("OUTPUT_FORMAT=gzip"));
         // Config aligned to official avd_patch 3 lines.
         assert!(b.contains("grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)='"));
+        // Extracted config is mode 000; non-root guest/CI must chmod.
+        assert!(b.contains("chmod 644 config.orig"));
         assert!(b.contains("\"add 000 .backup/.magisk config3\""));
         // Loopback decompress verification of the gzip output.
         assert!(b.contains("magiskboot decompress patched-ramdisk.img loopback.cpio"));
