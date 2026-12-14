@@ -11,6 +11,15 @@
 # merged recursive manifest (ls + ls overlay.d + ls
 # overlay.d/sbin + ls .backup) contains every required entry.
 #
+# beta.135 additions: .backup/.magisk config aligned to the
+# official avd_patch 3 lines (KEEPVERITY / KEEPFORCEENCRYPT /
+# PREINITDEVICE; boot_patch.sh also writes RECOVERYMODE /
+# VENDORBOOT / SHA1), output recompressed as gzip (official
+# avd_patch + gist -ramdisk route; beta.134 lz4_legacy output
+# cold-started core-absent on the user's machine), and a
+# loopback decompress of the gzip output re-verified
+# (cpio test=1 + recursive manifest + gzip magic 1f8b).
+#
 # Usage: sh scripts/repro-magisk-manifest.sh [path-to-Magisk.apk]
 set -eu
 cd "$(dirname "$0")/.."
@@ -61,6 +70,19 @@ test -f new-boot.img
 
 rm -f ramdisk.cpio
 ./magiskboot unpack new-boot.img 2>/dev/null
+# beta.135: align .backup/.magisk to official avd_patch 3 lines.
+./magiskboot cpio ramdisk.cpio "extract .backup/.magisk config.orig" >/dev/null 2>&1
+echo "config before align:"; cat config.orig
+./busybox grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)=' config.orig > config3
+test -s config3
+./magiskboot cpio ramdisk.cpio "add 000 .backup/.magisk config3" >/dev/null 2>&1
+./magiskboot cpio ramdisk.cpio "extract .backup/.magisk config.aligned" >/dev/null 2>&1
+echo "config after align:"; cat config.aligned
+grep -q '^KEEPVERITY=true$' config.aligned
+grep -q '^KEEPFORCEENCRYPT=true$' config.aligned
+if grep -qE '^(RECOVERYMODE|VENDORBOOT|SHA1)=' config.aligned; then
+  echo "FAIL: extra config lines survived alignment"; exit 1
+fi
 ./magiskboot cpio ramdisk.cpio test 2>/dev/null && status=0 || status=$?
 echo "PATCHED_CPIO_STATUS=$status"
 [ "$status" = "1" ]
@@ -89,3 +111,23 @@ for entry in overlay.d/sbin/magisk.xz .backup/.magisk; do
 done
 [ "$fail" = "0" ]
 echo "OK: recursive manifest complete ($(wc -l < manifest.txt) lines)"
+
+# beta.135: gzip output + loopback decompress verification.
+./magiskboot compress=gzip ramdisk.cpio patched-ramdisk.img
+magic=$(od -An -tx1 -N2 patched-ramdisk.img | tr -d ' \n')
+echo "patched magic=$magic size=$(stat -c %s patched-ramdisk.img)"
+[ "$magic" = "1f8b" ]
+./magiskboot decompress patched-ramdisk.img loopback.cpio
+./magiskboot cpio loopback.cpio test 2>/dev/null && lstatus=0 || lstatus=$?
+echo "LOOPBACK_CPIO_STATUS=$lstatus"
+[ "$lstatus" = "1" ]
+./magiskboot cpio loopback.cpio ls > loopback-manifest.txt 2>&1
+./magiskboot cpio loopback.cpio "ls overlay.d" >> loopback-manifest.txt 2>&1
+./magiskboot cpio loopback.cpio "ls overlay.d/sbin" >> loopback-manifest.txt 2>&1
+./magiskboot cpio loopback.cpio "ls .backup" >> loopback-manifest.txt 2>&1
+for entry in $REQUIRED; do
+  if ! grep -q "	$entry\$" loopback-manifest.txt; then
+    echo "MISSING from loopback manifest: $entry"; exit 1
+  fi
+done
+echo "OK: gzip output + loopback manifest complete"

@@ -52,6 +52,15 @@ pub const PATCHED_RAMDISK_NAME: &str = "ramdisk-magisk.img";
 /// unknown provenance (e.g. beta.131/132 files) and is re-patched,
 /// never blindly reused.
 pub const PATCHED_RAMDISK_META_NAME: &str = "ramdisk-magisk.meta";
+/// Patched-ramdisk output compression (beta.135): always gzip,
+/// aligning with official Magisk avd_patch.sh and the independent
+/// `-ramdisk` route. Beta.134 recompressed with the stock method
+/// (lz4_legacy on the user's google_apis image) and cold-started
+/// core-absent with a complete patch; kernel initramfs gzip
+/// support is unconditional, so gzip removes the format variable.
+/// The provenance sidecar records this format; a sidecar without
+/// it (beta.134 lz4 file) is invalidated and auto re-patched.
+pub const PATCHED_RAMDISK_FORMAT: &str = "gzip";
 /// Per-device root-flow log file name (path is shown in the UI).
 pub const ROOT_LOG_NAME: &str = "magisk-root.log";
 const GUEST_DIR: &str = "/data/local/tmp/laiyu-magisk-patch";
@@ -275,24 +284,31 @@ pub fn guest_phase_a_script(compression: Option<&str>) -> String {
 }
 
 /// Guest phase B: wrap the cpio in a fake boot image and run
-/// Magisk's official boot_patch.sh headlessly, then recompress the
-/// patched cpio with the stock ramdisk's original method.
+/// Magisk's official boot_patch.sh headlessly, align the
+/// `.backup/.magisk` config to the official avd_patch 3 lines,
+/// recompress the patched cpio as gzip, and loopback-verify the
+/// compressed output (decompress -> cpio test + manifest).
 ///
 /// Manifest (beta.134): `magiskboot cpio ls` lists ONLY top-level
 /// entries, non-recursive — beta.133 validated nested payload
 /// (overlay.d/sbin/*.xz, .backup/.magisk) against that list and
 /// false-killed every complete patch on the user's machine
 /// (PATCHED_CPIO_STATUS=1, all Add file lines present). Phase B
-/// now merges `ls` + `ls overlay.d` + `ls overlay.d/sbin` +
+/// merges `ls` + `ls overlay.d` + `ls overlay.d/sbin` +
 /// `ls .backup`; subdir listings carry full path prefixes.
-pub fn guest_phase_b_script(compression: Option<&str>) -> String {
-    let recompress = match compression {
-        Some(method) => format!(
-            "./magiskboot compress={} ramdisk.cpio patched-ramdisk.img || exit 16",
-            method
-        ),
-        None => "cp ramdisk.cpio patched-ramdisk.img || exit 16".to_string(),
-    };
+///
+/// beta.135: boot_patch.sh writes 6 config lines (KEEPVERITY /
+/// KEEPFORCEENCRYPT / RECOVERYMODE / VENDORBOOT / PREINITDEVICE /
+/// SHA1); official avd_patch writes only KEEPVERITY /
+/// KEEPFORCEENCRYPT / PREINITDEVICE. Phase B filters the config
+/// to those 3 lines and re-adds it (cpio test stays 1, verified
+/// by scripts/repro-magisk-manifest.sh). Output is always gzip
+/// (PATCHED_RAMDISK_FORMAT), never the stock method: beta.134's
+/// lz4_legacy output cold-started core-absent on the user's
+/// machine with a complete patch and `-ramdisk` verifiably
+/// passed. Loopback decompress proves the pulled file is a
+/// readable patched ramdisk before it ever reaches the host.
+pub fn guest_phase_b_script() -> String {
     format!(
         "cd {dir} || exit 10\n\
          chmod 755 magiskboot busybox magisk magiskinit 2>/dev/null\n\
@@ -315,6 +331,10 @@ pub fn guest_phase_b_script(compression: Option<&str>) -> String {
          rm -f ramdisk.cpio\n\
          ./magiskboot unpack new-boot.img || exit 15\n\
          test -f ramdisk.cpio || exit 15\n\
+         ./magiskboot cpio ramdisk.cpio \"extract .backup/.magisk config.orig\" >/dev/null 2>&1 || exit 17\n\
+         ./busybox grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)=' config.orig > config3 || exit 17\n\
+         test -s config3 || exit 17\n\
+         ./magiskboot cpio ramdisk.cpio \"add 000 .backup/.magisk config3\" || exit 17\n\
          ./magiskboot cpio ramdisk.cpio test\n\
          echo PATCHED_CPIO_STATUS=$?\n\
          ./magiskboot cpio ramdisk.cpio ls > manifest.txt 2>&1\n\
@@ -331,11 +351,21 @@ pub fn guest_phase_b_script(compression: Option<&str>) -> String {
          ./magiskboot cpio ramdisk.cpio \"extract init patched-init\" >/dev/null 2>&1\n\
          echo PATCHED_INIT_SIZE=$(stat -c %s patched-init 2>/dev/null)\n\
          echo MAGISKINIT_SIZE=$(stat -c %s magiskinit 2>/dev/null)\n\
-         {recompress}\n\
+         ./magiskboot compress=gzip ramdisk.cpio patched-ramdisk.img || exit 16\n\
+         echo OUTPUT_FORMAT=gzip\n\
+         ./magiskboot decompress patched-ramdisk.img loopback.cpio || exit 18\n\
+         ./magiskboot cpio loopback.cpio test\n\
+         echo LOOPBACK_CPIO_STATUS=$?\n\
+         ./magiskboot cpio loopback.cpio ls > loopback-manifest.txt 2>&1\n\
+         ./magiskboot cpio loopback.cpio \"ls overlay.d\" >> loopback-manifest.txt 2>&1\n\
+         ./magiskboot cpio loopback.cpio \"ls overlay.d/sbin\" >> loopback-manifest.txt 2>&1\n\
+         ./magiskboot cpio loopback.cpio \"ls .backup\" >> loopback-manifest.txt 2>&1\n\
+         echo LOOPBACK_MANIFEST_BEGIN\n\
+         cat loopback-manifest.txt\n\
+         echo LOOPBACK_MANIFEST_END\n\
          echo PATCHED_RAMDISK_SIZE=$(stat -c %s patched-ramdisk.img)\n\
          echo PATCH_OK\n",
-        dir = GUEST_DIR,
-        recompress = recompress
+        dir = GUEST_DIR
     )
 }
 
@@ -544,12 +574,19 @@ pub const REQUIRED_MANIFEST_ENTRIES: &[&str] = &[
 
 /// Parse the MANIFEST_BEGIN..END block out of guest phase B output.
 pub fn parse_manifest(output: &str) -> Vec<String> {
+    parse_manifest_block(output, "MANIFEST_BEGIN", "MANIFEST_END")
+}
+
+/// Parse a named manifest block (beta.135: also the loopback
+/// LOOPBACK_MANIFEST_BEGIN..END block from the decompressed
+/// gzip output).
+pub fn parse_manifest_block(output: &str, begin: &str, end: &str) -> Vec<String> {
     let mut inside = false;
     let mut entries = Vec::new();
     for line in output.lines() {
         let t = line.trim();
-        if t == "MANIFEST_BEGIN" { inside = true; continue; }
-        if t == "MANIFEST_END" { break; }
+        if t == begin { inside = true; continue; }
+        if t == end { break; }
         if inside && !t.is_empty() {
             // Skip magiskboot chatter merged via 2>&1
             // ("Loading cpio: [ramdisk.cpio]").
@@ -594,11 +631,23 @@ pub fn validate_patch_manifest(
             patched_init_size, magiskinit_size
         ));
     }
-    for flag in ["KEEPVERITY=true", "KEEPFORCEENCRYPT=true", "RECOVERYMODE=false"] {
+    // beta.135: config aligned to official avd_patch 3 lines
+    // (KEEPVERITY / KEEPFORCEENCRYPT / PREINITDEVICE).
+    // boot_patch.sh's extra RECOVERYMODE / VENDORBOOT / SHA1
+    // lines must have been filtered out in phase B.
+    for flag in ["KEEPVERITY=true", "KEEPFORCEENCRYPT=true"] {
         if !magisk_config.lines().any(|l| l.trim() == flag) {
             return Err(format!(
                 "补丁 ramdisk 内容校验失败：.backup/.magisk 配置缺少 {}（实际：{}），已中止，未启用 Root",
                 flag, magisk_config.trim().replace('\n', "; ")
+            ));
+        }
+    }
+    for extra in ["RECOVERYMODE=", "VENDORBOOT=", "SHA1="] {
+        if magisk_config.lines().any(|l| l.trim().starts_with(extra)) {
+            return Err(format!(
+                "补丁 ramdisk 内容校验失败：.backup/.magisk 配置仍含非官方 AVD 行 {}（实际：{}），配置对齐未生效，已中止，未启用 Root",
+                extra, magisk_config.trim().replace('\n', "; ")
             ));
         }
     }
@@ -620,16 +669,20 @@ pub struct PatchProvenance {
     pub patched_size: u64,
     pub cpio_status: i32,
     pub created_at: String,
+    /// Output compression (beta.135). Empty for beta.134-and-
+    /// earlier sidecars, which recorded no format — those files
+    /// are lz4_legacy and must be re-patched as gzip.
+    pub format: String,
     pub manifest: Vec<String>,
 }
 
 impl PatchProvenance {
     pub fn to_text(&self) -> String {
         format!(
-            "magisk_version={}\nstock_sha256={}\npatched_sha256={}\npatched_size={}\ncpio_status={}\ncreated_at={}\nmanifest={}\n",
+            "magisk_version={}\nstock_sha256={}\npatched_sha256={}\npatched_size={}\ncpio_status={}\ncreated_at={}\nformat={}\nmanifest={}\n",
             self.magisk_version, self.stock_sha256, self.patched_sha256,
             self.patched_size, self.cpio_status, self.created_at,
-            self.manifest.join(",")
+            self.format, self.manifest.join(",")
         )
     }
     pub fn from_text(text: &str) -> Option<PatchProvenance> {
@@ -641,13 +694,16 @@ impl PatchProvenance {
             patched_size: get("patched_size=")?.parse().ok()?,
             cpio_status: get("cpio_status=")?.parse().ok()?,
             created_at: get("created_at=")?,
+            format: get("format=").unwrap_or_default(),
             manifest: get("manifest=")?.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(),
         })
     }
     /// Human origin line for summaries.
     pub fn describe(&self) -> String {
-        format!("Magisk {} 于 {} 打补丁（原版 SHA-256 {}）",
-            self.magisk_version, self.created_at, self.stock_sha256)
+        format!("Magisk {} 于 {} 打补丁（{} 输出，原版 SHA-256 {}）",
+            self.magisk_version, self.created_at,
+            if self.format.is_empty() { "旧格式" } else { &self.format },
+            self.stock_sha256)
     }
 }
 
@@ -668,6 +724,13 @@ pub fn validate_reusable_patch(
     if prov.magisk_version != MAGISK_VERSION {
         return Err(format!("补丁文件是 Magisk {} 打的，不是内置的 {}", prov.magisk_version, MAGISK_VERSION));
     }
+    if prov.format != PATCHED_RAMDISK_FORMAT {
+        return Err(format!(
+            "补丁文件是旧格式输出（{}），beta.135 起补丁 ramdisk 固定 {} 输出，需要自动重新打补丁",
+            if prov.format.is_empty() { "未记录格式，beta.134 的 lz4_legacy" } else { &prov.format },
+            PATCHED_RAMDISK_FORMAT
+        ));
+    }
     let size = std::fs::metadata(patched).map(|m| m.len())
         .map_err(|e| format!("补丁文件不可读：{}", e))?;
     if size != prov.patched_size {
@@ -685,6 +748,95 @@ pub fn validate_reusable_patch(
     Ok(prov)
 }
 
+
+// ── Boot evidence (beta.135) ──
+//
+// Beta.134 cold-started a complete patched ramdisk with
+// `-ramdisk` verifiably passed, no snapshot, boot_completed —
+// and still core_absent. Two indistinguishable causes remained:
+// the emulator silently bypassed the patched ramdisk (fallback
+// to the shared stock image), or magiskinit ran and fail-safe
+// handed back to stock init. Beta.135 collects boot evidence
+// after every core-absent cold start so the dialog/log verdict
+// distinguishes them instead of guessing.
+
+/// Raw boot-evidence probe outputs after a cold start.
+#[derive(Debug, Clone, Default)]
+pub struct BootEvidence {
+    /// `getprop ro.boot.qemu.avd_name` — probed-phone identity.
+    pub avd_name: String,
+    /// `cat /proc/cmdline`.
+    pub cmdline: String,
+    /// `ls -la /`.
+    pub root_ls: String,
+    /// `ls -la /debug_ramdisk`.
+    pub debug_ramdisk_ls: String,
+    /// `ls -la /sbin`.
+    pub sbin_ls: String,
+    /// `logcat -d | grep -iE 'magisk|init-ld' | head -n 50`.
+    pub logcat_magisk: String,
+    /// `getprop ro.build.type` (userdebug = adb root possible).
+    pub build_type: String,
+    /// `getprop ro.crypto.state`.
+    pub crypto_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BootEvidenceVerdict {
+    /// No magisk traces anywhere and no overlay.d/.backup in
+    /// the booted rootfs: the patched ramdisk was bypassed
+    /// (emulator fell back to the shared stock ramdisk).
+    RamdiskBypassed,
+    /// logcat carries magiskinit/init-ld lines: the patched
+    /// ramdisk WAS used, magiskinit ran and abandoned takeover.
+    MagiskinitAbandoned,
+    /// overlay.d/.backup present in the booted rootfs but no
+    /// logcat traces: ramdisk adopted, magiskinit silent.
+    RamdiskAdoptedInconclusive,
+}
+
+impl BootEvidence {
+    pub fn verdict(&self) -> BootEvidenceVerdict {
+        let logcat = self.logcat_magisk.to_ascii_lowercase();
+        if logcat.contains("magisk") || logcat.contains("init-ld") {
+            return BootEvidenceVerdict::MagiskinitAbandoned;
+        }
+        let adopted = [&self.root_ls, &self.debug_ramdisk_ls, &self.sbin_ls]
+            .iter()
+            .any(|ls| ls.contains("overlay.d") || ls.contains(".backup"));
+        if adopted {
+            BootEvidenceVerdict::RamdiskAdoptedInconclusive
+        } else {
+            BootEvidenceVerdict::RamdiskBypassed
+        }
+    }
+    /// EnvFix (adb root environment build) is only meaningful
+    /// when magiskinit actually ran and the image allows
+    /// adb root (google_apis userdebug; Play Store refuses).
+    pub fn envfix_applicable(&self) -> bool {
+        self.verdict() == BootEvidenceVerdict::MagiskinitAbandoned
+            && self.build_type.trim() == "userdebug"
+    }
+    /// One verdict line for the summary block / dialog.
+    pub fn summary_line(&self) -> String {
+        let verdict = match self.verdict() {
+            BootEvidenceVerdict::RamdiskBypassed =>
+                "补丁 ramdisk 被绕过（开机后无任何 Magisk 痕迹、根目录无 overlay.d/.backup，模拟器疑似回退共享原版 ramdisk）",
+            BootEvidenceVerdict::MagiskinitAbandoned =>
+                "magiskinit 已运行但放弃接管（logcat 有 Magisk 痕迹，补丁 ramdisk 确实被采用）",
+            BootEvidenceVerdict::RamdiskAdoptedInconclusive =>
+                "补丁 ramdisk 已被采用（根目录有 overlay.d/.backup）但 logcat 无 Magisk 痕迹，接管失败原因未明",
+        };
+        format!(
+            "开机证据判读：{}；AVD={}，ro.build.type={}，ro.crypto.state={}（完整探针输出见 magisk-root.log）",
+            verdict,
+            self.avd_name.trim(),
+            self.build_type.trim(),
+            self.crypto_state.trim()
+        )
+    }
+}
+
 /// Summary block appended at the end of magisk-root.log and shown
 /// at the top of the result dialog. Honest (beta.133): states
 /// whether THIS run cold-started, whether the patch is fresh or
@@ -699,6 +851,7 @@ pub fn root_summary_block(
     ramdisk_path: &std::path::Path,
     class: &RootProbeClass,
     probes: Option<&RootProbes>,
+    evidence: Option<&BootEvidence>,
 ) -> String {
     let probe_text = match probes {
         Some(p) => format!(
@@ -708,13 +861,17 @@ pub fn root_summary_block(
         ),
         None => String::new(),
     };
+    let evidence_text = match evidence {
+        Some(e) => format!("\n{}", e.summary_line()),
+        None => String::new(),
+    };
     format!(
         "── Magisk Root 摘要 ──\n\
          补丁来源：{}\n\
          本次运行：{}\n\
          补丁文件：{}（{} 字节，SHA-256 {}，cpio 状态 {}）\n\
          验证分类：{}（{}）\n\
-         {}{}",
+         {}{}{}",
         patch_origin,
         if cold_started {
             "已冷启动（带补丁 ramdisk）后探针"
@@ -728,7 +885,8 @@ pub fn root_summary_block(
         class.code(),
         class.summary(),
         if class.retryable() { "可自动重试" } else { "不自动重试（按上面说明处理）" },
-        probe_text
+        probe_text,
+        evidence_text
     )
 }
 
@@ -1125,10 +1283,21 @@ mod tests {
         let a = guest_phase_a_script(Some("lz4_legacy"));
         assert!(a.contains("magiskboot decompress stock-ramdisk.img ramdisk.cpio"));
         assert!(a.contains("CPIO_STATUS="));
-        let b = guest_phase_b_script(Some("lz4_legacy"));
+        let b = guest_phase_b_script();
         assert!(b.contains("magiskboot repack fakebootheader.img fakeboot.img"));
         assert!(b.contains("busybox sh boot_patch.sh fakeboot.img"));
-        assert!(b.contains("magiskboot compress=lz4_legacy ramdisk.cpio patched-ramdisk.img"));
+        // beta.135: output always gzip, never the stock method
+        // (beta.134 lz4_legacy cold-started core-absent).
+        assert!(b.contains("magiskboot compress=gzip ramdisk.cpio patched-ramdisk.img"));
+        assert!(!b.contains("compress=lz4_legacy"));
+        assert!(b.contains("OUTPUT_FORMAT=gzip"));
+        // Config aligned to official avd_patch 3 lines.
+        assert!(b.contains("grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)='"));
+        assert!(b.contains("\"add 000 .backup/.magisk config3\""));
+        // Loopback decompress verification of the gzip output.
+        assert!(b.contains("magiskboot decompress patched-ramdisk.img loopback.cpio"));
+        assert!(b.contains("LOOPBACK_CPIO_STATUS="));
+        assert!(b.contains("LOOPBACK_MANIFEST_BEGIN"));
         assert!(b.contains("PATCH_OK"));
         assert!(b.contains("magiskboot cpio ramdisk.cpio ls"));
         // Recursive manifest (beta.134): top-level ls alone is
@@ -1138,8 +1307,6 @@ mod tests {
         assert!(b.contains("\"ls .backup\""));
         assert!(b.contains("MANIFEST_BEGIN"));
         assert!(b.contains("KEEPVERITY=true KEEPFORCEENCRYPT=true RECOVERYMODE=false"));
-        let b2 = guest_phase_b_script(None);
-        assert!(b2.contains("cp ramdisk.cpio patched-ramdisk.img"));
     }
 
     #[test]
@@ -1287,7 +1454,8 @@ mod tests {
             ----------\t0\t0\t99 B\t0:0\t.backup/.rmlist\n\
             -rwxr-x---\t0\t0\t64 B\t0:0\t.backup/init.xz\n\
             MANIFEST_END\n";
-        let cfg = "KEEPVERITY=true\nKEEPFORCEENCRYPT=true\nRECOVERYMODE=false\n";
+        // beta.135 aligned config: official avd_patch 3 lines.
+        let cfg = "KEEPVERITY=true\nKEEPFORCEENCRYPT=true\nPREINITDEVICE=vdd1\n";
         // Counter-example (beta.133 false-kill): top-level-only
         // manifest must fail, and the error must carry readings.
         let top_only = parse_manifest(&format!("{}MANIFEST_END\n", top));
@@ -1301,13 +1469,22 @@ mod tests {
         assert_eq!(manifest.len(), 13 + 7);
         assert!(validate_patch_manifest(&manifest, cfg, Some(278360), Some(278360), Some(1)).is_ok());
         assert!(validate_patch_manifest(&manifest, "KEEPVERITY=false\n", Some(100), Some(100), Some(1)).is_err());
+        // Unaligned 6-line boot_patch config must fail (beta.135).
+        let cfg6 = "KEEPVERITY=true\nKEEPFORCEENCRYPT=true\nRECOVERYMODE=false\nVENDORBOOT=false\nPREINITDEVICE=vdd1\nSHA1=abc\n";
+        let err6 = validate_patch_manifest(&manifest, cfg6, Some(278360), Some(278360), Some(1)).unwrap_err();
+        assert!(err6.contains("配置对齐"), "{}", err6);
         assert!(validate_patch_manifest(&manifest, cfg, Some(99), Some(100), Some(1)).is_err());
         let prov = PatchProvenance {
             magisk_version: "30.6".into(), stock_sha256: "aaa".into(),
             patched_sha256: "bbb".into(), patched_size: 42, cpio_status: 1,
-            created_at: "2026-12-14T00:00:00Z".into(), manifest,
+            created_at: "2026-12-14T00:00:00Z".into(),
+            format: "gzip".into(), manifest,
         };
-        assert_eq!(PatchProvenance::from_text(&prov.to_text()), Some(prov));
+        assert_eq!(PatchProvenance::from_text(&prov.to_text()), Some(prov.clone()));
+        // Beta.134 sidecar (no format line) parses with empty
+        // format and is invalidated by the format gate below.
+        let old_text = prov.to_text().replace("format=gzip\n", "");
+        assert_eq!(PatchProvenance::from_text(&old_text).unwrap().format, "");
     }
 
     #[test]
@@ -1327,6 +1504,12 @@ mod tests {
             std::path::Path::new("/data/phone1/ramdisk-magisk.img"),
             &RootProbeClass::CoreAbsent,
             Some(&probes),
+            Some(&BootEvidence {
+                avd_name: "laiyu_gamma_vm".into(),
+                build_type: "userdebug".into(),
+                crypto_state: "unencrypted".into(),
+                ..BootEvidence::default()
+            }),
         );
         assert!(block.contains("本次新打补丁"));
         assert!(block.contains("已冷启动"));
@@ -1335,5 +1518,66 @@ mod tests {
         assert!(block.contains("core_absent"));
         assert!(block.contains("pidof magiskd:"));
         assert!(block.contains("invalid uid/gid"));
+        assert!(block.contains("开机证据判读"));
+        assert!(block.contains("被绕过"));
+        assert!(block.contains("laiyu_gamma_vm"));
+    }
+
+    #[test]
+    fn boot_evidence_verdicts() {
+        // Bypassed: no traces, no overlay.d/.backup anywhere.
+        let bypassed = BootEvidence {
+            avd_name: "laiyu_gamma_vm".into(),
+            root_ls: "drwxr-xr-x 1 root root 0 system".into(),
+            debug_ramdisk_ls: "-rwxr-x--- 1 root root 0 init".into(),
+            build_type: "userdebug".into(),
+            ..BootEvidence::default()
+        };
+        assert_eq!(bypassed.verdict(), BootEvidenceVerdict::RamdiskBypassed);
+        assert!(!bypassed.envfix_applicable());
+        // Abandoned: logcat magiskinit lines, userdebug -> EnvFix.
+        let abandoned = BootEvidence {
+            logcat_magisk: "01-01 00:00:01.000 1 1 I magiskinit: Magisk 30.6".into(),
+            build_type: "userdebug".into(),
+            ..BootEvidence::default()
+        };
+        assert_eq!(abandoned.verdict(), BootEvidenceVerdict::MagiskinitAbandoned);
+        assert!(abandoned.envfix_applicable());
+        // Abandoned but production build (Play Store): no EnvFix.
+        let prod = BootEvidence { build_type: "user".into(), ..abandoned.clone() };
+        assert!(!prod.envfix_applicable());
+        // Adopted but silent: overlay.d present, no logcat.
+        let adopted = BootEvidence {
+            debug_ramdisk_ls: "drwxr-x--- 1 root root 0 overlay.d".into(),
+            build_type: "userdebug".into(),
+            ..BootEvidence::default()
+        };
+        assert_eq!(adopted.verdict(), BootEvidenceVerdict::RamdiskAdoptedInconclusive);
+        assert!(!adopted.envfix_applicable());
+    }
+
+    #[test]
+    fn reusable_patch_format_gate() {
+        let dir = std::env::temp_dir().join(format!("laiyu-prov-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let patched = dir.join("ramdisk-magisk.img");
+        let meta = dir.join("ramdisk-magisk.meta");
+        std::fs::write(&patched, b"gzip-bytes").unwrap();
+        let manifest: Vec<String> = REQUIRED_MANIFEST_ENTRIES.iter().map(|e| e.to_string()).collect();
+        let prov = PatchProvenance {
+            magisk_version: "30.6".into(), stock_sha256: "aaa".into(),
+            patched_sha256: file_sha256_hex(&patched).unwrap(),
+            patched_size: 10, cpio_status: 1,
+            created_at: "2026-12-14T00:00:00Z".into(),
+            format: "gzip".into(), manifest,
+        };
+        std::fs::write(&meta, prov.to_text()).unwrap();
+        assert!(validate_reusable_patch(&patched, &meta).is_ok());
+        // Beta.134 lz4 sidecar (no format) -> re-patch.
+        std::fs::write(&meta, prov.to_text().replace("format=gzip\n", "")).unwrap();
+        let err = validate_reusable_patch(&patched, &meta).unwrap_err();
+        assert!(err.contains("gzip"), "{}", err);
+        assert!(err.contains("重新打补丁"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

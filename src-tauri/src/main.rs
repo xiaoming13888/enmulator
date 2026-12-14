@@ -1675,9 +1675,43 @@ fn probe_root(
     unreachable!()
 }
 
+/// Collect boot evidence after a core-absent cold start
+/// (beta.135): distinguishes patched ramdisk bypassed vs
+/// magiskinit abandoned. Every probe is logged to
+/// magisk-root.log; the summary carries the verdict line.
+fn collect_boot_evidence(
+    sdk_path: &PathBuf,
+    serial: &str,
+    log_path: &PathBuf,
+) -> magisk_root::BootEvidence {
+    magisk_root::log_line(log_path, "[step] 采集开机证据（区分补丁 ramdisk 被绕过 / magiskinit 放弃接管）");
+    let run = |cmd: &str| -> String {
+        match magisk_root::adb(
+            sdk_path, serial, &["shell", cmd],
+            std::time::Duration::from_secs(30), log_path,
+        ) {
+            Ok(out) => format!("{}{}", out.stdout, out.stderr),
+            Err(e) => e,
+        }
+    };
+    let evidence = magisk_root::BootEvidence {
+        avd_name: run("getprop ro.boot.qemu.avd_name"),
+        cmdline: run("cat /proc/cmdline"),
+        root_ls: run("ls -la /"),
+        debug_ramdisk_ls: run("ls -la /debug_ramdisk"),
+        sbin_ls: run("ls -la /sbin"),
+        logcat_magisk: run("logcat -d | grep -iE 'magisk|init-ld' | head -n 50"),
+        build_type: run("getprop ro.build.type"),
+        crypto_state: run("getprop ro.crypto.state"),
+    };
+    magisk_root::log_line(log_path, &format!("[开机证据] {}", evidence.summary_line()));
+    evidence
+}
+
 /// Stop the emulator process and cold-start it with the patched
-/// ramdisk, then probe + classify. Returns (new port, class);
-/// the caller owns state transitions (verified/pending).
+/// ramdisk, then probe + classify. Returns (new port, class,
+/// probes, boot evidence when core-absent); the caller owns
+/// state transitions (verified/pending).
 fn cold_start_with_ramdisk(
     sdk_path: &PathBuf,
     store: &DeviceStore,
@@ -1687,7 +1721,7 @@ fn cold_start_with_ramdisk(
     patched: &PathBuf,
     log_path: &PathBuf,
     launch_proxy: Option<&str>,
-) -> Result<(u16, magisk_root::RootProbeClass, magisk_root::RootProbes), String> {
+) -> Result<(u16, magisk_root::RootProbeClass, magisk_root::RootProbes, Option<magisk_root::BootEvidence>), String> {
     magisk_root::log_line(log_path, "[step] 停止模拟器进程，准备冷启动");
     emu_store.stop(sdk_path, &dev.avd_name, dev.port);
     store.update_status(&dev.id, "stopped");
@@ -1726,7 +1760,66 @@ fn cold_start_with_ramdisk(
     }
     magisk_root::log_line(log_path, "[step] 验证 su / Magisk（四探针分类）");
     let (class, probes) = probe_root(sdk_path, &serial, log_path);
-    Ok((port, class, probes))
+    let evidence = if class == magisk_root::RootProbeClass::CoreAbsent {
+        Some(collect_boot_evidence(sdk_path, &serial, log_path))
+    } else {
+        None
+    };
+    Ok((port, class, probes, evidence))
+}
+
+/// EnvFix fallback (beta.135, rootAVD EnvFixTask equivalent,
+/// independently implemented): magiskinit ran but abandoned
+/// takeover because the Magisk environment under /data/adb was
+/// never built ("patched but no core" is a known AVD shape).
+/// On google_apis (userdebug) images `adb root` works: build
+/// /data/adb/magisk from the patch assets already in the guest,
+/// then cold start and re-probe. One attempt, fully logged.
+/// Caller gates this on boot evidence (magiskinit-abandoned +
+/// userdebug); Play Store images never reach here.
+#[allow(clippy::too_many_arguments)]
+fn env_fix_and_reprobe(
+    sdk_path: &PathBuf,
+    store: &DeviceStore,
+    emu_store: &EmulatorStore,
+    dev: &Device,
+    headless: bool,
+    patched: &PathBuf,
+    log_path: &PathBuf,
+    launch_proxy: Option<&str>,
+) -> Result<(u16, magisk_root::RootProbeClass, magisk_root::RootProbes, Option<magisk_root::BootEvidence>), String> {
+    let serial = format!("emulator-{}", dev.port);
+    magisk_root::log_line(
+        log_path,
+        "[step] EnvFix：magiskinit 已运行但环境未建，adb root 构建 /data/adb/magisk 后冷启动再验证（只尝试一次）",
+    );
+    let root_out = magisk_root::adb(
+        sdk_path, &serial, &["root"],
+        std::time::Duration::from_secs(30), log_path,
+    )?;
+    let root_text = format!("{}{}", root_out.stdout, root_out.stderr);
+    if root_text.contains("cannot run as root") || root_text.contains("production builds") {
+        return Err(format!(
+            "EnvFix 无法执行：此镜像拒绝 adb root（{}）。Play Store 镜像不支持这条路。",
+            root_text.trim()
+        ));
+    }
+    wait_boot_completed_logged(sdk_path, &serial, 120, log_path)?;
+    let guest_dir = "/data/local/tmp/laiyu-magisk-patch";
+    let build_cmd = format!(
+        "mkdir -p /data/adb/magisk &&          cp {g}/magisk {g}/magiskinit {g}/magiskboot {g}/busybox             {g}/stub.apk {g}/util_functions.sh {g}/boot_patch.sh             /data/adb/magisk/ &&          chmod 755 /data/adb/magisk/magisk /data/adb/magisk/magiskinit             /data/adb/magisk/magiskboot /data/adb/magisk/busybox &&          ls -la /data/adb/magisk",
+        g = guest_dir
+    );
+    magisk_root::adb_ok(
+        sdk_path, &serial, &["shell", &build_cmd],
+        std::time::Duration::from_secs(60), log_path, "EnvFix 构建 /data/adb/magisk",
+    )?;
+    magisk_root::log_line(log_path, "[step] EnvFix 环境已构建，冷启动再验证");
+    let dev_now = store.get(&dev.id).unwrap_or_else(|| dev.clone());
+    cold_start_with_ramdisk(
+        sdk_path, store, emu_store, &dev_now, headless,
+        patched, log_path, launch_proxy,
+    )
 }
 
 /// After verification passes: enable Zygisk, cold start again,
@@ -1767,7 +1860,7 @@ fn finish_root_after_verified(
         Ok(_) => {
             magisk_root::log_line(log_path, "[step] Zygisk 已写入开启，再次冷启动验证");
             let dev_now = store.get(&dev.id).unwrap_or_else(|| dev.clone());
-            let (port2, class, _probes) = cold_start_with_ramdisk(
+            let (port2, class, _probes, _evidence) = cold_start_with_ramdisk(
                 sdk_path, store, emu_store, &dev_now, headless,
                 patched, log_path, launch_proxy,
             )?;
@@ -1938,7 +2031,7 @@ fn root_with_magisk_inner(
     magisk_root::log_line(
         &log_path,
         &format!(
-            "[step] 原版 ramdisk 来源 {}（SHA-256 {}，压缩 {:?}）；共享镜像 {} 不会被修改",
+            "[step] 原版 ramdisk 来源 {}（SHA-256 {}，原版压缩 {:?}，补丁输出固定 gzip）；共享镜像 {} 不会被修改",
             stock.source.display(),
             stock_sha256,
             compression,
@@ -2065,7 +2158,7 @@ fn root_with_magisk_inner(
         &log_path,
         "[step] 在手机内运行 Magisk 官方 boot_patch.sh（fake boot image，无需手动操作）",
     );
-    let phase_b = match run_guest_script(&magisk_root::guest_phase_b_script(compression), "phase_b.sh", 300) {
+    let phase_b = match run_guest_script(&magisk_root::guest_phase_b_script(), "phase_b.sh", 300) {
         Ok(o) => o,
         Err(e) => return Err(fail(e)),
     };
@@ -2116,7 +2209,35 @@ fn root_with_magisk_inner(
     }
     magisk_root::log_line(
         &log_path,
-        &format!("[step] 补丁内容校验通过：cpio 清单 {} 项，init 已替换为 magiskinit，配置 KEEPVERITY/KEEPFORCEENCRYPT=true RECOVERYMODE=false", manifest.len()),
+        &format!("[step] 补丁内容校验通过：cpio 清单 {} 项，init 已替换为 magiskinit，配置已对齐官方 AVD 三行（KEEPVERITY/KEEPFORCEENCRYPT/PREINITDEVICE）", manifest.len()),
+    );
+    // Loopback validation (beta.135): guest decompressed the
+    // gzip output back to cpio; status + recursive manifest
+    // must prove the pulled file is a readable patched ramdisk.
+    let loopback_status: i32 = magisk_root::parse_marker(&phase_b.stdout, "LOOPBACK_CPIO_STATUS=")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-1);
+    let loopback_manifest = magisk_root::parse_manifest_block(
+        &phase_b.stdout, "LOOPBACK_MANIFEST_BEGIN", "LOOPBACK_MANIFEST_END",
+    );
+    if loopback_status & 3 != 1 {
+        return Err(fail(format!(
+            "补丁 gzip 输出回环校验未通过（解压后 cpio test 状态 {}），已中止，未启用 Root",
+            loopback_status
+        )));
+    }
+    if let Err(e) = magisk_root::validate_patch_manifest(
+        &loopback_manifest,
+        &magisk_config,
+        parse_size("PATCHED_INIT_SIZE="),
+        parse_size("MAGISKINIT_SIZE="),
+        Some(loopback_status),
+    ) {
+        return Err(fail(format!("补丁 gzip 输出回环清单校验未通过：{}", e)));
+    }
+    magisk_root::log_line(
+        &log_path,
+        &format!("[step] gzip 回环校验通过：解压后 cpio 状态 1，清单 {} 项", loopback_manifest.len()),
     );
 
     // 7. Pull the patched ramdisk into this device's own data dir.
@@ -2128,6 +2249,19 @@ fn root_with_magisk_inner(
         push_timeout, &log_path, "拉回补丁后的 ramdisk",
     ) {
         return Err(fail(e));
+    }
+    // Host gzip magic check (beta.135): pulled file must be
+    // the gzip output phase B produced (1f 8b), nothing else.
+    match std::fs::read(&patched_tmp) {
+        Ok(bytes) if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b => {}
+        Ok(bytes) => {
+            let _ = std::fs::remove_file(&patched_tmp);
+            return Err(fail(format!(
+                "拉回的补丁 ramdisk 不是 gzip 格式（文件头 {}），已中止，未启用 Root",
+                bytes.iter().take(4).map(|b| format!("{:02x}", b)).collect::<String>()
+            )));
+        }
+        Err(e) => return Err(fail(format!("读取拉回的补丁 ramdisk 失败：{}", e))),
     }
     let patched_sha256 = match magisk_root::file_sha256_hex(&patched_tmp) {
         Ok(h) => h,
@@ -2152,6 +2286,7 @@ fn root_with_magisk_inner(
         patched_size: std::fs::metadata(&patched).map(|m| m.len()).unwrap_or(0),
         cpio_status: patched_status,
         created_at: chrono::Utc::now().to_rfc3339(),
+        format: magisk_root::PATCHED_RAMDISK_FORMAT.to_string(),
         manifest: manifest.clone(),
     };
     let meta_path = avd_dir.join(magisk_root::PATCHED_RAMDISK_META_NAME);
@@ -2169,7 +2304,7 @@ fn root_with_magisk_inner(
     magisk_root::log_line(
         &log_path,
         &format!(
-            "[step] 补丁 ramdisk 已保存到本机数据目录 {}（SHA-256 {}），状态=待验证",
+            "[step] 补丁 ramdisk（gzip）已保存到本机数据目录 {}（SHA-256 {}），状态=待验证",
             patched.display(),
             patched_sha256
         ),
@@ -2198,13 +2333,44 @@ fn root_with_magisk_inner(
     let device_dir = store.devices_dir.join(&dev.id);
     let launch_proxy =
         set_proxy::launch_proxy_url(&id, proxy_store.get(&id).as_ref(), Some(&device_dir));
-    let (_port, class, probes) = match cold_start_with_ramdisk(
+    let (_port, mut class, mut probes, mut evidence) = match cold_start_with_ramdisk(
         &sdk_path, &store, &emu_store, &dev_now, headless,
         &patched, &log_path, launch_proxy.as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => return Err(fail(e)),
     };
+    // EnvFix fallback (beta.135): only when boot evidence in
+    // THIS run shows magiskinit ran and abandoned takeover on
+    // a userdebug (google_apis) image. Bypassed evidence does
+    // NOT EnvFix — that verdict goes to the user for the
+    // in-place-overwrite decision (separate confirmation).
+    if class == magisk_root::RootProbeClass::CoreAbsent {
+        if let Some(ev) = &evidence {
+            if ev.envfix_applicable() {
+                let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
+                match env_fix_and_reprobe(
+                    &sdk_path, &store, &emu_store, &dev_now, headless,
+                    &patched, &log_path, launch_proxy.as_deref(),
+                ) {
+                    Ok((_p2, c2, pr2, ev2)) => {
+                        notes.push("已自动执行 EnvFix（adb root 构建 /data/adb/magisk 环境）并冷启动再验证".to_string());
+                        class = c2;
+                        probes = pr2;
+                        evidence = ev2;
+                    }
+                    Err(e) => {
+                        magisk_root::log_line(&log_path, &format!("[EnvFix 失败] {}", e));
+                        notes.push(format!("EnvFix 未能完成：{}", e));
+                    }
+                }
+            } else if ev.verdict() == magisk_root::BootEvidenceVerdict::RamdiskBypassed {
+                notes.push(
+                    "开机证据判读为补丁 ramdisk 被模拟器绕过（回退共享原版）。下一步可选把补丁就地写入共享 ramdisk.img（会影响同镜像所有手机），这需要你单独确认，本版不自动做。".to_string(),
+                );
+            }
+        }
+    }
     let summary = magisk_root::root_summary_block(
         &format!("本次新打补丁（PATCH_OK，{}）", provenance.describe()),
         true,
@@ -2214,6 +2380,7 @@ fn root_with_magisk_inner(
         &patched,
         &class,
         Some(&probes),
+        evidence.as_ref(),
     );
     magisk_root::log_line(&log_path, &summary);
 
@@ -2240,7 +2407,16 @@ fn root_with_magisk_inner(
             device::MAGISK_STATE_PENDING,
             Some(class.summary()),
         );
-        return Err(fail(format!("{}\n\n{}", summary, class.summary())));
+        return Err(fail(format!(
+            "{}\n\n{}{}",
+            summary,
+            class.summary(),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n注意：\n{}", notes.join("\n"))
+            }
+        )));
     }
     magisk_root::log_line(
         &log_path,
@@ -2355,6 +2531,7 @@ fn resume_magisk_verification(
 
     // Probe current running state first.
     let running = dev.status == "running" && dev.port != 0;
+    let mut evidence: Option<magisk_root::BootEvidence> = None;
     let (mut class, mut probes, mut cold_started) = if running {
         let serial = format!("emulator-{}", dev.port);
         match wait_boot_completed_logged(&sdk_path, &serial, 120, &log_path) {
@@ -2378,9 +2555,10 @@ fn resume_magisk_verification(
                 &sdk_path, &store, &emu_store, &dev_now, headless,
                 &patched, &log_path, launch_proxy.as_deref(),
             ) {
-                Ok((_, c, pr)) => {
+                Ok((_, c, pr, ev)) => {
                     class = c;
                     probes = Some(pr);
+                    evidence = ev;
                     cold_started = true;
                 }
                 Err(e) => return Err(fail(e)),
@@ -2411,6 +2589,7 @@ fn resume_magisk_verification(
         &patched,
         &class,
         probes.as_ref(),
+        evidence.as_ref(),
     );
     magisk_root::log_line(&log_path, &summary);
 
