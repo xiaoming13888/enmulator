@@ -1637,7 +1637,7 @@ fn probe_root(
     sdk_path: &PathBuf,
     serial: &str,
     log_path: &PathBuf,
-) -> magisk_root::RootProbeClass {
+) -> (magisk_root::RootProbeClass, magisk_root::RootProbes) {
     for attempt in 0..4 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1657,7 +1657,7 @@ fn probe_root(
         let probes = magisk_root::RootProbes {
             magisk_direct: run("magisk -v"),
             su_magisk: run("su -c 'magisk -v'"),
-            ls_data_adb: run("ls /data/adb/magisk"),
+            pidof_magiskd: run("pidof magiskd"),
             ls_su: run("ls -l /system/bin/su"),
         };
         let class = magisk_root::classify_root_probes(&probes);
@@ -1666,10 +1666,13 @@ fn probe_root(
             &format!("[探针分类:{}] {}", class.code(), class.summary()),
         );
         if !class.retryable() {
-            return class;
+            return (class, probes);
+        }
+        if attempt == 3 {
+            return (magisk_root::RootProbeClass::DaemonNotReady, probes);
         }
     }
-    magisk_root::RootProbeClass::DaemonNotReady
+    unreachable!()
 }
 
 /// Stop the emulator process and cold-start it with the patched
@@ -1684,7 +1687,7 @@ fn cold_start_with_ramdisk(
     patched: &PathBuf,
     log_path: &PathBuf,
     launch_proxy: Option<&str>,
-) -> Result<(u16, magisk_root::RootProbeClass), String> {
+) -> Result<(u16, magisk_root::RootProbeClass, magisk_root::RootProbes), String> {
     magisk_root::log_line(log_path, "[step] 停止模拟器进程，准备冷启动");
     emu_store.stop(sdk_path, &dev.avd_name, dev.port);
     store.update_status(&dev.id, "stopped");
@@ -1722,8 +1725,8 @@ fn cold_start_with_ramdisk(
         let _ = adb_bridge::shell(sdk_path, &serial, cmd);
     }
     magisk_root::log_line(log_path, "[step] 验证 su / Magisk（四探针分类）");
-    let class = probe_root(sdk_path, &serial, log_path);
-    Ok((port, class))
+    let (class, probes) = probe_root(sdk_path, &serial, log_path);
+    Ok((port, class, probes))
 }
 
 /// After verification passes: enable Zygisk, cold start again,
@@ -1764,7 +1767,7 @@ fn finish_root_after_verified(
         Ok(_) => {
             magisk_root::log_line(log_path, "[step] Zygisk 已写入开启，再次冷启动验证");
             let dev_now = store.get(&dev.id).unwrap_or_else(|| dev.clone());
-            let (port2, class) = cold_start_with_ramdisk(
+            let (port2, class, _probes) = cold_start_with_ramdisk(
                 sdk_path, store, emu_store, &dev_now, headless,
                 patched, log_path, launch_proxy,
             )?;
@@ -1827,10 +1830,6 @@ fn root_with_magisk(
     proxy_store: tauri::State<Arc<ProxyStore>>,
     id: String,
 ) -> Result<String, String> {
-    let dev = store.get(&id).ok_or("未找到这台手机")?;
-    if dev.status != "running" || dev.port == 0 {
-        return Err(magisk_root::NOT_RUNNING_ERROR.into());
-    }
     let (sdk_path, headless) = {
         let cfg = config.lock().unwrap();
         (
@@ -1838,6 +1837,25 @@ fn root_with_magisk(
             cfg.default_headless,
         )
     };
+    root_with_magisk_inner(sdk_path, headless, &store, &emu_store, &proxy_store, id)
+}
+
+/// Full patch flow, callable from resume for the one automatic
+/// re-patch loop (beta.133). Phone must be running (patching
+/// happens in the guest); always patches fresh from stock,
+/// never reuses an existing patched file.
+fn root_with_magisk_inner(
+    sdk_path: PathBuf,
+    headless: bool,
+    store: &DeviceStore,
+    emu_store: &EmulatorStore,
+    proxy_store: &ProxyStore,
+    id: String,
+) -> Result<String, String> {
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err(magisk_root::NOT_RUNNING_ERROR.into());
+    }
     let avd_dir = store.devices_dir.join(&dev.id);
     let log_path = avd_dir.join(magisk_root::ROOT_LOG_NAME);
     let _ = std::fs::create_dir_all(&avd_dir);
@@ -2068,6 +2086,38 @@ fn root_with_magisk(
         )));
     }
 
+    // 6b. Content validation before pull-back (beta.133): cpio
+    // manifest + .backup/.magisk config + init == magiskinit.
+    let manifest = magisk_root::parse_manifest(&phase_b.stdout);
+    let magisk_config = {
+        let mut inside = false;
+        let mut lines = Vec::new();
+        for line in phase_b.stdout.lines() {
+            match line.trim() {
+                "MAGISK_CONFIG_BEGIN" => inside = true,
+                "MAGISK_CONFIG_END" => break,
+                t if inside => lines.push(t.to_string()),
+                _ => {}
+            }
+        }
+        lines.join("\n")
+    };
+    let parse_size = |marker: &str| {
+        magisk_root::parse_marker(&phase_b.stdout, marker).and_then(|v| v.parse::<u64>().ok())
+    };
+    if let Err(e) = magisk_root::validate_patch_manifest(
+        &manifest,
+        &magisk_config,
+        parse_size("PATCHED_INIT_SIZE="),
+        parse_size("MAGISKINIT_SIZE="),
+    ) {
+        return Err(fail(e));
+    }
+    magisk_root::log_line(
+        &log_path,
+        &format!("[step] 补丁内容校验通过：cpio 清单 {} 项，init 已替换为 magiskinit，配置 KEEPVERITY/KEEPFORCEENCRYPT=true RECOVERYMODE=false", manifest.len()),
+    );
+
     // 7. Pull the patched ramdisk into this device's own data dir.
     let patched = avd_dir.join(magisk_root::PATCHED_RAMDISK_NAME);
     let patched_tmp = avd_dir.join(format!("{}.tmp", magisk_root::PATCHED_RAMDISK_NAME));
@@ -2090,6 +2140,22 @@ fn root_with_magisk(
     }
     if let Err(e) = std::fs::rename(&patched_tmp, &patched) {
         return Err(fail(format!("保存补丁 ramdisk 失败：{}", e)));
+    }
+    // Provenance sidecar (beta.133): without it the file is of
+    // unknown origin and a later resume re-patches instead of
+    // reusing it.
+    let provenance = magisk_root::PatchProvenance {
+        magisk_version: magisk_root::MAGISK_VERSION.to_string(),
+        stock_sha256: stock_sha256.clone(),
+        patched_sha256: patched_sha256.clone(),
+        patched_size: std::fs::metadata(&patched).map(|m| m.len()).unwrap_or(0),
+        cpio_status: patched_status,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        manifest: manifest.clone(),
+    };
+    let meta_path = avd_dir.join(magisk_root::PATCHED_RAMDISK_META_NAME);
+    if let Err(e) = std::fs::write(&meta_path, provenance.to_text()) {
+        return Err(fail(format!("写补丁出处记录失败：{}", e)));
     }
     // Honest state (beta.132): patched != verified. Pending
     // until cold-start probes pass; pending launches still carry
@@ -2131,7 +2197,7 @@ fn root_with_magisk(
     let device_dir = store.devices_dir.join(&dev.id);
     let launch_proxy =
         set_proxy::launch_proxy_url(&id, proxy_store.get(&id).as_ref(), Some(&device_dir));
-    let (_port, class) = match cold_start_with_ramdisk(
+    let (_port, class, probes) = match cold_start_with_ramdisk(
         &sdk_path, &store, &emu_store, &dev_now, headless,
         &patched, &log_path, launch_proxy.as_deref(),
     ) {
@@ -2139,12 +2205,14 @@ fn root_with_magisk(
         Err(e) => return Err(fail(e)),
     };
     let summary = magisk_root::root_summary_block(
+        &format!("本次新打补丁（PATCH_OK，{}）", provenance.describe()),
         true,
         Some(patched_status),
         patched_size,
         Some(&patched_sha256),
         &patched,
         &class,
+        Some(&probes),
     );
     magisk_root::log_line(&log_path, &summary);
 
@@ -2220,9 +2288,15 @@ fn root_with_magisk(
     ))
 }
 
-/// 「继续验证 Magisk Root」: resume a pending phone (additional
-/// setup done, cloned, or migrated from beta.131) — cold start +
-/// probe + Zygisk only, never re-patch.
+/// 「继续验证 Magisk Root」 (beta.133, no dead loop):
+///   probe current state -> verified/additional(daemon-only)/
+///   denied/wrong-version handled honestly;
+///   core_absent -> force cold start with the patched ramdisk ->
+///   probe again -> still core_absent (or patched file of unknown
+///   provenance, e.g. beta.131/132 without sidecar) -> ONE
+///   automatic re-patch from stock via root_with_magisk_inner
+///   (fresh patch + cold start + verify). Never instructs
+///   additional setup without daemon evidence.
 #[tauri::command]
 fn resume_magisk_verification(
     config: tauri::State<Arc<Mutex<Config>>>,
@@ -2269,40 +2343,73 @@ fn resume_magisk_verification(
     let launch_proxy =
         set_proxy::launch_proxy_url(&id, proxy_store.get(&id).as_ref(), Some(&avd_dir));
 
-    // If already running, probe first: verified -> finish;
-    // additional-setup -> instruct again; core absent (stock
-    // external launch) -> cold start with the patched ramdisk.
-    let class = if dev.status == "running" && dev.port != 0 {
+    // Provenance gate: unknown/invalid -> automatic re-patch.
+    let meta_path = avd_dir.join(magisk_root::PATCHED_RAMDISK_META_NAME);
+    let provenance = magisk_root::validate_reusable_patch(&patched, &meta_path);
+    let (origin, provenance_ok) = match &provenance {
+        Ok(prov) => (format!("复用已有补丁文件（{}）", prov.describe()), true),
+        Err(reason) => (format!("已有补丁文件不可复用：{}", reason), false),
+    };
+    magisk_root::log_line(&log_path, &format!("[step] {}", origin));
+
+    // Probe current running state first.
+    let running = dev.status == "running" && dev.port != 0;
+    let (mut class, mut probes, mut cold_started) = if running {
         let serial = format!("emulator-{}", dev.port);
         match wait_boot_completed_logged(&sdk_path, &serial, 120, &log_path) {
-            Ok(()) => probe_root(&sdk_path, &serial, &log_path),
-            Err(_) => magisk_root::RootProbeClass::CoreAbsent,
+            Ok(()) => {
+                let (c, pr) = probe_root(&sdk_path, &serial, &log_path);
+                (c, Some(pr), false)
+            }
+            Err(_) => (magisk_root::RootProbeClass::CoreAbsent, None, false),
         }
     } else {
-        magisk_root::RootProbeClass::CoreAbsent
+        (magisk_root::RootProbeClass::CoreAbsent, None, false)
     };
-    let class = if class == magisk_root::RootProbeClass::CoreAbsent {
-        let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
-        match cold_start_with_ramdisk(
-            &sdk_path, &store, &emu_store, &dev_now, headless,
-            &patched, &log_path, launch_proxy.as_deref(),
-        ) {
-            Ok((_, c)) => c,
-            Err(e) => return Err(fail(e)),
+
+    if class == magisk_root::RootProbeClass::CoreAbsent {
+        if provenance_ok || !running {
+            // Force cold start with the patched ramdisk, then probe.
+            // (Stopped + unknown provenance also cold-starts once so
+            // the guest is running for the re-patch below.)
+            let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
+            match cold_start_with_ramdisk(
+                &sdk_path, &store, &emu_store, &dev_now, headless,
+                &patched, &log_path, launch_proxy.as_deref(),
+            ) {
+                Ok((_, c, pr)) => {
+                    class = c;
+                    probes = Some(pr);
+                    cold_started = true;
+                }
+                Err(e) => return Err(fail(e)),
+            }
         }
-    } else {
-        class
-    };
+        if class == magisk_root::RootProbeClass::CoreAbsent {
+            // Still no daemon: ONE automatic re-patch from stock.
+            // Phone is running here (probed or cold-started above).
+            magisk_root::log_line(
+                &log_path,
+                "[step] 核心缺席，自动从原版 ramdisk 重新打补丁（不复用旧补丁文件，只循环一轮）",
+            );
+            return root_with_magisk_inner(
+                sdk_path, headless, &store, &emu_store, &proxy_store, id,
+            )
+            .map(|msg| format!("已自动重新打补丁并冷启动验证。\n\n{}", msg));
+        }
+    }
 
     let patched_sha256 = magisk_root::file_sha256_hex(&patched).ok();
     let patched_size = std::fs::metadata(&patched).map(|m| m.len()).ok();
     let summary = magisk_root::root_summary_block(
-        false,
-        None,
+        &origin,
+        cold_started,
+        provenance.as_ref().ok().map(|p| p.cpio_status),
         patched_size,
         patched_sha256.as_deref(),
         &patched,
         &class,
+        probes.as_ref(),
     );
     magisk_root::log_line(&log_path, &summary);
 

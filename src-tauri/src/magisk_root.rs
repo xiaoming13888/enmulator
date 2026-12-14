@@ -47,6 +47,11 @@ pub const MAGISK_ASSET_SIZE: u64 = 12_919_431;
 
 /// Patched ramdisk file name inside each device's data directory.
 pub const PATCHED_RAMDISK_NAME: &str = "ramdisk-magisk.img";
+/// Provenance sidecar written next to the patched ramdisk at patch
+/// time (beta.133). A patched file without a valid sidecar is of
+/// unknown provenance (e.g. beta.131/132 files) and is re-patched,
+/// never blindly reused.
+pub const PATCHED_RAMDISK_META_NAME: &str = "ramdisk-magisk.meta";
 /// Per-device root-flow log file name (path is shown in the UI).
 pub const ROOT_LOG_NAME: &str = "magisk-root.log";
 const GUEST_DIR: &str = "/data/local/tmp/laiyu-magisk-patch";
@@ -304,6 +309,17 @@ pub fn guest_phase_b_script(compression: Option<&str>) -> String {
          test -f ramdisk.cpio || exit 15\n\
          ./magiskboot cpio ramdisk.cpio test\n\
          echo PATCHED_CPIO_STATUS=$?\n\
+         ./magiskboot cpio ramdisk.cpio ls > manifest.txt 2>&1\n\
+         echo MANIFEST_BEGIN\n\
+         cat manifest.txt\n\
+         echo MANIFEST_END\n\
+         ./magiskboot cpio ramdisk.cpio \"extract .backup/.magisk magisk-config.txt\" >/dev/null 2>&1\n\
+         echo MAGISK_CONFIG_BEGIN\n\
+         cat magisk-config.txt 2>/dev/null\n\
+         echo MAGISK_CONFIG_END\n\
+         ./magiskboot cpio ramdisk.cpio \"extract init patched-init\" >/dev/null 2>&1\n\
+         echo PATCHED_INIT_SIZE=$(stat -c %s patched-init 2>/dev/null)\n\
+         echo MAGISKINIT_SIZE=$(stat -c %s magiskinit 2>/dev/null)\n\
          {recompress}\n\
          echo PATCHED_RAMDISK_SIZE=$(stat -c %s patched-ramdisk.img)\n\
          echo PATCH_OK\n",
@@ -337,9 +353,13 @@ pub struct RootProbes {
     pub magisk_direct: String,
     /// `su -c 'magisk -v'`.
     pub su_magisk: String,
-    /// `ls /data/adb/magisk` (shell user; permission denied is
-    /// itself a signal that Magisk's data dir exists).
-    pub ls_data_adb: String,
+    /// `pidof magiskd` — the only core-presence evidence that
+    /// counts (beta.133). `/data/adb` existence / permission
+    /// denied proved nothing: on unrooted Android /data/adb is
+    /// 0700 root, so `ls /data/adb/magisk` always answered
+    /// `Permission denied` and beta.132 misread that as core
+    /// present (user's Installed N/A + additional-setup loop).
+    pub pidof_magiskd: String,
     /// `ls -l /system/bin/su`.
     pub ls_su: String,
 }
@@ -348,9 +368,10 @@ pub struct RootProbes {
 pub enum RootProbeClass {
     /// su works and reports the bundled version.
     Verified,
-    /// Magisk core is present (direct `magisk -v` or /data/adb)
-    /// but su is not usable yet — Magisk App "additional setup"
+    /// Magisk daemon is actually running (pidof magiskd) but su
+    /// is not usable yet — Magisk App "additional setup"
     /// （附加设置） is pending. Pause and instruct, don't re-patch.
+    /// Never classified without daemon evidence (beta.133).
     AdditionalSetupPending,
     /// No Magisk core at all: patched ramdisk did not take effect
     /// (wrong ramdisk, external launch, patch broken).
@@ -391,9 +412,10 @@ impl RootProbeClass {
                     .to_string()
             }
             RootProbeClass::CoreAbsent => {
-                "手机里没有检测到 Magisk 核心（su 是系统自带的 toybox su，不支持 -c）。\
-                 说明补丁 ramdisk 没有生效：请确认手机是从 LaiyuPhone 启动的（外部启动没有 Root），\
-                 然后重新点「Magisk Root」。"
+                "手机里没有检测到 Magisk 核心（magiskd 守护进程没在运行，Magisk App 里 Installed 会显示 N/A，\
+                 这时没有「附加设置」可做）。说明补丁 ramdisk 没有生效。\
+                 点「继续验证 Magisk Root」会自动冷启动并在必要时从原版重新打补丁；\
+                 仍失败请把 magisk-root.log 与 emulator.log 发给支持。"
                     .to_string()
             }
             RootProbeClass::SuDenied => {
@@ -455,14 +477,15 @@ pub fn classify_root_probes(p: &RootProbes) -> RootProbeClass {
     // not installed/active. Core may still be present (additional
     // setup pending) or absent entirely.
     let toybox_su = lower_su.contains("invalid uid/gid");
-    let ls_lower = p.ls_data_adb.to_ascii_lowercase();
-    // "ls: /data/adb/magisk: No such file or directory" contains
-    // the word magisk but proves absence, not presence.
-    let data_adb_present = !ls_lower.contains("no such file")
-        && (ls_lower.contains("magisk") || ls_lower.contains("permission denied"));
-    let core_present = version_of(direct).is_some()
-        || data_adb_present
-        || p.ls_su.contains("magisk");
+    // beta.133: daemon evidence ONLY. Direct `magisk -v` prints a
+    // compile-time version string even with no daemon; /data/adb
+    // permission-denied happens on every unrooted phone; a
+    // /system/bin/su symlink proves files, not a running core.
+    let daemon_running = p
+        .pidof_magiskd
+        .split_whitespace()
+        .any(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    let core_present = daemon_running;
     if toybox_su {
         return if core_present {
             RootProbeClass::AdditionalSetupPending
@@ -480,56 +503,205 @@ pub fn classify_root_probes(p: &RootProbes) -> RootProbeClass {
         };
     }
 
-    // Direct magisk works but su does not answer with a version:
-    // classic additional-setup-pending.
-    if version_of(direct).is_some() {
-        return RootProbeClass::AdditionalSetupPending;
-    }
-
-    if daemon_waiting {
+    if daemon_waiting && !daemon_running {
         return RootProbeClass::DaemonNotReady;
     }
 
-    // Nothing answered: distinguish "core files exist" (setup
-    // pending) from "nothing there" (core absent).
-    if core_present {
+    // Daemon running but su silent: additional setup pending.
+    // Anything else without a daemon is core absent, whatever
+    // files or version strings answered.
+    if daemon_running {
         RootProbeClass::AdditionalSetupPending
     } else {
         RootProbeClass::CoreAbsent
     }
 }
 
+/// Required cpio entries in a correctly patched ramdisk, from
+/// Magisk 30.6 boot_patch.sh itself: init replaced by magiskinit,
+/// overlay.d/sbin payloads, .backup/.magisk config.
+pub const REQUIRED_MANIFEST_ENTRIES: &[&str] = &[
+    "init",
+    "overlay.d",
+    "overlay.d/sbin",
+    "overlay.d/sbin/magisk.xz",
+    "overlay.d/sbin/stub.xz",
+    "overlay.d/sbin/init-ld.xz",
+    ".backup",
+    ".backup/.magisk",
+];
+
+/// Parse the MANIFEST_BEGIN..END block out of guest phase B output.
+pub fn parse_manifest(output: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if t == "MANIFEST_BEGIN" { inside = true; continue; }
+        if t == "MANIFEST_END" { break; }
+        if inside && !t.is_empty() {
+            // magiskboot cpio ls may print bare names or
+            // "mode size name" rows; keep the last token.
+            let name = t.split_whitespace().last().unwrap_or(t)
+                .trim_start_matches("./").to_string();
+            entries.push(name);
+        }
+    }
+    entries
+}
+
+/// Validate a patched-ramdisk manifest + extracted config + init
+/// size against the bundled magiskinit. Loud, specific failure.
+pub fn validate_patch_manifest(
+    manifest: &[String],
+    magisk_config: &str,
+    patched_init_size: Option<u64>,
+    magiskinit_size: Option<u64>,
+) -> Result<(), String> {
+    let missing: Vec<&str> = REQUIRED_MANIFEST_ENTRIES.iter()
+        .filter(|e| !manifest.iter().any(|m| m == *e))
+        .cloned().collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "补丁 ramdisk 内容校验失败：cpio 清单缺少 {}（清单共 {} 项），补丁不完整，已中止，未启用 Root",
+            missing.join("、"), manifest.len()
+        ));
+    }
+    for flag in ["KEEPVERITY=true", "KEEPFORCEENCRYPT=true", "RECOVERYMODE=false"] {
+        if !magisk_config.lines().any(|l| l.trim() == flag) {
+            return Err(format!(
+                "补丁 ramdisk 内容校验失败：.backup/.magisk 配置缺少 {}（实际：{}），已中止，未启用 Root",
+                flag, magisk_config.trim().replace('\n', "; ")
+            ));
+        }
+    }
+    match (patched_init_size, magiskinit_size) {
+        (Some(a), Some(b)) if a == b && a > 0 => Ok(()),
+        (a, b) => Err(format!(
+            "补丁 ramdisk 内容校验失败：cpio 里的 init 大小 {:?} 与内置 magiskinit 大小 {:?} 不一致，init 没有被正确替换，已中止，未启用 Root",
+            a, b
+        )),
+    }
+}
+
+/// Provenance sidecar for a patched ramdisk (beta.133).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatchProvenance {
+    pub magisk_version: String,
+    pub stock_sha256: String,
+    pub patched_sha256: String,
+    pub patched_size: u64,
+    pub cpio_status: i32,
+    pub created_at: String,
+    pub manifest: Vec<String>,
+}
+
+impl PatchProvenance {
+    pub fn to_text(&self) -> String {
+        format!(
+            "magisk_version={}\nstock_sha256={}\npatched_sha256={}\npatched_size={}\ncpio_status={}\ncreated_at={}\nmanifest={}\n",
+            self.magisk_version, self.stock_sha256, self.patched_sha256,
+            self.patched_size, self.cpio_status, self.created_at,
+            self.manifest.join(",")
+        )
+    }
+    pub fn from_text(text: &str) -> Option<PatchProvenance> {
+        let get = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string()));
+        Some(PatchProvenance {
+            magisk_version: get("magisk_version=")?,
+            stock_sha256: get("stock_sha256=")?,
+            patched_sha256: get("patched_sha256=")?,
+            patched_size: get("patched_size=")?.parse().ok()?,
+            cpio_status: get("cpio_status=")?.parse().ok()?,
+            created_at: get("created_at=")?,
+            manifest: get("manifest=")?.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(),
+        })
+    }
+    /// Human origin line for summaries.
+    pub fn describe(&self) -> String {
+        format!("Magisk {} 于 {} 打补丁（原版 SHA-256 {}）",
+            self.magisk_version, self.created_at, self.stock_sha256)
+    }
+}
+
+/// Decide whether an existing patched ramdisk may be reused:
+/// sidecar must exist, parse, match the bundled Magisk version,
+/// match the file's current size+SHA, and carry a complete
+/// manifest. Anything else (incl. beta.131/132 files with no
+/// sidecar) is unknown provenance -> re-patch. Err says why.
+pub fn validate_reusable_patch(
+    patched: &Path,
+    meta: &Path,
+) -> Result<PatchProvenance, String> {
+    let text = std::fs::read_to_string(meta).map_err(|_| {
+        "补丁文件没有出处记录（旧版本生成的），来源不明".to_string()
+    })?;
+    let prov = PatchProvenance::from_text(&text)
+        .ok_or_else(|| "补丁文件出处记录损坏".to_string())?;
+    if prov.magisk_version != MAGISK_VERSION {
+        return Err(format!("补丁文件是 Magisk {} 打的，不是内置的 {}", prov.magisk_version, MAGISK_VERSION));
+    }
+    let size = std::fs::metadata(patched).map(|m| m.len())
+        .map_err(|e| format!("补丁文件不可读：{}", e))?;
+    if size != prov.patched_size {
+        return Err(format!("补丁文件大小 {} 与出处记录 {} 不一致", size, prov.patched_size));
+    }
+    let sha = file_sha256_hex(patched)?;
+    if sha != prov.patched_sha256 {
+        return Err("补丁文件 SHA-256 与出处记录不一致".to_string());
+    }
+    let missing: Vec<&str> = REQUIRED_MANIFEST_ENTRIES.iter()
+        .filter(|e| !prov.manifest.iter().any(|m| m == *e)).cloned().collect();
+    if !missing.is_empty() {
+        return Err(format!("补丁文件清单不完整（缺少 {}）", missing.join("、")));
+    }
+    Ok(prov)
+}
+
 /// Summary block appended at the end of magisk-root.log and shown
-/// at the top of the result dialog: patch result, cold-start
-/// ramdisk path, probe classification.
+/// at the top of the result dialog. Honest (beta.133): states
+/// whether THIS run cold-started, whether the patch is fresh or
+/// reused with provenance, and carries raw probe outputs. No
+/// bare path line implying the patch is active.
 pub fn root_summary_block(
-    patch_ok: bool,
+    patch_origin: &str,
+    cold_started: bool,
     cpio_status: Option<i32>,
     patched_size: Option<u64>,
     patched_sha256: Option<&str>,
     ramdisk_path: &std::path::Path,
     class: &RootProbeClass,
+    probes: Option<&RootProbes>,
 ) -> String {
+    let probe_text = match probes {
+        Some(p) => format!(
+            "\n探针原始输出：\n  magisk -v: {}\n  su -c 'magisk -v': {}\n  pidof magiskd: {}\n  ls -l /system/bin/su: {}",
+            p.magisk_direct.trim(), p.su_magisk.trim(),
+            p.pidof_magiskd.trim(), p.ls_su.trim()
+        ),
+        None => String::new(),
+    };
     format!(
         "── Magisk Root 摘要 ──\n\
-         补丁结果：{}\n\
-         冷启动 ramdisk：{}\n\
+         补丁来源：{}\n\
+         本次运行：{}\n\
+         补丁文件：{}（{} 字节，SHA-256 {}，cpio 状态 {}）\n\
          验证分类：{}（{}）\n\
-         {}",
-        if patch_ok {
-            format!(
-                "PATCH_OK（cpio 状态 {}，补丁文件 {} 字节，SHA-256 {}）",
-                cpio_status.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                patched_size.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                patched_sha256.unwrap_or("?")
-            )
+         {}{}",
+        patch_origin,
+        if cold_started {
+            "已冷启动（带补丁 ramdisk）后探针"
         } else {
-            "未打补丁（复用已有补丁文件）".to_string()
+            "未冷启动（仅对当前运行状态探针）"
         },
         ramdisk_path.display(),
+        patched_size.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+        patched_sha256.unwrap_or("?"),
+        cpio_status.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
         class.code(),
         class.summary(),
-        if class.retryable() { "可自动重试" } else { "不自动重试（按上面说明处理）" }
+        if class.retryable() { "可自动重试" } else { "不自动重试（按上面说明处理）" },
+        probe_text
     )
 }
 
@@ -931,6 +1103,9 @@ mod tests {
         assert!(b.contains("busybox sh boot_patch.sh fakeboot.img"));
         assert!(b.contains("magiskboot compress=lz4_legacy ramdisk.cpio patched-ramdisk.img"));
         assert!(b.contains("PATCH_OK"));
+        assert!(b.contains("magiskboot cpio ramdisk.cpio ls"));
+        assert!(b.contains("MANIFEST_BEGIN"));
+        assert!(b.contains("KEEPVERITY=true KEEPFORCEENCRYPT=true RECOVERYMODE=false"));
         let b2 = guest_phase_b_script(None);
         assert!(b2.contains("cp ramdisk.cpio patched-ramdisk.img"));
     }
@@ -967,23 +1142,23 @@ mod tests {
         let p = RootProbes {
             magisk_direct: "magisk: inaccessible or not found".into(),
             su_magisk: "su: invalid uid/gid '-c'".into(),
-            ls_data_adb: "ls: /data/adb/magisk: No such file or directory".into(),
+            pidof_magiskd: "".into(),
             ls_su: "ls: /system/bin/su: No such file or directory".into(),
         };
         let class = classify_root_probes(&p);
         assert_eq!(class, RootProbeClass::CoreAbsent);
         assert!(!class.retryable(), "classified failures must not retry-spam");
-        assert!(class.summary().contains("toybox"));
+        assert!(class.summary().contains("Installed")); assert!(class.summary().contains("继续验证"));
     }
 
     #[test]
     fn classify_additional_setup_pending() {
-        // Core present (direct magisk answers / data dir exists)
-        // but su still toybox -> additional setup, not core absent.
+        // Daemon actually running but su still toybox ->
+        // additional setup, not core absent.
         let p = RootProbes {
             magisk_direct: "30.6:MAGISK:R".into(),
             su_magisk: "su: invalid uid/gid '-c'".into(),
-            ls_data_adb: "magisk magiskinit".into(),
+            pidof_magiskd: "1234".into(),
             ls_su: "lrwxr-xr-x 1 root root 8 /system/bin/su -> ../magisk".into(),
         };
         let class = classify_root_probes(&p);
@@ -1008,6 +1183,7 @@ mod tests {
             classify_root_probes(&RootProbes {
                 su_magisk: "Permission denied".into(),
                 magisk_direct: "30.6".into(),
+                pidof_magiskd: "1234".into(),
                 ..base.clone()
             }),
             RootProbeClass::SuDenied
@@ -1021,19 +1197,72 @@ mod tests {
     }
 
     #[test]
+    fn classify_beta132_permission_denied_is_core_absent() {
+        // User's exact beta.132 state: Installed N/A, no daemon.
+        // beta.132 read `ls /data/adb/magisk` -> Permission denied
+        // as core present; that output is not even a probe now.
+        // Direct version string + su symlink without a daemon is
+        // still core absent, never additional setup.
+        let p = RootProbes {
+            magisk_direct: "30.6:MAGISK:R".into(),
+            su_magisk: "su: invalid uid/gid '-c'".into(),
+            pidof_magiskd: "".into(),
+            ls_su: "lrwxr-xr-x 1 root root 8 /system/bin/su -> ../magisk".into(),
+        };
+        assert_eq!(classify_root_probes(&p), RootProbeClass::CoreAbsent);
+        // Denied su without daemon: core absent too.
+        let p2 = RootProbes {
+            su_magisk: "Permission denied".into(),
+            magisk_direct: "30.6".into(),
+            ..RootProbes::default()
+        };
+        assert_eq!(classify_root_probes(&p2), RootProbeClass::CoreAbsent);
+    }
+
+    #[test]
+    fn manifest_and_provenance_validation() {
+        let out = "noise\nMANIFEST_BEGIN\ninit\noverlay.d\noverlay.d/sbin\n\
+                   overlay.d/sbin/magisk.xz\noverlay.d/sbin/stub.xz\n\
+                   overlay.d/sbin/init-ld.xz\n.backup\n.backup/.magisk\nMANIFEST_END\n";
+        let manifest = parse_manifest(out);
+        assert_eq!(manifest.len(), 8);
+        let cfg = "KEEPVERITY=true\nKEEPFORCEENCRYPT=true\nRECOVERYMODE=false\n";
+        assert!(validate_patch_manifest(&manifest, cfg, Some(100), Some(100)).is_ok());
+        assert!(validate_patch_manifest(&manifest[..4], cfg, Some(100), Some(100)).is_err());
+        assert!(validate_patch_manifest(&manifest, "KEEPVERITY=false\n", Some(100), Some(100)).is_err());
+        assert!(validate_patch_manifest(&manifest, cfg, Some(99), Some(100)).is_err());
+        let prov = PatchProvenance {
+            magisk_version: "30.6".into(), stock_sha256: "aaa".into(),
+            patched_sha256: "bbb".into(), patched_size: 42, cpio_status: 1,
+            created_at: "2026-12-14T00:00:00Z".into(), manifest,
+        };
+        assert_eq!(PatchProvenance::from_text(&prov.to_text()), Some(prov));
+    }
+
+    #[test]
     fn summary_block_carries_patch_and_classification() {
+        let probes = RootProbes {
+            magisk_direct: "magisk: inaccessible or not found".into(),
+            su_magisk: "su: invalid uid/gid '-c'".into(),
+            pidof_magiskd: "".into(),
+            ls_su: "ls: /system/bin/su: No such file or directory".into(),
+        };
         let block = root_summary_block(
+            "本次新打补丁（PATCH_OK）",
             true,
             Some(1),
             Some(12345),
             Some("abc123"),
             std::path::Path::new("/data/phone1/ramdisk-magisk.img"),
-            &RootProbeClass::AdditionalSetupPending,
+            &RootProbeClass::CoreAbsent,
+            Some(&probes),
         );
-        assert!(block.contains("PATCH_OK"));
+        assert!(block.contains("本次新打补丁"));
+        assert!(block.contains("已冷启动"));
         assert!(block.contains("12345"));
         assert!(block.contains("abc123"));
-        assert!(block.contains("ramdisk-magisk.img"));
-        assert!(block.contains("additional_setup_pending"));
+        assert!(block.contains("core_absent"));
+        assert!(block.contains("pidof magiskd:"));
+        assert!(block.contains("invalid uid/gid"));
     }
 }
