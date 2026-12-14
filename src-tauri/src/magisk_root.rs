@@ -277,6 +277,14 @@ pub fn guest_phase_a_script(compression: Option<&str>) -> String {
 /// Guest phase B: wrap the cpio in a fake boot image and run
 /// Magisk's official boot_patch.sh headlessly, then recompress the
 /// patched cpio with the stock ramdisk's original method.
+///
+/// Manifest (beta.134): `magiskboot cpio ls` lists ONLY top-level
+/// entries, non-recursive — beta.133 validated nested payload
+/// (overlay.d/sbin/*.xz, .backup/.magisk) against that list and
+/// false-killed every complete patch on the user's machine
+/// (PATCHED_CPIO_STATUS=1, all Add file lines present). Phase B
+/// now merges `ls` + `ls overlay.d` + `ls overlay.d/sbin` +
+/// `ls .backup`; subdir listings carry full path prefixes.
 pub fn guest_phase_b_script(compression: Option<&str>) -> String {
     let recompress = match compression {
         Some(method) => format!(
@@ -310,6 +318,9 @@ pub fn guest_phase_b_script(compression: Option<&str>) -> String {
          ./magiskboot cpio ramdisk.cpio test\n\
          echo PATCHED_CPIO_STATUS=$?\n\
          ./magiskboot cpio ramdisk.cpio ls > manifest.txt 2>&1\n\
+         ./magiskboot cpio ramdisk.cpio \"ls overlay.d\" >> manifest.txt 2>&1\n\
+         ./magiskboot cpio ramdisk.cpio \"ls overlay.d/sbin\" >> manifest.txt 2>&1\n\
+         ./magiskboot cpio ramdisk.cpio \"ls .backup\" >> manifest.txt 2>&1\n\
          echo MANIFEST_BEGIN\n\
          cat manifest.txt\n\
          echo MANIFEST_END\n\
@@ -540,11 +551,18 @@ pub fn parse_manifest(output: &str) -> Vec<String> {
         if t == "MANIFEST_BEGIN" { inside = true; continue; }
         if t == "MANIFEST_END" { break; }
         if inside && !t.is_empty() {
+            // Skip magiskboot chatter merged via 2>&1
+            // ("Loading cpio: [ramdisk.cpio]").
+            if t.starts_with("Loading cpio:") { continue; }
             // magiskboot cpio ls may print bare names or
             // "mode size name" rows; keep the last token.
             let name = t.split_whitespace().last().unwrap_or(t)
                 .trim_start_matches("./").to_string();
-            entries.push(name);
+            // Merged top-level + subdir listings repeat the
+            // directory rows; dedupe, keep first-seen order.
+            if !entries.contains(&name) {
+                entries.push(name);
+            }
         }
     }
     entries
@@ -557,14 +575,23 @@ pub fn validate_patch_manifest(
     magisk_config: &str,
     patched_init_size: Option<u64>,
     magiskinit_size: Option<u64>,
+    cpio_status: Option<i32>,
 ) -> Result<(), String> {
     let missing: Vec<&str> = REQUIRED_MANIFEST_ENTRIES.iter()
         .filter(|e| !manifest.iter().any(|m| m == *e))
         .cloned().collect();
     if !missing.is_empty() {
+        // Honest readings (beta.134): beta.133 reported a
+        // validation blind spot as "补丁不完整" while cpio test,
+        // config and init size all proved the patch complete.
+        // Carry those readings so the next failure is diagnosable
+        // from the dialog alone.
         return Err(format!(
-            "补丁 ramdisk 内容校验失败：cpio 清单缺少 {}（清单共 {} 项），补丁不完整，已中止，未启用 Root",
-            missing.join("、"), manifest.len()
+            "补丁 ramdisk 内容校验失败：cpio 清单缺少 {}（清单共 {} 项）；判读：PATCHED_CPIO_STATUS={}，.backup/.magisk 配置{}，init 大小 {:?} / magiskinit 大小 {:?}。已中止，未启用 Root",
+            missing.join("、"), manifest.len(),
+            cpio_status.map(|s| s.to_string()).unwrap_or_else(|| "未知".into()),
+            if magisk_config.contains("KEEPVERITY=true") { "已读到" } else { "未读到" },
+            patched_init_size, magiskinit_size
         ));
     }
     for flag in ["KEEPVERITY=true", "KEEPFORCEENCRYPT=true", "RECOVERYMODE=false"] {
@@ -1104,6 +1131,11 @@ mod tests {
         assert!(b.contains("magiskboot compress=lz4_legacy ramdisk.cpio patched-ramdisk.img"));
         assert!(b.contains("PATCH_OK"));
         assert!(b.contains("magiskboot cpio ramdisk.cpio ls"));
+        // Recursive manifest (beta.134): top-level ls alone is
+        // non-recursive and false-killed complete patches.
+        assert!(b.contains("\"ls overlay.d\""));
+        assert!(b.contains("\"ls overlay.d/sbin\""));
+        assert!(b.contains("\"ls .backup\""));
         assert!(b.contains("MANIFEST_BEGIN"));
         assert!(b.contains("KEEPVERITY=true KEEPFORCEENCRYPT=true RECOVERYMODE=false"));
         let b2 = guest_phase_b_script(None);
@@ -1221,16 +1253,55 @@ mod tests {
 
     #[test]
     fn manifest_and_provenance_validation() {
-        let out = "noise\nMANIFEST_BEGIN\ninit\noverlay.d\noverlay.d/sbin\n\
-                   overlay.d/sbin/magisk.xz\noverlay.d/sbin/stub.xz\n\
-                   overlay.d/sbin/init-ld.xz\n.backup\n.backup/.magisk\nMANIFEST_END\n";
-        let manifest = parse_manifest(out);
-        assert_eq!(manifest.len(), 8);
+        // Real magiskboot 30.6 output (beta.134): top-level `ls`
+        // is non-recursive; nested payload only appears in the
+        // merged subdir listings. Top-level block below is the
+        // user's 2026-12-14 magisk-root.log verbatim; subdir
+        // blocks are from local reproduction with the bundled
+        // Magisk APK (scripts/repro-magisk-manifest.sh).
+        let top = "MANIFEST_BEGIN\nLoading cpio: [ramdisk.cpio]\n\
+            d---------\t0\t0\t0 B\t0:0\t.backup\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tdebug_ramdisk\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tdev\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tfirst_stage_ramdisk\n\
+            -rwxr-x---\t0\t0\t278 KB\t0:0\tinit\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tlib\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tmetadata\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tmnt\n\
+            drwxr-x---\t0\t0\t0 B\t0:0\toverlay.d\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tproc\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tsecond_stage_resources\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tsys\n\
+            drwxr-xr-x\t0\t0\t0 B\t0:0\tsystem\n";
+        let sub = "Loading cpio: [ramdisk.cpio]\n\
+            drwxr-x---\t0\t0\t0 B\t0:0\toverlay.d\n\
+            drwxr-x---\t0\t0\t0 B\t0:0\toverlay.d/sbin\n\
+            Loading cpio: [ramdisk.cpio]\n\
+            drwxr-x---\t0\t0\t0 B\t0:0\toverlay.d/sbin\n\
+            -rw-r--r--\t0\t0\t1.60 KB\t0:0\toverlay.d/sbin/init-ld.xz\n\
+            -rw-r--r--\t0\t0\t168 KB\t0:0\toverlay.d/sbin/magisk.xz\n\
+            -rw-r--r--\t0\t0\t26.3 KB\t0:0\toverlay.d/sbin/stub.xz\n\
+            Loading cpio: [ramdisk.cpio]\n\
+            d---------\t0\t0\t0 B\t0:0\t.backup\n\
+            ----------\t0\t0\t120 B\t0:0\t.backup/.magisk\n\
+            ----------\t0\t0\t99 B\t0:0\t.backup/.rmlist\n\
+            -rwxr-x---\t0\t0\t64 B\t0:0\t.backup/init.xz\n\
+            MANIFEST_END\n";
         let cfg = "KEEPVERITY=true\nKEEPFORCEENCRYPT=true\nRECOVERYMODE=false\n";
-        assert!(validate_patch_manifest(&manifest, cfg, Some(100), Some(100)).is_ok());
-        assert!(validate_patch_manifest(&manifest[..4], cfg, Some(100), Some(100)).is_err());
-        assert!(validate_patch_manifest(&manifest, "KEEPVERITY=false\n", Some(100), Some(100)).is_err());
-        assert!(validate_patch_manifest(&manifest, cfg, Some(99), Some(100)).is_err());
+        // Counter-example (beta.133 false-kill): top-level-only
+        // manifest must fail, and the error must carry readings.
+        let top_only = parse_manifest(&format!("{}MANIFEST_END\n", top));
+        assert_eq!(top_only.len(), 13);
+        let err = validate_patch_manifest(&top_only, cfg, Some(278360), Some(278360), Some(1))
+            .unwrap_err();
+        assert!(err.contains("PATCHED_CPIO_STATUS=1"), "{}", err);
+        assert!(err.contains("278360"), "{}", err);
+        // Merged recursive manifest passes; duplicates deduped.
+        let manifest = parse_manifest(&format!("{}{}", top, sub));
+        assert_eq!(manifest.len(), 13 + 6);
+        assert!(validate_patch_manifest(&manifest, cfg, Some(278360), Some(278360), Some(1)).is_ok());
+        assert!(validate_patch_manifest(&manifest, "KEEPVERITY=false\n", Some(100), Some(100), Some(1)).is_err());
+        assert!(validate_patch_manifest(&manifest, cfg, Some(99), Some(100), Some(1)).is_err());
         let prov = PatchProvenance {
             magisk_version: "30.6".into(), stock_sha256: "aaa".into(),
             patched_sha256: "bbb".into(), patched_size: 42, cpio_status: 1,

@@ -2110,6 +2110,7 @@ fn root_with_magisk_inner(
         &magisk_config,
         parse_size("PATCHED_INIT_SIZE="),
         parse_size("MAGISKINIT_SIZE="),
+        Some(patched_status),
     ) {
         return Err(fail(e));
     }

@@ -59,6 +59,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Magisk manifest repro (Linux)
+        if: runner.os == 'Linux'
+        run: sh scripts/repro-magisk-manifest.sh
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
