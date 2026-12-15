@@ -1787,6 +1787,7 @@ fn env_fix_and_reprobe(
     patched: &PathBuf,
     log_path: &PathBuf,
     launch_proxy: Option<&str>,
+    guest_dir: &str,
 ) -> Result<(u16, magisk_root::RootProbeClass, magisk_root::RootProbes, Option<magisk_root::BootEvidence>), String> {
     let serial = format!("emulator-{}", dev.port);
     magisk_root::log_line(
@@ -1805,7 +1806,6 @@ fn env_fix_and_reprobe(
         ));
     }
     wait_boot_completed_logged(sdk_path, &serial, 120, log_path)?;
-    let guest_dir = "/data/local/tmp/laiyu-magisk-patch";
     let build_cmd = format!(
         "mkdir -p /data/adb/magisk &&          cp {g}/magisk {g}/magiskinit {g}/magiskboot {g}/busybox             {g}/stub.apk {g}/util_functions.sh {g}/boot_patch.sh             /data/adb/magisk/ &&          chmod 755 /data/adb/magisk/magisk /data/adb/magisk/magiskinit             /data/adb/magisk/magiskboot /data/adb/magisk/busybox &&          ls -la /data/adb/magisk",
         g = guest_dir
@@ -1844,15 +1844,16 @@ fn finish_root_after_verified(
     let zygisk_local = host_tmp.join("enable_zygisk.sh");
     let _ = std::fs::write(&zygisk_local, zygisk_script);
     let push_timeout = std::time::Duration::from_secs(120);
+    let zygisk_remote = magisk_root::guest_script_path("laiyu_enable_zygisk", &magisk_root::unique_stamp());
     let zygisk_write = magisk_root::adb_ok(
         sdk_path, &serial,
-        &["push", &zygisk_local.to_string_lossy(), "/data/local/tmp/laiyu_enable_zygisk.sh"],
+        &["push", &zygisk_local.to_string_lossy(), &zygisk_remote],
         push_timeout, log_path, "推送 Zygisk 开启脚本",
     )
     .and_then(|_| {
         magisk_root::adb_ok(
             sdk_path, &serial,
-            &["shell", "su -c 'sh /data/local/tmp/laiyu_enable_zygisk.sh'"],
+            &["shell", &format!("su -c 'sh {}'", zygisk_remote)],
             std::time::Duration::from_secs(30), log_path, "开启 Zygisk",
         )
     });
@@ -1875,15 +1876,16 @@ fn finish_root_after_verified(
             let query = "magisk --sqlite \"SELECT value FROM settings WHERE key='zygisk'\"";
             let q_local = host_tmp.join("query_zygisk.sh");
             let _ = std::fs::write(&q_local, query);
+            let query_remote = magisk_root::guest_script_path("laiyu_query_zygisk", &magisk_root::unique_stamp());
             let zygisk_on = magisk_root::adb_ok(
                 sdk_path, &serial3,
-                &["push", &q_local.to_string_lossy(), "/data/local/tmp/laiyu_query_zygisk.sh"],
+                &["push", &q_local.to_string_lossy(), &query_remote],
                 push_timeout, log_path, "推送 Zygisk 查询脚本",
             )
             .and_then(|_| {
                 magisk_root::adb(
                     sdk_path, &serial3,
-                    &["shell", "su -c 'sh /data/local/tmp/laiyu_query_zygisk.sh'"],
+                    &["shell", &format!("su -c 'sh {}'", query_remote)],
                     std::time::Duration::from_secs(30), log_path,
                 )
             })
@@ -2058,15 +2060,26 @@ fn root_with_magisk_inner(
     magisk_root::log_line(&log_path, &format!("[step] 手机 ABI {}", guest_abi));
 
     // 4. Extract official patch assets on the host, push to guest.
-    let host_tmp = std::env::temp_dir().join(format!("laiyu-magisk-patch-{}", dev.id));
-    let _ = std::fs::remove_dir_all(&host_tmp);
+    let host_tmp = std::env::temp_dir().join(format!(
+        "laiyu-magisk-patch-{}-{}",
+        dev.id,
+        magisk_root::unique_stamp()
+    ));
     let asset_names = match magisk_root::extract_patch_assets(&apk, &guest_abi, &host_tmp) {
         Ok(n) => n,
         Err(e) => return Err(fail(e)),
     };
-    let guest_dir = "/data/local/tmp/laiyu-magisk-patch";
+    // beta.136: unique per-run guest dir. beta.135 aborted here:
+    // the fixed dir held root-owned files from a previous run
+    // and `rm -rf <dir>/*` answered Permission denied (exit 1)
+    // before the gzip patch ever ran.
+    let guest_dir = magisk_root::guest_patch_dir(&magisk_root::unique_stamp());
+    magisk_root::log_line(
+        &log_path,
+        &format!("[step] 手机内补丁目录 {}（每次运行独立，旧目录清理失败不中止）", guest_dir),
+    );
     let push_timeout = std::time::Duration::from_secs(120);
-    let setup_cmd = format!("mkdir -p {} && rm -rf {}/*", guest_dir, guest_dir);
+    let setup_cmd = magisk_root::guest_patch_setup_cmd(&guest_dir);
     if let Err(e) = magisk_root::adb_ok(
         &sdk_path, &serial, &["shell", &setup_cmd],
         std::time::Duration::from_secs(30), &log_path, "准备手机内补丁目录",
@@ -2108,7 +2121,7 @@ fn root_with_magisk_inner(
             std::time::Duration::from_secs(timeout_secs), &log_path,
         )
     };
-    let phase_a = match run_guest_script(&magisk_root::guest_phase_a_script(compression), "phase_a.sh", 180) {
+    let phase_a = match run_guest_script(&magisk_root::guest_phase_a_script(compression, &guest_dir), "phase_a.sh", 180) {
         Ok(o) => o,
         Err(e) => return Err(fail(e)),
     };
@@ -2158,7 +2171,7 @@ fn root_with_magisk_inner(
         &log_path,
         "[step] 在手机内运行 Magisk 官方 boot_patch.sh（fake boot image，无需手动操作）",
     );
-    let phase_b = match run_guest_script(&magisk_root::guest_phase_b_script(), "phase_b.sh", 300) {
+    let phase_b = match run_guest_script(&magisk_root::guest_phase_b_script(&guest_dir), "phase_b.sh", 300) {
         Ok(o) => o,
         Err(e) => return Err(fail(e)),
     };
@@ -2351,7 +2364,7 @@ fn root_with_magisk_inner(
                 let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
                 match env_fix_and_reprobe(
                     &sdk_path, &store, &emu_store, &dev_now, headless,
-                    &patched, &log_path, launch_proxy.as_deref(),
+                    &patched, &log_path, launch_proxy.as_deref(), &guest_dir,
                 ) {
                     Ok((_p2, c2, pr2, ev2)) => {
                         notes.push("已自动执行 EnvFix（adb root 构建 /data/adb/magisk 环境）并冷启动再验证".to_string());
@@ -2607,7 +2620,11 @@ fn resume_magisk_verification(
         return Err(fail(format!("{}\n\n{}", summary, class.summary())));
     }
 
-    let host_tmp = std::env::temp_dir().join(format!("laiyu-magisk-resume-{}", dev.id));
+    let host_tmp = std::env::temp_dir().join(format!(
+        "laiyu-magisk-resume-{}-{}",
+        dev.id,
+        magisk_root::unique_stamp()
+    ));
     let dev_now = store.get(&id).unwrap_or_else(|| dev.clone());
     let notes = match finish_root_after_verified(
         &sdk_path, &store, &emu_store, &dev_now, headless,

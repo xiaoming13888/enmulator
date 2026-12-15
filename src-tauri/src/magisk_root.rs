@@ -63,7 +63,49 @@ pub const PATCHED_RAMDISK_META_NAME: &str = "ramdisk-magisk.meta";
 pub const PATCHED_RAMDISK_FORMAT: &str = "gzip";
 /// Per-device root-flow log file name (path is shown in the UI).
 pub const ROOT_LOG_NAME: &str = "magisk-root.log";
-const GUEST_DIR: &str = "/data/local/tmp/laiyu-magisk-patch";
+/// Legacy fixed guest patch dir (<= beta.135). Kept only as the
+/// best-effort cleanup target: beta.135's real-device run aborted
+/// before patching because this dir held root-owned files from a
+/// previous run (busybox applet symlinks + old patch files) and
+/// the shell user could not `rm -rf` them (Permission denied,
+/// exit 1). Every run now uses a unique timestamped dir.
+pub const GUEST_DIR_LEGACY: &str = "/data/local/tmp/laiyu-magisk-patch";
+
+/// Unique per-run guest patch dir (beta.136). `stamp` is a
+/// host-generated uniqueness token (millis + pid); stale
+/// root-owned files from earlier runs can never block a new run
+/// because nothing is reused or deleted on the critical path.
+pub fn guest_patch_dir(stamp: &str) -> String {
+    format!("{}-{}", GUEST_DIR_LEGACY, stamp)
+}
+
+/// Host-side uniqueness stamp for guest/host temp names.
+pub fn unique_stamp() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{}-{}", millis, std::process::id())
+}
+
+/// Guest setup command for a unique patch dir (beta.136):
+/// best-effort removal of legacy/previous patch dirs FIRST
+/// (failure ignored — root-owned stale files answer Permission
+/// denied and must never abort the run, the beta.135 failure),
+/// then create this run's fresh dir. Exit status is mkdir's.
+pub fn guest_patch_setup_cmd(dir: &str) -> String {
+    format!(
+        "rm -rf {legacy} {legacy}-* 2>/dev/null; mkdir -p {dir}",
+        legacy = GUEST_DIR_LEGACY,
+        dir = dir
+    )
+}
+
+/// Unique per-run guest script path (beta.136): fixed names
+/// pushed over root-owned leftovers can fail the same way.
+pub fn guest_script_path(base: &str, stamp: &str) -> String {
+    format!("/data/local/tmp/{}-{}.sh", base, stamp)
+}
 
 /// The one canonical guidance text. Every surface (identity panel,
 /// IMEI module status, errors) must say the same thing: the phone
@@ -265,7 +307,7 @@ pub fn verify_root_success(
 
 /// Guest phase A: decompress the stock ramdisk copy, report the cpio
 /// patch status and size (host builds the fake-boot header from it).
-pub fn guest_phase_a_script(compression: Option<&str>) -> String {
+pub fn guest_phase_a_script(compression: Option<&str>, dir: &str) -> String {
     let decompress = match compression {
         Some(_) => "./magiskboot decompress stock-ramdisk.img ramdisk.cpio || exit 11",
         None => "cp stock-ramdisk.img ramdisk.cpio || exit 11",
@@ -278,7 +320,7 @@ pub fn guest_phase_a_script(compression: Option<&str>) -> String {
          ./magiskboot cpio ramdisk.cpio test\n\
          echo CPIO_STATUS=$?\n\
          echo RAMDISK_CPIO_SIZE=$(stat -c %s ramdisk.cpio)\n",
-        dir = GUEST_DIR,
+        dir = dir,
         decompress = decompress
     )
 }
@@ -308,7 +350,7 @@ pub fn guest_phase_a_script(compression: Option<&str>) -> String {
 /// machine with a complete patch and `-ramdisk` verifiably
 /// passed. Loopback decompress proves the pulled file is a
 /// readable patched ramdisk before it ever reaches the host.
-pub fn guest_phase_b_script() -> String {
+pub fn guest_phase_b_script(dir: &str) -> String {
     format!(
         "cd {dir} || exit 10\n\
          chmod 755 magiskboot busybox magisk magiskinit 2>/dev/null\n\
@@ -367,7 +409,7 @@ pub fn guest_phase_b_script() -> String {
          echo LOOPBACK_MANIFEST_END\n\
          echo PATCHED_RAMDISK_SIZE=$(stat -c %s patched-ramdisk.img)\n\
          echo PATCH_OK\n",
-        dir = GUEST_DIR
+        dir = dir
     )
 }
 
@@ -1282,10 +1324,10 @@ mod tests {
 
     #[test]
     fn guest_scripts_run_official_boot_patch_on_fake_boot() {
-        let a = guest_phase_a_script(Some("lz4_legacy"));
+        let a = guest_phase_a_script(Some("lz4_legacy"), &guest_patch_dir("123-4"));
         assert!(a.contains("magiskboot decompress stock-ramdisk.img ramdisk.cpio"));
         assert!(a.contains("CPIO_STATUS="));
-        let b = guest_phase_b_script();
+        let b = guest_phase_b_script(&guest_patch_dir("123-4"));
         assert!(b.contains("magiskboot repack fakebootheader.img fakeboot.img"));
         assert!(b.contains("busybox sh boot_patch.sh fakeboot.img"));
         // beta.135: output always gzip, never the stock method
@@ -1311,6 +1353,69 @@ mod tests {
         assert!(b.contains("\"ls .backup\""));
         assert!(b.contains("MANIFEST_BEGIN"));
         assert!(b.contains("KEEPVERITY=true KEEPFORCEENCRYPT=true RECOVERYMODE=false"));
+    }
+
+    #[test]
+    fn guest_patch_dir_is_unique_per_run_beta136() {
+        // beta.135 real-device failure: fixed dir held root-owned
+        // files from a previous run; `mkdir -p <dir> && rm -rf
+        // <dir>/*` answered Permission denied (exit 1) and the run
+        // aborted before the gzip patch ever ran.
+        let d1 = guest_patch_dir("1000-11");
+        let d2 = guest_patch_dir("2000-11");
+        assert_ne!(d1, d2);
+        assert!(d1.starts_with("/data/local/tmp/laiyu-magisk-patch-"));
+        assert_ne!(d1, GUEST_DIR_LEGACY);
+        // Setup: stale-dir cleanup is best-effort and runs BEFORE
+        // mkdir, joined by `;` (never `&&`), so rm Permission
+        // denied cannot abort; exit status is mkdir's.
+        let cmd = guest_patch_setup_cmd(&d1);
+        assert!(cmd.contains("rm -rf /data/local/tmp/laiyu-magisk-patch /data/local/tmp/laiyu-magisk-patch-* 2>/dev/null; mkdir -p "));
+        assert!(cmd.ends_with(&d1));
+        assert!(!cmd.contains("&& rm"));
+        // Phase scripts cd into this run's unique dir.
+        assert!(guest_phase_a_script(Some("lz4_legacy"), &d1)
+            .contains(&format!("cd {} || exit 10", d1)));
+        assert!(guest_phase_b_script(&d1)
+            .contains(&format!("cd {} || exit 10", d1)));
+        // Zygisk helper scripts also get unique guest names.
+        assert_ne!(
+            guest_script_path("laiyu_enable_zygisk", "1000-11"),
+            guest_script_path("laiyu_enable_zygisk", "2000-11")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_cmd_survives_undeletable_stale_dir_beta136() {
+        // Real fixture: legacy dir with a file inside a read-only
+        // (0555) directory — rm cannot delete it (Permission
+        // denied, same shape as root-owned leftovers for the
+        // shell user). The setup command must still exit 0 and
+        // create the fresh unique dir.
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "laiyu-beta136-fixture-{}",
+            unique_stamp()
+        ));
+        let legacy = base.join("laiyu-magisk-patch");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("busybox"), b"x").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let fresh = base.join("laiyu-magisk-patch-999-1");
+        let cmd = format!(
+            "rm -rf {l} {l}-* 2>/dev/null; mkdir -p {f}",
+            l = legacy.display(),
+            f = fresh.display()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "setup must not abort: {:?}", out);
+        assert!(fresh.is_dir());
+        let _ = std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
