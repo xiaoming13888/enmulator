@@ -325,6 +325,22 @@ pub fn guest_phase_a_script(compression: Option<&str>, dir: &str) -> String {
     )
 }
 
+
+/// Guest phase A variant (beta.137): ramdisk.cpio was merged
+/// on the host from concatenated archives and pushed directly;
+/// only report status + size.
+pub fn guest_phase_a_merged_script(dir: &str) -> String {
+    format!(
+        "cd {dir} || exit 10\n\
+         chmod 755 magiskboot busybox magisk magiskinit 2>/dev/null\n\
+         test -f ramdisk.cpio || exit 11\n\
+         ./magiskboot cpio ramdisk.cpio test\n\
+         echo CPIO_STATUS=$?\n\
+         echo RAMDISK_CPIO_SIZE=$(stat -c %s ramdisk.cpio)\n",
+        dir = dir
+    )
+}
+
 /// Guest phase B: wrap the cpio in a fake boot image and run
 /// Magisk's official boot_patch.sh headlessly, align the
 /// `.backup/.magisk` config to the official avd_patch 3 lines,
@@ -384,6 +400,7 @@ pub fn guest_phase_b_script(dir: &str) -> String {
          ./magiskboot cpio ramdisk.cpio \"ls overlay.d\" >> manifest.txt 2>&1\n\
          ./magiskboot cpio ramdisk.cpio \"ls overlay.d/sbin\" >> manifest.txt 2>&1\n\
          ./magiskboot cpio ramdisk.cpio \"ls .backup\" >> manifest.txt 2>&1\n\
+         ./magiskboot cpio ramdisk.cpio \"ls first_stage_ramdisk\" >> manifest.txt 2>&1\n\
          echo MANIFEST_BEGIN\n\
          cat manifest.txt\n\
          echo MANIFEST_END\n\
@@ -404,6 +421,7 @@ pub fn guest_phase_b_script(dir: &str) -> String {
          ./magiskboot cpio loopback.cpio \"ls overlay.d\" >> loopback-manifest.txt 2>&1\n\
          ./magiskboot cpio loopback.cpio \"ls overlay.d/sbin\" >> loopback-manifest.txt 2>&1\n\
          ./magiskboot cpio loopback.cpio \"ls .backup\" >> loopback-manifest.txt 2>&1\n\
+         ./magiskboot cpio loopback.cpio \"ls first_stage_ramdisk\" >> loopback-manifest.txt 2>&1\n\
          echo LOOPBACK_MANIFEST_BEGIN\n\
          cat loopback-manifest.txt\n\
          echo LOOPBACK_MANIFEST_END\n\
@@ -823,6 +841,12 @@ pub struct BootEvidence {
     pub build_type: String,
     /// `getprop ro.crypto.state`.
     pub crypto_state: String,
+    /// beta.137 deeper evidence.
+    pub debuggable: String,
+    pub block_by_name: String,
+    pub mount_data: String,
+    pub logcat_init: String,
+    pub getenforce: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -854,12 +878,14 @@ impl BootEvidence {
             BootEvidenceVerdict::RamdiskBypassed
         }
     }
-    /// EnvFix (adb root environment build) is only meaningful
-    /// when magiskinit actually ran and the image allows
-    /// adb root (google_apis userdebug; Play Store refuses).
+    /// EnvFix (adb root environment build) is meaningful when
+    /// magiskinit actually ran. beta.136 evidence: the user's
+    /// google_apis image reports ro.build.type=user (not
+    /// userdebug), so the old userdebug gate silently skipped
+    /// EnvFix; whether adb root works is decided by trying it
+    /// (Play Store images refuse, google_apis allows).
     pub fn envfix_applicable(&self) -> bool {
         self.verdict() == BootEvidenceVerdict::MagiskinitAbandoned
-            && self.build_type.trim() == "userdebug"
     }
     /// One verdict line for the summary block / dialog.
     pub fn summary_line(&self) -> String {
@@ -872,11 +898,13 @@ impl BootEvidence {
                 "补丁 ramdisk 已被采用（根目录有 overlay.d/.backup）但 logcat 无 Magisk 痕迹，接管失败原因未明",
         };
         format!(
-            "开机证据判读：{}；AVD={}，ro.build.type={}，ro.crypto.state={}（完整探针输出见 magisk-root.log）",
+            "开机证据判读：{}；AVD={}，ro.build.type={}，ro.debuggable={}，ro.crypto.state={}，getenforce={}（完整探针输出见 magisk-root.log）",
             verdict,
             self.avd_name.trim(),
             self.build_type.trim(),
-            self.crypto_state.trim()
+            self.debuggable.trim(),
+            self.crypto_state.trim(),
+            self.getenforce.trim()
         )
     }
 }
@@ -1152,6 +1180,8 @@ pub fn extract_patch_assets(apk: &Path, guest_abi: &str, dir: &Path) -> Result<V
     let entries: Vec<(String, &str)> = vec![
         ("assets/boot_patch.sh".into(), "boot_patch.sh"),
         ("assets/util_functions.sh".into(), "util_functions.sh"),
+        ("assets/addon.d.sh".into(), "addon.d.sh"),
+        ("assets/app_functions.sh".into(), "app_functions.sh"),
         ("assets/stub.apk".into(), "stub.apk"),
         (format!("{}/libmagisk.so", lib), "magisk"),
         (format!("{}/libmagiskinit.so", lib), "magiskinit"),
@@ -1238,6 +1268,206 @@ pub fn shared_image_warning(stock: &StockRamdisk) -> Option<String> {
             stock.shared.display()
         )
     })
+}
+
+
+// ── beta.137: concatenated cpio archives + env pre-seed ──
+//
+// Android 11+ emulator ramdisk.img often concatenates TWO cpio
+// archives (generic + vendor) inside one compressed stream; the
+// kernel unpacks them sequentially, later entries winning.
+// Magisk's boot_patch.sh assumes the cpio it is fed is the whole
+// logical ramdisk. beta.136 evidence: PATCH_OK, cold start,
+// logcat only `magiskinit: First Stage Init`, no second stage,
+// /debug_ramdisk empty — magiskinit's fragile SwitchRoot hijack
+// silently failed (its steps are log-only on error), consistent
+// with the vendor archive (first_stage_ramdisk/fstab.ranchu
+// etc.) being truncated at the first TRAILER!!! by the
+// decompress/fake-boot path. avdroot (MIT) and rootAVD both
+// merge the archives before patching; this is an independent
+// implementation of that idea on the host.
+
+/// Decode an LZ4 legacy stream (magic 02 21 4c 18, then
+/// u32le block-size + block pairs; concatenated streams repeat
+/// the magic). Blocks are raw LZ4 block format.
+pub fn lz4_legacy_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 4 || &data[pos..pos + 4] != [0x02, 0x21, 0x4c, 0x18] {
+            // Tolerate zero padding between concatenated streams.
+            if data[pos..].iter().all(|&b| b == 0) { break; }
+            return Err(format!("lz4_legacy: bad magic at {}", pos));
+        }
+        pos += 4;
+        loop {
+            if pos >= data.len() { break; }
+            if pos + 4 > data.len() { return Err("lz4_legacy: truncated block size".into()); }
+            let size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if size == 0 { break; }
+            if pos + size > data.len() { return Err("lz4_legacy: truncated block".into()); }
+            lz4_block_decompress(&data[pos..pos + size], &mut out)?;
+            pos += size;
+            // Next concatenated stream?
+            if pos + 4 <= data.len() && &data[pos..pos + 4] == [0x02, 0x21, 0x4c, 0x18] { break; }
+        }
+    }
+    if out.is_empty() { return Err("lz4_legacy: empty output".into()); }
+    Ok(out)
+}
+
+fn lz4_block_decompress(block: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < block.len() {
+        let token = block[i]; i += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if i >= block.len() { return Err("lz4: truncated literal length".into()); }
+                let b = block[i]; i += 1; lit_len += b as usize;
+                if b != 255 { break; }
+            }
+        }
+        if i + lit_len > block.len() { return Err("lz4: truncated literals".into()); }
+        out.extend_from_slice(&block[i..i + lit_len]);
+        i += lit_len;
+        if i >= block.len() { break; }
+        if i + 2 > block.len() { return Err("lz4: truncated offset".into()); }
+        let offset = u16::from_le_bytes(block[i..i + 2].try_into().unwrap()) as usize;
+        i += 2;
+        if offset == 0 || offset > out.len() { return Err("lz4: bad offset".into()); }
+        let mut match_len = (token & 0x0f) as usize;
+        if match_len == 15 {
+            loop {
+                if i >= block.len() { return Err("lz4: truncated match length".into()); }
+                let b = block[i]; i += 1; match_len += b as usize;
+                if b != 255 { break; }
+            }
+        }
+        match_len += 4;
+        let start = out.len() - offset;
+        for k in 0..match_len {
+            let b = out[start + k];
+            out.push(b);
+        }
+    }
+    Ok(())
+}
+
+pub struct MergedCpio {
+    pub bytes: Vec<u8>,
+    pub archives: usize,
+    pub entries: usize,
+    pub has_fstab_ranchu: bool,
+}
+
+/// Merge concatenated newc cpio archives into one: drop every
+/// TRAILER!!! entry, later entries win on name collisions
+/// (kernel sequential-unpack semantics), append one trailer.
+pub fn merge_cpio_archives(data: &[u8]) -> Result<MergedCpio, String> {
+    let hex = |b: &[u8]| -> Result<usize, String> {
+        std::str::from_utf8(b).ok()
+            .and_then(|s| usize::from_str_radix(s, 16).ok())
+            .ok_or_else(|| "cpio: bad hex field".to_string())
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut by_name: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    let mut archives = 0usize;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        // Skip zero padding between archives.
+        while pos < data.len() && data[pos] == 0 { pos += 1; }
+        if pos >= data.len() { break; }
+        if pos + 110 > data.len() { return Err(format!("cpio: truncated header at {}", pos)); }
+        let hdr = &data[pos..pos + 110];
+        if &hdr[0..6] != b"070701" && &hdr[0..6] != b"070702" {
+            return Err(format!("cpio: bad magic at {}", pos));
+        }
+        let filesize = hex(&hdr[54..62])?;
+        let namesize = hex(&hdr[94..102])?;
+        if namesize == 0 { return Err("cpio: zero namesize".into()); }
+        let name_start = pos + 110;
+        let name_end = name_start + namesize - 1;
+        if name_end > data.len() { return Err("cpio: truncated name".into()); }
+        let name = String::from_utf8_lossy(&data[name_start..name_end]).to_string();
+        let data_start = (name_start + namesize + 3) & !3;
+        let data_end = data_start + filesize;
+        if data_end > data.len() { return Err("cpio: truncated data".into()); }
+        let next = (data_end + 3) & !3;
+        if name == "TRAILER!!!" {
+            archives += 1;
+        } else {
+            if !by_name.contains_key(&name) { order.push(name.clone()); }
+            by_name.insert(name, (pos, next.min(data.len())));
+        }
+        pos = next;
+    }
+    if archives == 0 { return Err("cpio: no TRAILER!!! found".into()); }
+    if order.is_empty() { return Err("cpio: no entries".into()); }
+    let mut out = Vec::new();
+    for name in &order {
+        let (a, b) = by_name[name];
+        out.extend_from_slice(&data[a..b]);
+        while out.len() % 4 != 0 { out.push(0); }
+    }
+    // Final trailer (newc, namesize 11 incl NUL).
+    let mut trailer = Vec::new();
+    trailer.extend_from_slice(b"070701");
+    for (i, v) in [0u32, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 11, 0].iter().enumerate() {
+        let _ = i;
+        trailer.extend_from_slice(format!("{:08x}", v).as_bytes());
+    }
+    trailer.extend_from_slice(b"TRAILER!!!\0");
+    while trailer.len() % 4 != 0 { trailer.push(0); }
+    out.extend_from_slice(&trailer);
+    while out.len() % 512 != 0 { out.push(0); }
+    Ok(MergedCpio {
+        has_fstab_ranchu: order.iter().any(|n| n.ends_with("fstab.ranchu")),
+        entries: order.len(),
+        archives,
+        bytes: out,
+    })
+}
+
+/// Host-side stock ramdisk preparation: decompress (lz4_legacy /
+/// gzip / raw) and merge concatenated cpio archives. Returns
+/// None for formats handled by the guest fallback (xz).
+pub fn prepare_stock_cpio(bytes: &[u8], compression: Option<&str>) -> Option<Result<MergedCpio, String>> {
+    use std::io::Read;
+    let raw: Result<Vec<u8>, String> = match compression {
+        Some("lz4_legacy") => lz4_legacy_decompress(bytes),
+        Some("gzip") => {
+            let mut v = Vec::new();
+            flate2::read::MultiGzDecoder::new(bytes)
+                .read_to_end(&mut v)
+                .map(|_| v)
+                .map_err(|e| format!("gzip 解压失败：{}", e))
+        }
+        None => Ok(bytes.to_vec()),
+        Some(_) => return None,
+    };
+    Some(raw.and_then(|r| merge_cpio_archives(&r)))
+}
+
+/// Guest command building the complete /data/adb/magisk
+/// environment from this run's patch assets (beta.137: run
+/// BEFORE the cold start with the patched ramdisk — magiskd
+/// decides env completeness once at startup; also reused by
+/// EnvFix after a core-absent cold start).
+pub fn env_build_cmd(guest_dir: &str) -> String {
+    format!(
+        "mkdir -p /data/adb/magisk && \
+         cp {g}/magisk {g}/magiskinit {g}/magiskboot {g}/busybox \
+            {g}/stub.apk {g}/util_functions.sh {g}/boot_patch.sh \
+            {g}/addon.d.sh {g}/app_functions.sh \
+            /data/adb/magisk/ && \
+         chmod 755 /data/adb/magisk/magisk /data/adb/magisk/magiskinit \
+            /data/adb/magisk/magiskboot /data/adb/magisk/busybox \
+            /data/adb/magisk/*.sh && \
+         ls -la /data/adb/magisk",
+        g = guest_dir
+    )
 }
 
 #[cfg(test)]
@@ -1652,9 +1882,10 @@ mod tests {
         };
         assert_eq!(abandoned.verdict(), BootEvidenceVerdict::MagiskinitAbandoned);
         assert!(abandoned.envfix_applicable());
-        // Abandoned but production build (Play Store): no EnvFix.
+        // beta.137: user build (user's google_apis image) still
+        // EnvFix-applicable; adb root refusal decides at runtime.
         let prod = BootEvidence { build_type: "user".into(), ..abandoned.clone() };
-        assert!(!prod.envfix_applicable());
+        assert!(prod.envfix_applicable());
         // Adopted but silent: overlay.d present, no logcat.
         let adopted = BootEvidence {
             debug_ramdisk_ls: "drwxr-x--- 1 root root 0 overlay.d".into(),
@@ -1688,5 +1919,78 @@ mod tests {
         assert!(err.contains("gzip"), "{}", err);
         assert!(err.contains("重新打补丁"), "{}", err);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cpio_entry(name: &str, mode: u32, data: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"070701");
+        for val in [1u32, mode, 0, 0, 1, 0, data.len() as u32, 0, 0, 0, 0, (name.len() + 1) as u32, 0] {
+            v.extend_from_slice(format!("{:08x}", val).as_bytes());
+        }
+        v.extend_from_slice(name.as_bytes());
+        v.push(0);
+        while v.len() % 4 != 0 { v.push(0); }
+        v.extend_from_slice(data);
+        while v.len() % 4 != 0 { v.push(0); }
+        v
+    }
+    fn cpio_trailer() -> Vec<u8> {
+        let mut v = cpio_entry("TRAILER!!!", 0, &[]);
+        while v.len() % 512 != 0 { v.push(0); }
+        v
+    }
+
+    #[test]
+    fn merge_concatenated_cpio_archives() {
+        // beta.136 fixture shape: generic archive (init) +
+        // vendor archive (first_stage_ramdisk/fstab.ranchu),
+        // later archive wins on collision.
+        let mut img = Vec::new();
+        img.extend(cpio_entry("init", 0o100750, b"stock-init"));
+        img.extend(cpio_entry("first_stage_ramdisk", 0o40755, &[]));
+        img.extend(cpio_trailer());
+        img.extend(cpio_entry("first_stage_ramdisk/fstab.ranchu", 0o100644, b"fstab"));
+        img.extend(cpio_entry("init", 0o100750, b"vendor-init"));
+        img.extend(cpio_trailer());
+        let m = merge_cpio_archives(&img).unwrap();
+        assert_eq!(m.archives, 2);
+        assert_eq!(m.entries, 3);
+        assert!(m.has_fstab_ranchu);
+        let text = String::from_utf8_lossy(&m.bytes);
+        assert_eq!(text.matches("TRAILER!!!").count(), 1);
+        assert!(text.contains("fstab.ranchu"));
+        assert!(text.contains("vendor-init"));
+        assert!(!text.contains("stock-init"));
+    }
+
+    #[test]
+    fn lz4_legacy_literal_block() {
+        // One literal-only block: token 0x50, 5 literals.
+        let mut img = vec![0x02, 0x21, 0x4c, 0x18];
+        img.extend_from_slice(&6u32.to_le_bytes());
+        img.push(0x50);
+        img.extend_from_slice(b"hello");
+        assert_eq!(lz4_legacy_decompress(&img).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn envfix_applicable_on_user_build() {
+        // beta.136: google_apis image reported build type user;
+        // the old userdebug gate skipped EnvFix entirely.
+        let ev = BootEvidence {
+            logcat_magisk: "W magiskinit: First Stage Init".into(),
+            build_type: "user".into(),
+            ..Default::default()
+        };
+        assert!(ev.envfix_applicable());
+    }
+
+    #[test]
+    fn env_build_cmd_complete() {
+        let cmd = env_build_cmd("/data/local/tmp/x");
+        for f in ["magisk", "magiskinit", "magiskboot", "busybox", "stub.apk",
+                  "util_functions.sh", "boot_patch.sh", "addon.d.sh", "app_functions.sh"] {
+            assert!(cmd.contains(f), "missing {}", f);
+        }
     }
 }

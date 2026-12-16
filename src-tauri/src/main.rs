@@ -1703,6 +1703,11 @@ fn collect_boot_evidence(
         logcat_magisk: run("logcat -d | grep -iE 'magisk|init-ld' | head -n 50"),
         build_type: run("getprop ro.build.type"),
         crypto_state: run("getprop ro.crypto.state"),
+        debuggable: run("getprop ro.debuggable"),
+        block_by_name: run("ls -la /dev/block/by-name 2>&1 | head -n 40"),
+        mount_data: run("mount | grep -E ' /data | /metadata |debug_ramdisk|magisk'"),
+        logcat_init: run("logcat -d | grep -iE 'magisk|init-ld|init first stage|init second stage|avc: denied' | head -n 100"),
+        getenforce: run("getenforce"),
     };
     magisk_root::log_line(log_path, &format!("[开机证据] {}", evidence.summary_line()));
     evidence
@@ -1768,6 +1773,61 @@ fn cold_start_with_ramdisk(
     Ok((port, class, probes, evidence))
 }
 
+
+/// beta.137: pre-seed /data/adb/magisk BEFORE the cold start
+/// with the patched ramdisk. magiskd decides environment
+/// completeness once at startup; files arriving after that boot
+/// are only noticed by the next one, and beta.136's core never
+/// came up at all with an unseeded env. Best-effort: images
+/// refusing adb root (Play Store) log and continue — the
+/// post-cold-start EnvFix remains as fallback.
+fn preseed_magisk_env(
+    sdk_path: &PathBuf,
+    serial: &str,
+    guest_dir: &str,
+    log_path: &PathBuf,
+) -> bool {
+    magisk_root::log_line(
+        log_path,
+        "[step] 冷启动前预置 /data/adb/magisk 环境（adb root；镜像拒绝时跳过，冷启动后 EnvFix 兜底）",
+    );
+    let root_out = match magisk_root::adb(
+        sdk_path, serial, &["root"],
+        std::time::Duration::from_secs(30), log_path,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            magisk_root::log_line(log_path, &format!("[警告] 预置环境 adb root 失败：{}", e));
+            return false;
+        }
+    };
+    let root_text = format!("{}{}", root_out.stdout, root_out.stderr);
+    if root_text.contains("cannot run as root") || root_text.contains("production builds") {
+        magisk_root::log_line(
+            log_path,
+            &format!("[警告] 此镜像拒绝 adb root（{}），跳过环境预置", root_text.trim()),
+        );
+        return false;
+    }
+    if let Err(e) = wait_boot_completed_logged(sdk_path, serial, 120, log_path) {
+        magisk_root::log_line(log_path, &format!("[警告] 预置环境等待开机失败：{}", e));
+        return false;
+    }
+    match magisk_root::adb_ok(
+        sdk_path, serial, &["shell", &magisk_root::env_build_cmd(guest_dir)],
+        std::time::Duration::from_secs(60), log_path, "预置 /data/adb/magisk 环境",
+    ) {
+        Ok(_) => {
+            magisk_root::log_line(log_path, "[step] /data/adb/magisk 环境已预置");
+            true
+        }
+        Err(e) => {
+            magisk_root::log_line(log_path, &format!("[警告] 预置环境失败：{}", e));
+            false
+        }
+    }
+}
+
 /// EnvFix fallback (beta.135, rootAVD EnvFixTask equivalent,
 /// independently implemented): magiskinit ran but abandoned
 /// takeover because the Magisk environment under /data/adb was
@@ -1806,10 +1866,7 @@ fn env_fix_and_reprobe(
         ));
     }
     wait_boot_completed_logged(sdk_path, &serial, 120, log_path)?;
-    let build_cmd = format!(
-        "mkdir -p /data/adb/magisk &&          cp {g}/magisk {g}/magiskinit {g}/magiskboot {g}/busybox             {g}/stub.apk {g}/util_functions.sh {g}/boot_patch.sh             /data/adb/magisk/ &&          chmod 755 /data/adb/magisk/magisk /data/adb/magisk/magiskinit             /data/adb/magisk/magiskboot /data/adb/magisk/busybox &&          ls -la /data/adb/magisk",
-        g = guest_dir
-    );
+    let build_cmd = magisk_root::env_build_cmd(guest_dir);
     magisk_root::adb_ok(
         sdk_path, &serial, &["shell", &build_cmd],
         std::time::Duration::from_secs(60), log_path, "EnvFix 构建 /data/adb/magisk",
@@ -2097,9 +2154,46 @@ fn root_with_magisk_inner(
             return Err(fail(e));
         }
     }
+    // beta.137: merge concatenated cpio archives on the host
+    // (generic + vendor) before patching; boot_patch.sh fed a
+    // truncated first archive loses first_stage_ramdisk/fstab
+    // and magiskinit silently abandons takeover (beta.136).
+    let merged_cpio: Option<PathBuf> = match std::fs::read(&stock.source)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| match magisk_root::prepare_stock_cpio(&bytes, compression) {
+            Some(r) => r.map(Some),
+            None => Ok(None),
+        }) {
+        Ok(Some(m)) => {
+            magisk_root::log_line(&log_path, &format!(
+                "[step] 原版 ramdisk 归档审计：{} 段 cpio 归档合并为一段，{} 个条目，fstab.ranchu {}",
+                m.archives, m.entries, if m.has_fstab_ranchu { "在" } else { "不在" }
+            ));
+            let local = host_tmp.join("stock-merged.cpio");
+            match std::fs::write(&local, &m.bytes) {
+                Ok(()) => Some(local),
+                Err(e) => {
+                    magisk_root::log_line(&log_path, &format!("[警告] 写合并 cpio 失败（{}），回退旧路径", e));
+                    None
+                }
+            }
+        }
+        Ok(None) => {
+            magisk_root::log_line(&log_path, "[step] 原版 ramdisk 格式走手机内解压路径（host 不合并）");
+            None
+        }
+        Err(e) => {
+            magisk_root::log_line(&log_path, &format!("[警告] host 合并 cpio 失败（{}），回退旧路径", e));
+            None
+        }
+    };
+    let (stock_local, stock_remote) = match &merged_cpio {
+        Some(local) => (local.clone(), format!("{}/ramdisk.cpio", guest_dir)),
+        None => (stock.source.clone(), format!("{}/stock-ramdisk.img", guest_dir)),
+    };
     if let Err(e) = magisk_root::adb_ok(
         &sdk_path, &serial,
-        &["push", &stock.source.to_string_lossy(), &format!("{}/stock-ramdisk.img", guest_dir)],
+        &["push", &stock_local.to_string_lossy(), &stock_remote],
         push_timeout, &log_path, "推送原版 ramdisk 副本",
     ) {
         return Err(fail(e));
@@ -2121,7 +2215,12 @@ fn root_with_magisk_inner(
             std::time::Duration::from_secs(timeout_secs), &log_path,
         )
     };
-    let phase_a = match run_guest_script(&magisk_root::guest_phase_a_script(compression, &guest_dir), "phase_a.sh", 180) {
+    let phase_a_script = if merged_cpio.is_some() {
+        magisk_root::guest_phase_a_merged_script(&guest_dir)
+    } else {
+        magisk_root::guest_phase_a_script(compression, &guest_dir)
+    };
+    let phase_a = match run_guest_script(&phase_a_script, "phase_a.sh", 180) {
         Ok(o) => o,
         Err(e) => return Err(fail(e)),
     };
@@ -2339,6 +2438,9 @@ fn root_with_magisk_inner(
         )),
         Err(e) => notes.push(format!("Magisk App 30.6 安装失败（{}），可稍后点「安装 Magisk 应用」补装", e)),
     }
+
+    // 8b. beta.137: pre-seed Magisk env before cold start.
+    let _ = preseed_magisk_env(&sdk_path, &serial, &guest_dir, &log_path);
 
     // 9. Cold start with -ramdisk + probe classification.
     let patched_size = std::fs::metadata(&patched).map(|m| m.len()).ok();

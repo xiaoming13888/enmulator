@@ -28,6 +28,8 @@ dunce = "1"
 rand = "0.8"
 # Read the bundled Magisk APK to extract its official patch assets
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Decompress gzip stock ramdisks on the host to merge concatenated cpio archives (beta.137)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [features]
 default = ["custom-protocol"]
