@@ -77,6 +77,11 @@ echo "config before align:"; cat config.orig
 ./busybox grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)=' config.orig > config3
 test -s config3
 ./magiskboot cpio ramdisk.cpio "add 000 .backup/.magisk config3" >/dev/null 2>&1
+# beta.138: empty sdcard file triggers magiskinit hexpatch
+# fallback (Android 15 google_apis system root has no /sdcard
+# symlink, SwitchRoot hijack silently failed in beta.137).
+: > sdcard.empty
+./magiskboot cpio ramdisk.cpio "add 0644 sdcard sdcard.empty" >/dev/null 2>&1
 ./magiskboot cpio ramdisk.cpio "extract .backup/.magisk config.aligned" >/dev/null 2>&1
 chmod 644 config.aligned
 echo "config after align:"; cat config.aligned
@@ -96,7 +101,7 @@ echo "PATCHED_CPIO_STATUS=$status"
 ./magiskboot cpio ramdisk.cpio "ls .backup" >> manifest.txt 2>&1
 
 REQUIRED="init overlay.d overlay.d/sbin overlay.d/sbin/magisk.xz
-overlay.d/sbin/stub.xz overlay.d/sbin/init-ld.xz .backup .backup/.magisk"
+overlay.d/sbin/stub.xz overlay.d/sbin/init-ld.xz .backup .backup/.magisk sdcard"
 fail=0
 for entry in $REQUIRED; do
   if ! grep -q "	$entry\$" manifest.txt; then

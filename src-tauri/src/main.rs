@@ -1700,7 +1700,7 @@ fn collect_boot_evidence(
         root_ls: run("ls -la /"),
         debug_ramdisk_ls: run("ls -la /debug_ramdisk"),
         sbin_ls: run("ls -la /sbin"),
-        logcat_magisk: run("logcat -d | grep -iE 'magisk|init-ld' | head -n 50"),
+        logcat_magisk: run("logcat -d | grep -iE 'magisk|init-ld|second stage' | head -n 100"),
         build_type: run("getprop ro.build.type"),
         crypto_state: run("getprop ro.crypto.state"),
         debuggable: run("getprop ro.debuggable"),
@@ -1708,6 +1708,8 @@ fn collect_boot_evidence(
         mount_data: run("mount | grep -E ' /data | /metadata |debug_ramdisk|magisk'"),
         logcat_init: run("logcat -d | grep -iE 'magisk|init-ld|init first stage|init second stage|avc: denied' | head -n 100"),
         getenforce: run("getenforce"),
+        sdcard_ls: run("ls -la /sdcard"),
+        proc_mounts_magisk: run("grep -E 'magisk|debug_ramdisk' /proc/mounts"),
     };
     magisk_root::log_line(log_path, &format!("[开机证据] {}", evidence.summary_line()));
     evidence
@@ -2423,7 +2425,14 @@ fn root_with_magisk_inner(
     );
 
     // 8. Install the matching Magisk App 30.6 (core/app same
-    //    version; no in-app update dance).
+    //    version; no in-app update dance). beta.138: uninstall
+    //    first — beta.137 evidence showed a corrupted base.apk
+    //    (EOCD not found) that install -r could not repair.
+    let _ = magisk_root::adb(
+        &sdk_path, &serial,
+        &["shell", "pm", "uninstall", "com.topjohnwu.magisk"],
+        std::time::Duration::from_secs(60), &log_path,
+    );
     match magisk_root::adb(
         &sdk_path, &serial,
         &["install", "-r", &apk.to_string_lossy()],
@@ -2897,6 +2906,12 @@ fn install_magisk_apk(
     magisk_root::verify_magisk_asset(&apk)?;
     let serial = format!("emulator-{}", dev.port);
     let log_path = store.devices_dir.join(&dev.id).join(magisk_root::ROOT_LOG_NAME);
+    // beta.138: clear a corrupted existing package first.
+    let _ = magisk_root::adb(
+        &sdk_path, &serial,
+        &["shell", "pm", "uninstall", "com.topjohnwu.magisk"],
+        std::time::Duration::from_secs(60), &log_path,
+    );
     let out = magisk_root::adb(
         &sdk_path,
         &serial,

@@ -355,6 +355,15 @@ pub fn guest_phase_a_merged_script(dir: &str) -> String {
 /// merges `ls` + `ls overlay.d` + `ls overlay.d/sbin` +
 /// `ls .backup`; subdir listings carry full path prefixes.
 ///
+/// beta.138: add an empty top-level `sdcard` file. beta.137
+/// evidence: patch correct, magiskinit first stage ran, but the
+/// SwitchRoot hijack silently failed because the Android 15
+/// google_apis system root has no /sdcard symlink for the mount
+/// move to land on; second stage was never hijacked. Magisk
+/// init.rs first_stage() checks /sdcard existence and falls back
+/// to hexpatch_init_for_second_stage(true) (/system/bin/init ->
+/// /data/magiskinit), which does not need the symlink.
+///
 /// beta.135: boot_patch.sh writes 6 config lines (KEEPVERITY /
 /// KEEPFORCEENCRYPT / RECOVERYMODE / VENDORBOOT / PREINITDEVICE /
 /// SHA1); official avd_patch writes only KEEPVERITY /
@@ -394,6 +403,9 @@ pub fn guest_phase_b_script(dir: &str) -> String {
          ./busybox grep -E '^(KEEPVERITY|KEEPFORCEENCRYPT|PREINITDEVICE)=' config.orig > config3 || exit 17\n\
          test -s config3 || exit 17\n\
          ./magiskboot cpio ramdisk.cpio \"add 000 .backup/.magisk config3\" || exit 17\n\
+         : > sdcard.empty\n\
+         ./magiskboot cpio ramdisk.cpio \"add 0644 sdcard sdcard.empty\" || exit 19\n\
+         echo SDCARD_TRIGGER_ADDED=1\n\
          ./magiskboot cpio ramdisk.cpio test\n\
          echo PATCHED_CPIO_STATUS=$?\n\
          ./magiskboot cpio ramdisk.cpio ls > manifest.txt 2>&1\n\
@@ -632,6 +644,10 @@ pub const REQUIRED_MANIFEST_ENTRIES: &[&str] = &[
     "overlay.d/sbin/init-ld.xz",
     ".backup",
     ".backup/.magisk",
+    // beta.138 hexpatch-fallback trigger (see guest_phase_b_script).
+    // Old beta.137 patches lack it, so validate_reusable_patch
+    // rejects them and the resume path re-patches automatically.
+    "sdcard",
 ];
 
 /// Parse the MANIFEST_BEGIN..END block out of guest phase B output.
@@ -847,6 +863,11 @@ pub struct BootEvidence {
     pub mount_data: String,
     pub logcat_init: String,
     pub getenforce: String,
+    /// beta.138: `ls -la /sdcard` (system-root symlink whose
+    /// absence broke the SwitchRoot hijack) and
+    /// `grep -E 'magisk|debug_ramdisk' /proc/mounts`.
+    pub sdcard_ls: String,
+    pub proc_mounts_magisk: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -897,9 +918,16 @@ impl BootEvidence {
             BootEvidenceVerdict::RamdiskAdoptedInconclusive =>
                 "补丁 ramdisk 已被采用（根目录有 overlay.d/.backup）但 logcat 无 Magisk 痕迹，接管失败原因未明",
         };
+        let second_stage = if self.logcat_magisk.to_ascii_lowercase().contains("second stage")
+            || self.logcat_init.to_ascii_lowercase().contains("second stage") {
+            "已进入第二阶段"
+        } else {
+            "未进入第二阶段"
+        };
         format!(
-            "开机证据判读：{}；AVD={}，ro.build.type={}，ro.debuggable={}，ro.crypto.state={}，getenforce={}（完整探针输出见 magisk-root.log）",
+            "开机证据判读：{}（{}）；AVD={}，ro.build.type={}，ro.debuggable={}，ro.crypto.state={}，getenforce={}（完整探针输出见 magisk-root.log）",
             verdict,
+            second_stage,
             self.avd_name.trim(),
             self.build_type.trim(),
             self.debuggable.trim(),
@@ -1451,15 +1479,18 @@ pub fn prepare_stock_cpio(bytes: &[u8], compression: Option<&str>) -> Option<Res
 }
 
 /// Guest command building the complete /data/adb/magisk
-/// environment from this run's patch assets (beta.137: run
+/// environment from this run's patch assets (beta.138: stub.apk
+/// no longer pre-seeded and any old copy removed — beta.137
+/// evidence showed the Magisk App base.apk corrupted (EOCD not
+/// found), stub/full-package conflict; beta.137: run
 /// BEFORE the cold start with the patched ramdisk — magiskd
 /// decides env completeness once at startup; also reused by
 /// EnvFix after a core-absent cold start).
 pub fn env_build_cmd(guest_dir: &str) -> String {
     format!(
-        "mkdir -p /data/adb/magisk && \
+        "mkdir -p /data/adb/magisk && rm -f /data/adb/magisk/stub.apk && \
          cp {g}/magisk {g}/magiskinit {g}/magiskboot {g}/busybox \
-            {g}/stub.apk {g}/util_functions.sh {g}/boot_patch.sh \
+            {g}/util_functions.sh {g}/boot_patch.sh \
             {g}/addon.d.sh {g}/app_functions.sh \
             /data/adb/magisk/ && \
          chmod 755 /data/adb/magisk/magisk /data/adb/magisk/magiskinit \
@@ -1583,6 +1614,11 @@ mod tests {
         assert!(b.contains("\"ls .backup\""));
         assert!(b.contains("MANIFEST_BEGIN"));
         assert!(b.contains("KEEPVERITY=true KEEPFORCEENCRYPT=true RECOVERYMODE=false"));
+        // beta.138: empty sdcard file triggers magiskinit
+        // hexpatch fallback (no /sdcard symlink in system root).
+        assert!(b.contains("\"add 0644 sdcard sdcard.empty\""));
+        assert!(b.contains("SDCARD_TRIGGER_ADDED=1"));
+        assert!(REQUIRED_MANIFEST_ENTRIES.contains(&"sdcard"));
     }
 
     #[test]
@@ -1988,9 +2024,12 @@ mod tests {
     #[test]
     fn env_build_cmd_complete() {
         let cmd = env_build_cmd("/data/local/tmp/x");
-        for f in ["magisk", "magiskinit", "magiskboot", "busybox", "stub.apk",
+        for f in ["magisk", "magiskinit", "magiskboot", "busybox",
                   "util_functions.sh", "boot_patch.sh", "addon.d.sh", "app_functions.sh"] {
             assert!(cmd.contains(f), "missing {}", f);
         }
+        // beta.138: stub.apk not pre-seeded; old copy removed.
+        assert!(!cmd.contains("cp /data/local/tmp/x/stub.apk"));
+        assert!(cmd.contains("rm -f /data/adb/magisk/stub.apk"));
     }
 }
