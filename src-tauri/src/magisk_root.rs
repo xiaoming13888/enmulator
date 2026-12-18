@@ -1813,6 +1813,7 @@ mod tests {
             drwxr-x---\t0\t0\t0 B\t0:0\toverlay.d\n\
             drwxr-xr-x\t0\t0\t0 B\t0:0\tproc\n\
             drwxr-xr-x\t0\t0\t0 B\t0:0\tsecond_stage_resources\n\
+            -rw-r--r--\t0\t0\t0 B\t0:0\tsdcard\n\
             drwxr-xr-x\t0\t0\t0 B\t0:0\tsys\n\
             drwxr-xr-x\t0\t0\t0 B\t0:0\tsystem\n";
         let sub = "Loading cpio: [ramdisk.cpio]\n\
@@ -1834,14 +1835,14 @@ mod tests {
         // Counter-example (beta.133 false-kill): top-level-only
         // manifest must fail, and the error must carry readings.
         let top_only = parse_manifest(&format!("{}MANIFEST_END\n", top));
-        assert_eq!(top_only.len(), 13);
+        assert_eq!(top_only.len(), 14);
         let err = validate_patch_manifest(&top_only, cfg, Some(278360), Some(278360), Some(1))
             .unwrap_err();
         assert!(err.contains("PATCHED_CPIO_STATUS=1"), "{}", err);
         assert!(err.contains("278360"), "{}", err);
         // Merged recursive manifest passes; duplicates deduped.
         let manifest = parse_manifest(&format!("{}{}", top, sub));
-        assert_eq!(manifest.len(), 13 + 7);
+        assert_eq!(manifest.len(), 14 + 7);
         assert!(validate_patch_manifest(&manifest, cfg, Some(278360), Some(278360), Some(1)).is_ok());
         assert!(validate_patch_manifest(&manifest, "KEEPVERITY=false\n", Some(100), Some(100), Some(1)).is_err());
         // Unaligned 6-line boot_patch config must fail (beta.135).
