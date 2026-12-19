@@ -534,9 +534,19 @@ impl RootProbeClass {
                     .to_string()
             }
             RootProbeClass::SuDenied => {
-                "Magisk 在运行，但 su 被拒绝：请打开 Magisk App → 超级用户，确认没有拒绝 Shell，\
-                 然后点「继续验证 Magisk Root」。"
-                    .to_string()
+                // beta.139: only reached after the automatic Shell
+                // grant attempt failed to take effect. The core is
+                // proven running (magiskd + magisk -v), so say so —
+                // this is not a patch failure and Installed shows
+                // the version, not N/A.
+                format!(
+                    "Magisk 核心已在运行（magiskd 守护进程在，Magisk App 里 Installed 应显示 {}），\
+                     但自动给 Shell（uid 2000）授权 su 没有生效，su 仍被拒绝。\
+                     请打开 Magisk App → 超级用户，确认 Shell 没有被拒绝（或手动允许 Shell），\
+                     然后点「继续验证 Magisk Root」（不需要重新打补丁）；\
+                     仍失败请把 magisk-root.log 与 emulator.log 发给支持。",
+                    MAGISK_VERSION
+                )
             }
             RootProbeClass::WrongVersion(v) => format!(
                 "手机里 Magisk 版本是「{}」，不是内置的 {}。请重新点「Magisk Root」用内置版本打补丁。",
@@ -596,10 +606,7 @@ pub fn classify_root_probes(p: &RootProbes) -> RootProbeClass {
     // compile-time version string even with no daemon; /data/adb
     // permission-denied happens on every unrooted phone; a
     // /system/bin/su symlink proves files, not a running core.
-    let daemon_running = p
-        .pidof_magiskd
-        .split_whitespace()
-        .any(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    let daemon_running = magiskd_running(p);
     let core_present = daemon_running;
     if toybox_su {
         return if core_present {
@@ -630,6 +637,54 @@ pub fn classify_root_probes(p: &RootProbes) -> RootProbeClass {
     } else {
         RootProbeClass::CoreAbsent
     }
+}
+
+/// True when `pidof magiskd` answered a numeric pid — the only
+/// core-presence evidence that counts (beta.133).
+pub fn magiskd_running(p: &RootProbes) -> bool {
+    p.pidof_magiskd
+        .split_whitespace()
+        .any(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Android Shell uid — the identity `adb shell` runs as, and the
+/// one LaiyuPhone's own su probes / IMEI module flow depend on.
+pub const SHELL_UID: u32 = 2000;
+
+/// Guest command that idempotently grants Shell permanent su
+/// (beta.139). Magisk 30.6 policy DB (`/data/adb/magisk.db`,
+/// written via `magisk --sqlite`): `policies(uid, policy, until,
+/// logging, notification)` with policy 2 = allow, 1 = deny,
+/// until 0 = permanent; `settings(key, value)` key `root_access`
+/// 3 = Apps & ADB (0 disabled / 1 apps only / 2 ADB only), so an
+/// apps-only setting cannot keep Shell denied after the grant.
+/// REPLACE makes re-runs harmless. Must run as root (adb root on
+/// userdebug images); as Shell it is best-effort only.
+pub fn shell_su_grant_cmd() -> String {
+    format!(
+        "magisk --sqlite \"REPLACE INTO policies (uid,policy,until,logging,notification) \
+         VALUES({uid},2,0,1,1)\"; \
+         magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('root_access',3)\"; \
+         magisk --sqlite \"SELECT uid,policy,until FROM policies WHERE uid={uid}\"",
+        uid = SHELL_UID
+    )
+}
+
+/// beta.139: beta.138 proved the core hijack works on the user's
+/// phone (magisk -v 30.6:MAGISK:R, magiskd running) yet the flow
+/// still reported failure class su_denied because Shell (uid
+/// 2000) had never been granted. When the daemon is running and
+/// direct `magisk -v` reports the bundled version, root itself
+/// has succeeded — an initially-denied su is a missing policy
+/// row, not a patch failure, so attempt the automatic grant and
+/// re-probe before classifying failure. Never grant when su is
+/// already verified, the core is absent, or the version is wrong.
+pub fn should_attempt_shell_su_grant(class: &RootProbeClass, p: &RootProbes) -> bool {
+    matches!(
+        class,
+        RootProbeClass::SuDenied | RootProbeClass::AdditionalSetupPending
+    ) && magiskd_running(p)
+        && version_of(p.magisk_direct.trim()).as_deref() == Some(MAGISK_VERSION)
 }
 
 /// Required cpio entries in a correctly patched ramdisk, from
@@ -1791,6 +1846,83 @@ mod tests {
             ..RootProbes::default()
         };
         assert_eq!(classify_root_probes(&p2), RootProbeClass::CoreAbsent);
+    }
+
+    #[test]
+    fn beta139_shell_grant_after_su_denied() {
+        // User's exact beta.138 state: hexpatch fallback worked,
+        // magiskd running (pid 391), magisk -v 30.6:MAGISK:R,
+        // but Shell uid 2000 was never granted -> su_denied.
+        let denied = RootProbes {
+            magisk_direct: "30.6:MAGISK:R".into(),
+            su_magisk: "Permission denied".into(),
+            pidof_magiskd: "391".into(),
+            ls_su: "lrwxr-xr-x 1 root root 8 /system/bin/su -> ../magisk".into(),
+        };
+        let class = classify_root_probes(&denied);
+        assert_eq!(class, RootProbeClass::SuDenied);
+        // Core proven -> automatic grant must be attempted, and
+        // the failure text must not claim a patch failure.
+        assert!(should_attempt_shell_su_grant(&class, &denied));
+        assert!(class.summary().contains("Installed"));
+        assert!(class.summary().contains("不需要重新打补丁"));
+        // Grant command: permanent allow for Shell + Apps&ADB.
+        let cmd = shell_su_grant_cmd();
+        assert!(cmd.contains("REPLACE INTO policies (uid,policy,until,logging,notification)"));
+        assert!(cmd.contains("VALUES(2000,2,0,1,1)"), "{}", cmd);
+        assert!(cmd.contains("'root_access',3"), "{}", cmd);
+        // After the grant, the re-probe verifies -> root success,
+        // no failure UI, post-root flow (Zygisk/IMEI) continues.
+        let granted = RootProbes {
+            su_magisk: "30.6:MAGISK:R".into(),
+            ..denied.clone()
+        };
+        assert_eq!(classify_root_probes(&granted), RootProbeClass::Verified);
+        assert!(!should_attempt_shell_su_grant(
+            &RootProbeClass::Verified,
+            &granted
+        ));
+        // Grant failed to take effect: still su_denied (accurate).
+        assert_eq!(classify_root_probes(&denied), RootProbeClass::SuDenied);
+    }
+
+    #[test]
+    fn beta139_grant_gate_excludes_absent_wrong_and_verified() {
+        // Core absent: no daemon, never grant (nothing to grant in).
+        let absent = RootProbes {
+            magisk_direct: "30.6:MAGISK:R".into(),
+            su_magisk: "Permission denied".into(),
+            ..RootProbes::default()
+        };
+        assert_eq!(classify_root_probes(&absent), RootProbeClass::CoreAbsent);
+        assert!(!should_attempt_shell_su_grant(
+            &RootProbeClass::CoreAbsent,
+            &absent
+        ));
+        // Wrong version daemon: re-patch path, no grant.
+        let wrong = RootProbes {
+            magisk_direct: "26.4:MAGISK:R".into(),
+            su_magisk: "Permission denied".into(),
+            pidof_magiskd: "391".into(),
+            ..RootProbes::default()
+        };
+        assert!(!should_attempt_shell_su_grant(
+            &RootProbeClass::SuDenied,
+            &wrong
+        ));
+        // Additional-setup shape with proven core: grant attempt is
+        // harmless and may unblock su without the App dance.
+        let pending = RootProbes {
+            magisk_direct: "30.6:MAGISK:R".into(),
+            su_magisk: "su: invalid uid/gid '-c'".into(),
+            pidof_magiskd: "391".into(),
+            ..RootProbes::default()
+        };
+        let class = classify_root_probes(&pending);
+        assert_eq!(class, RootProbeClass::AdditionalSetupPending);
+        assert!(should_attempt_shell_su_grant(&class, &pending));
+        assert!(magiskd_running(&pending));
+        assert!(!magiskd_running(&absent));
     }
 
     #[test]

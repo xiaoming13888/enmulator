@@ -1633,6 +1633,129 @@ fn wait_boot_completed_logged(
 /// Retries only daemon-not-ready signals — classified failures
 /// (toybox su, auth/setup pending, wrong version) are reported
 /// immediately instead of spamming the same error six times.
+fn run_root_probes(
+    sdk_path: &PathBuf,
+    serial: &str,
+    log_path: &PathBuf,
+) -> magisk_root::RootProbes {
+    let run = |cmd: &str| -> String {
+        match magisk_root::adb(
+            sdk_path,
+            serial,
+            &["shell", cmd],
+            std::time::Duration::from_secs(20),
+            log_path,
+        ) {
+            Ok(out) => format!("{}{}", out.stdout, out.stderr),
+            Err(e) => e,
+        }
+    };
+    magisk_root::RootProbes {
+        magisk_direct: run("magisk -v"),
+        su_magisk: run("su -c 'magisk -v'"),
+        pidof_magiskd: run("pidof magiskd"),
+        ls_su: run("ls -l /system/bin/su"),
+    }
+}
+
+/// beta.139: auto-grant Shell (uid 2000) permanent su after
+/// magiskd is detected. beta.138 proved the core works on the
+/// user's phone (magiskd running, magisk -v 30.6) yet reported
+/// su_denied because Shell had never been granted. Best-effort
+/// and fully logged: try as Shell first, then `adb root`
+/// (userdebug images) + the idempotent policy REPLACE, then
+/// `adb unroot` so the re-probe really runs as Shell uid 2000 —
+/// probing while adbd is root would fake su success. Returns
+/// true when a grant command ran as root (or as Shell without
+/// an obvious refusal); the caller re-probes and classifies.
+fn attempt_shell_su_grant(
+    sdk_path: &PathBuf,
+    serial: &str,
+    log_path: &PathBuf,
+) -> bool {
+    let grant_cmd = magisk_root::shell_su_grant_cmd();
+    magisk_root::log_line(
+        log_path,
+        "[step] magiskd 已在运行但 Shell su 未授权，自动授权 Shell（uid 2000，policy=2 永久允许 + root_access=3）",
+    );
+    // 1. As Shell (daemon may accept; harmless if refused).
+    if let Ok(out) = magisk_root::adb(
+        sdk_path, serial, &["shell", &grant_cmd],
+        std::time::Duration::from_secs(20), log_path,
+    ) {
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.success && text.contains("policy=2") {
+            magisk_root::log_line(log_path, "[step] Shell su 授权已写入（Shell 身份）");
+            return true;
+        }
+        magisk_root::log_line(
+            log_path,
+            &format!("[step] Shell 身份写授权未确认（{}），改走 adb root", text.trim()),
+        );
+    }
+    // 2. adb root (google_apis/userdebug), grant as root, unroot.
+    let root_out = match magisk_root::adb(
+        sdk_path, serial, &["root"],
+        std::time::Duration::from_secs(30), log_path,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            magisk_root::log_line(log_path, &format!("[警告] 自动授权 adb root 失败：{}", e));
+            return false;
+        }
+    };
+    let root_text = format!("{}{}", root_out.stdout, root_out.stderr);
+    if root_text.contains("cannot run as root") || root_text.contains("production builds") {
+        magisk_root::log_line(
+            log_path,
+            &format!("[警告] 此镜像拒绝 adb root（{}），自动授权无法执行", root_text.trim()),
+        );
+        return false;
+    }
+    if let Err(e) = wait_boot_completed_logged(sdk_path, serial, 120, log_path) {
+        magisk_root::log_line(log_path, &format!("[警告] 自动授权等待开机失败：{}", e));
+        let _ = magisk_root::adb(
+            sdk_path, serial, &["unroot"],
+            std::time::Duration::from_secs(30), log_path,
+        );
+        return false;
+    }
+    let granted = match magisk_root::adb(
+        sdk_path, serial, &["shell", &grant_cmd],
+        std::time::Duration::from_secs(30), log_path,
+    ) {
+        Ok(out) => {
+            let text = format!("{}{}", out.stdout, out.stderr);
+            let ok = out.success && text.contains("policy=2");
+            magisk_root::log_line(
+                log_path,
+                &format!(
+                    "[step] root 身份写 Shell su 授权{}：{}",
+                    if ok { "成功" } else { "未确认" },
+                    text.trim()
+                ),
+            );
+            // Also re-probe su -c id as root for the log.
+            let _ = magisk_root::adb(
+                sdk_path, serial, &["shell", "su -c id"],
+                std::time::Duration::from_secs(20), log_path,
+            );
+            ok
+        }
+        Err(e) => {
+            magisk_root::log_line(log_path, &format!("[警告] 自动授权命令失败：{}", e));
+            false
+        }
+    };
+    // Always drop adbd back to Shell before re-probing.
+    let _ = magisk_root::adb(
+        sdk_path, serial, &["unroot"],
+        std::time::Duration::from_secs(30), log_path,
+    );
+    let _ = wait_boot_completed_logged(sdk_path, serial, 120, log_path);
+    granted
+}
+
 fn probe_root(
     sdk_path: &PathBuf,
     serial: &str,
@@ -1642,29 +1765,43 @@ fn probe_root(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
-        let run = |cmd: &str| -> String {
-            match magisk_root::adb(
-                sdk_path,
-                serial,
-                &["shell", cmd],
-                std::time::Duration::from_secs(20),
-                log_path,
-            ) {
-                Ok(out) => format!("{}{}", out.stdout, out.stderr),
-                Err(e) => e,
-            }
-        };
-        let probes = magisk_root::RootProbes {
-            magisk_direct: run("magisk -v"),
-            su_magisk: run("su -c 'magisk -v'"),
-            pidof_magiskd: run("pidof magiskd"),
-            ls_su: run("ls -l /system/bin/su"),
-        };
+        let probes = run_root_probes(sdk_path, serial, log_path);
         let class = magisk_root::classify_root_probes(&probes);
         magisk_root::log_line(
             log_path,
             &format!("[探针分类:{}] {}", class.code(), class.summary()),
         );
+        // beta.139: daemon running + magisk -v ok = root core
+        // succeeded even if su is initially denied. Auto-grant
+        // Shell and re-probe; only a grant that fails to take
+        // effect stays su_denied. One attempt per probe_root.
+        if magisk_root::should_attempt_shell_su_grant(&class, &probes) {
+            let wrote = attempt_shell_su_grant(sdk_path, serial, log_path);
+            magisk_root::log_line(
+                log_path,
+                &format!(
+                    "[step] 自动授权{}，以 Shell 身份复探 su",
+                    if wrote { "已写入" } else { "未能写入" }
+                ),
+            );
+            let probes2 = run_root_probes(sdk_path, serial, log_path);
+            let _ = magisk_root::adb(
+                sdk_path, serial, &["shell", "su -c id"],
+                std::time::Duration::from_secs(20), log_path,
+            );
+            let class2 = magisk_root::classify_root_probes(&probes2);
+            magisk_root::log_line(
+                log_path,
+                &format!("[授权后探针分类:{}] {}", class2.code(), class2.summary()),
+            );
+            if !class2.retryable() {
+                return (class2, probes2);
+            }
+            if attempt == 3 {
+                return (magisk_root::RootProbeClass::DaemonNotReady, probes2);
+            }
+            continue;
+        }
         if !class.retryable() {
             return (class, probes);
         }
