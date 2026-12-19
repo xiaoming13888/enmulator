@@ -343,6 +343,15 @@ pub fn apply_to_device(
         Err(e) => format!(" (radio restart failed: {})", e),
     };
 
+    // beta.140: force-stop Settings so About phone re-reads through
+    // the (possibly re-published) telephony binder instead of a
+    // cached proxy / cached IMEI. Best-effort.
+    let _ = adb_bridge::shell(
+        sdk_path,
+        serial,
+        "am force-stop com.android.settings",
+    );
+
     if failed.is_empty() {
         Ok(format!("Applied {} identity properties{}{}", applied, persist_note, restart_note))
     } else {

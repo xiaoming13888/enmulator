@@ -1,5 +1,6 @@
 package com.laiyu.imei;
 
+import android.os.Binder;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Parcel;
@@ -335,8 +336,20 @@ public final class ImeiHook {
         }
     }
 
-    /** Pass-through IBinder that rewrites selected String replies. */
-    static final class WrapperBinder implements IBinder {
+    /**
+     * Pass-through Binder that rewrites selected String replies.
+     *
+     * Must extend Binder, not merely implement IBinder (beta.140 fix):
+     * Parcel.writeStrongBinder throws for a plain IBinder that is
+     * neither a Binder nor a BinderProxy, so the previous version's
+     * ServiceManager.addService re-publish in com.android.phone
+     * always failed silently and only the fragile client sCache path
+     * remained. Binder.transact() is final and dispatches to
+     * onTransact() for both local calls (sCache wrapper in the client
+     * process) and remote calls (re-published wrapper reached through
+     * a BinderProxy), so forwarding in onTransact covers both.
+     */
+    static final class WrapperBinder extends Binder {
         private final IBinder real;
         private final String service;
 
@@ -346,8 +359,8 @@ public final class ImeiHook {
         }
 
         @Override
-        public boolean transact(int code, Parcel data, Parcel reply, int flags)
-                throws RemoteException {
+        protected boolean onTransact(int code, Parcel data, Parcel reply,
+                                     int flags) throws RemoteException {
             int[] actionAndArg = codeMap(service).get(code);
             boolean ok = real.transact(code, data, reply, flags);
             if (ok && actionAndArg != null && reply != null
@@ -358,8 +371,12 @@ public final class ImeiHook {
         }
 
         @Override
-        public String getInterfaceDescriptor() throws RemoteException {
-            return real.getInterfaceDescriptor();
+        public String getInterfaceDescriptor() {
+            try {
+                return real.getInterfaceDescriptor();
+            } catch (RemoteException e) {
+                return null;
+            }
         }
 
         @Override
@@ -380,19 +397,27 @@ public final class ImeiHook {
         }
 
         @Override
-        public void dump(FileDescriptor fd, String[] args) throws RemoteException {
-            real.dump(fd, args);
+        public void dump(FileDescriptor fd, String[] args) {
+            try {
+                real.dump(fd, args);
+            } catch (RemoteException ignored) {
+            }
         }
 
         @Override
-        public void dumpAsync(FileDescriptor fd, String[] args) throws RemoteException {
-            real.dumpAsync(fd, args);
+        public void dumpAsync(FileDescriptor fd, String[] args) {
+            try {
+                real.dumpAsync(fd, args);
+            } catch (RemoteException ignored) {
+            }
         }
 
         @Override
-        public void linkToDeath(DeathRecipient recipient, int flags)
-                throws RemoteException {
-            real.linkToDeath(recipient, flags);
+        public void linkToDeath(DeathRecipient recipient, int flags) {
+            try {
+                real.linkToDeath(recipient, flags);
+            } catch (RemoteException ignored) {
+            }
         }
 
         @Override

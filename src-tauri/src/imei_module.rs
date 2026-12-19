@@ -12,8 +12,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub const MODULE_VERSION: &str = "v1.0.0";
-pub const MODULE_VERSION_CODE: u32 = 100;
+pub const MODULE_VERSION: &str = "v1.1.0";
+pub const MODULE_VERSION_CODE: u32 = 110;
 const REMOTE_ZIP: &str = "/data/local/tmp/laiyu-imei.zip";
 const MODULE_DIR: &str = "/data/adb/modules/laiyu_imei";
 const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_imei";
@@ -37,6 +37,10 @@ pub struct ImeiModuleStatus {
     pub telephony_imei: Option<String>,
     pub android_api: Option<u32>,
     pub log_tail: Option<String>,
+    /// `magisk --denylist status` output (beta.140 diagnostics).
+    pub denylist_status: Option<String>,
+    /// logcat LaiyuImei tail (beta.140 diagnostics).
+    pub logcat_tail: Option<String>,
     /// Human-readable Chinese summary + next step.
     pub summary: String,
 }
@@ -210,7 +214,26 @@ pub fn status(sdk_path: &PathBuf, serial: &str) -> ImeiModuleStatus {
         adb_bridge::su_shell(
             sdk_path,
             serial,
-            &format!("tail -n 20 {}/imei.log 2>/dev/null", MODULE_DIR),
+            &format!("tail -n 40 {}/imei.log 2>/dev/null", MODULE_DIR),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let denylist_status = if magisk {
+        adb_bridge::su_shell(sdk_path, serial, "magisk --denylist status 2>&1")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let logcat_tail = if magisk {
+        adb_bridge::su_shell(
+            sdk_path,
+            serial,
+            "logcat -d -s LaiyuImei 2>/dev/null | tail -n 20",
         )
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -229,6 +252,7 @@ pub fn status(sdk_path: &PathBuf, serial: &str) -> ImeiModuleStatus {
         &prop_imei,
         telephony_imei.as_deref(),
         android_api,
+        log_tail.as_deref(),
     );
 
     ImeiModuleStatus {
@@ -245,6 +269,8 @@ pub fn status(sdk_path: &PathBuf, serial: &str) -> ImeiModuleStatus {
         telephony_imei,
         android_api,
         log_tail,
+        denylist_status,
+        logcat_tail,
         summary,
     }
 }
@@ -261,6 +287,7 @@ fn summarize(
     prop_imei: &str,
     telephony_imei: Option<&str>,
     android_api: Option<u32>,
+    log_tail: Option<&str>,
 ) -> String {
     if !magisk {
         return format!(
@@ -310,6 +337,32 @@ fn summarize(
     } else {
         parts.push("IMEI 模块未安装：点「安装/更新 IMEI 模块」，装完重启手机".to_string());
     }
+    // beta.140: name the exact stage from the module log instead of
+    // a generic "installed" — beta.139 failed silently with no
+    // inject lines at all.
+    if module_installed && !module_pending_reboot && !module_disabled {
+        let log = log_tail.unwrap_or("");
+        if !log.contains("inject com.android.phone")
+            && !log.contains("inject com.android.settings")
+        {
+            parts.push(
+                "Zygisk 未注入：模块日志没有 inject 记录，钩子没有进入电话/设置进程。\
+                 请确认 Zygisk 已开启并重启手机；仍无 inject 时看下方 denylist 与 logcat 诊断"
+                    .to_string(),
+            );
+        } else if log.contains("rewrite ") {
+            parts.push("模块日志已有 rewrite 记录，拦截已生效".to_string());
+        } else if log.contains("dex load FAILED") {
+            parts.push(
+                "模块已注入但 hook.dex 加载失败（见模块日志），拦截未生效".to_string(),
+            );
+        } else {
+            parts.push(
+                "模块已注入（有 inject 记录）但尚无 rewrite 记录：打开设置→关于手机后点「刷新状态」再看"
+                    .to_string(),
+            );
+        }
+    }
     if prop_imei.is_empty() {
         parts.push("persist.radio.imei 为空：请先在上方填 IMEI 并「应用身份」".to_string());
     } else {
@@ -320,8 +373,8 @@ fn summarize(
             parts.push(format!("系统当前报告 IMEI {}，与自定义一致", actual));
         } else {
             parts.push(format!(
-                "service call 回读 IMEI {}（该通道可能绕过客户端拦截，以设置→关于手机的显示为准；\
-                 若设置里仍是固定值，请确认已重启且模块日志有 inject 记录）",
+                "service call 回读 IMEI {}，与自定义值不一致（服务端拦截生效后该回读应为自定义值；\
+                 请确认已重装模块并重启，且模块日志有 inject + rewrite 记录）",
                 actual
             ));
         }
@@ -464,7 +517,7 @@ mod tests {
     #[test]
     fn summarize_without_magisk_gives_root_guidance() {
         let s = summarize(false, None, None, false, None, false, false,
-                          "", None, Some(35));
+                          "", None, Some(35), None);
         assert!(s.contains("未检测到 Magisk"));
         assert!(s.contains("运行中"), "guidance must say running device: {}", s);
         assert!(!s.contains("停机"), "no contradictory stop-first copy: {}", s);
@@ -475,8 +528,22 @@ mod tests {
     fn summarize_installed_and_matching() {
         let s = summarize(true, Some((28, 1)), Some(true), true,
                           Some(MODULE_VERSION_CODE), false, false,
-                          "867400022047199", Some("867400022047199"), Some(35));
+                          "867400022047199", Some("867400022047199"), Some(35),
+                          Some("inject com.android.phone uid=1001\nrewrite iphonesubinfo slot=0"));
         assert!(s.contains("Zygisk 已启用"));
         assert!(s.contains("与自定义一致"));
+        assert!(s.contains("拦截已生效"));
+    }
+
+    #[test]
+    fn summarize_no_inject_lines_says_zygisk_not_injected() {
+        // beta.139 exact state: installed, Zygisk on, log has only
+        // post-fs-data lines, readback still stock.
+        let s = summarize(true, Some((30, 6)), Some(true), true,
+                          Some(MODULE_VERSION_CODE), false, false,
+                          "359468585442771", Some("867400022047199"), Some(35),
+                          Some("post-fs-data boot\nboot_completed=1"));
+        assert!(s.contains("Zygisk 未注入"), "{}", s);
+        assert!(s.contains("与自定义值不一致"), "{}", s);
     }
 }

@@ -30,6 +30,7 @@ namespace {
 
 std::string g_process_name;
 bool g_target = false;
+zygisk::Api *g_api = nullptr;
 // Kept alive for the life of the process: InMemoryDexClassLoader
 // references the buffer.
 std::vector<char> g_dex;
@@ -121,9 +122,23 @@ jstring native_get_prop(JNIEnv *env, jclass, jstring key) {
     return env->NewStringUTF(v.c_str());
 }
 
+bool is_important_process() {
+    return g_process_name == "com.android.phone" ||
+           g_process_name == "com.android.settings" ||
+           g_process_name == "com.android.systemui";
+}
+
 void native_log(JNIEnv *env, jclass, jstring message) {
     std::string m = jstring_to_string(env, message);
     LOGI("%s", m.c_str());
+    // beta.140: hook install/rewrite events must land in imei.log via
+    // the companion, not only logcat — silent fail-open made the
+    // beta.139 failure invisible in LaiyuPhone's status view. Java
+    // log lines are already rate-limited (install, republish,
+    // codeMap, first rewrite/pass-through).
+    if (g_api != nullptr && is_important_process()) {
+        companion_log(g_api, m + "\n");
+    }
 }
 
 bool load_hook_dex(JNIEnv *env) {
@@ -184,6 +199,7 @@ class LaiyuImeiModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         api_ = api;
+        g_api = api;
         env_ = env;
     }
 
@@ -209,9 +225,7 @@ public:
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        if (g_process_name == "com.android.phone" ||
-            g_process_name == "com.android.settings" ||
-            g_process_name == "com.android.systemui") {
+        if (is_important_process()) {
             companion_log(api_, "inject " + g_process_name +
                                     " uid=" + std::to_string(uid) + "\n");
         }
@@ -219,8 +233,14 @@ public:
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
         if (!g_target) return;
-        if (!load_hook_dex(env_)) {
+        bool ok = load_hook_dex(env_);
+        if (!ok) {
             LOGI("hook load failed in %s", g_process_name.c_str());
+        }
+        if (is_important_process()) {
+            companion_log(api_, std::string("dex load ") +
+                                    (ok ? "ok" : "FAILED") + " in " +
+                                    g_process_name + "\n");
         }
     }
 

@@ -90,6 +90,8 @@ interface ImeiModuleStatus {
   telephony_imei: string | null;
   android_api: number | null;
   log_tail: string | null;
+  denylist_status: string | null;
+  logcat_tail: string | null;
   summary: string;
 }
 
@@ -480,6 +482,8 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
             <span className="identity-hint" style={{ whiteSpace: 'pre-line' }}>
               {moduleStatus.summary}
               {moduleStatus.log_tail ? `\n模块日志（尾部）：\n${moduleStatus.log_tail}` : ''}
+              {moduleStatus.denylist_status ? `\ndenylist 状态：${moduleStatus.denylist_status}` : ''}
+              {moduleStatus.logcat_tail ? `\nlogcat LaiyuImei（尾部）：\n${moduleStatus.logcat_tail}` : ''}
             </span>
           </div>
         )}
