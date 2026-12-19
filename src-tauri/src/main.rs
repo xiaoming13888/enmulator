@@ -97,6 +97,21 @@ fn list_devices(store: tauri::State<Arc<DeviceStore>>) -> Vec<Device> {
     store.list()
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct DiskFreeInfo {
+    path: String,
+    free_bytes: Option<u64>,
+}
+
+/// Target disk free space for the create wizard capacity selector.
+#[tauri::command]
+fn get_devices_disk_free(store: tauri::State<Arc<DeviceStore>>) -> DiskFreeInfo {
+    DiskFreeInfo {
+        path: store.devices_dir.to_string_lossy().to_string(),
+        free_bytes: avd_manager::disk_free_bytes(&store.devices_dir),
+    }
+}
+
 #[tauri::command]
 fn create_device(
     store: tauri::State<Arc<DeviceStore>>,
@@ -107,6 +122,7 @@ fn create_device(
     tag: String,
     fingerprint_profile: Option<String>,
     hardware_keyboard: Option<bool>,
+    data_partition_gb: Option<f64>,
 ) -> Result<Device, String> {
     let sdk_path = PathBuf::from(
         config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?
@@ -173,6 +189,7 @@ fn create_device(
         fingerprint_profile, res_w, res_h, dpi,
         hardware_keyboard.unwrap_or(false),
         &store.devices_dir,
+        data_partition_gb,
     )?;
     store.insert(dev.clone());
     Ok(dev)
@@ -3357,6 +3374,7 @@ fn main() {
             install_system_image_cmd,
             list_devices,
             create_device,
+            get_devices_disk_free,
             delete_device,
             clone_device,
             start_device,

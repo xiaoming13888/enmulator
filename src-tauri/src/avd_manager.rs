@@ -147,10 +147,14 @@ pub fn create_avd(
     profile_dpi: Option<u16>,
     hardware_keyboard: bool,
     devices_dir: &PathBuf,
+    data_partition_gb: Option<f64>,
 ) -> Result<Device, String> {
     // Reject an ABI the host emulator cannot run before doing any work:
     // an arm64 AVD created on an x86_64 PC would panic at start time.
     check_abi_host_compatible(abi)?;
+    if let Some(gb) = data_partition_gb {
+        validate_capacity(gb, devices_dir)?;
+    }
 
     let avd_name = format!("laiyu_{}", device_id);
     let avd_path = devices_dir.join(device_id);
@@ -186,6 +190,12 @@ pub fn create_avd(
 
     // Enable PC keyboard input in the emulator when requested
     set_hw_keyboard(&avd_path, hardware_keyboard)?;
+
+    if let Some(gb) = data_partition_gb {
+        set_config_value(&avd_path, "disk.dataPartition.size",
+                         &data_partition_size_value(gb))?;
+    }
+    validate_config_ini(&avd_path, &avd_name, data_partition_gb)?;
 
     Ok(Device {
         id: device_id.to_string(),
@@ -347,6 +357,205 @@ pub fn write_perf_config(avd_path: &PathBuf, perf: &crate::device::PerfSettings)
         .map_err(|e| format!("写入 config.ini 失败：{}", e))
 }
 
+
+// ── Data partition capacity + pre-start checks (beta.141) ──
+// Delta_Device first boot failed: default 10G data partition on a
+// disk with 8.6GB free, emulator exited 1 and left multiinstance.lock.
+
+/// Free bytes on the volume holding `path` (nearest existing ancestor).
+pub fn disk_free_bytes(path: &PathBuf) -> Option<u64> {
+    let mut cur: &std::path::Path = path.as_path();
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_to_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = cur.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if ok != 0 { Some(free) } else { None }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        #[repr(C)]
+        struct Statvfs {
+            f_bsize: u64, f_frsize: u64, f_blocks: u64, f_bfree: u64,
+            f_bavail: u64, f_files: u64, f_ffree: u64, f_favail: u64,
+            f_fsid: u64, f_flag: u64, f_namemax: u64,
+            f_spare: [i32; 6],
+        }
+        extern "C" { fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32; }
+        let cpath = std::ffi::CString::new(cur.as_os_str().as_bytes()).ok()?;
+        let mut st: Statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { statvfs(cpath.as_ptr() as *const u8, &mut st) } == 0 {
+            Some(st.f_bavail.saturating_mul(st.f_frsize))
+        } else { None }
+    }
+}
+
+pub fn gb_to_bytes(gb: f64) -> u64 { (gb * 1_000_000_000.0) as u64 }
+pub fn format_gb(bytes: u64) -> String { format!("{:.1}GB", bytes as f64 / 1e9) }
+
+/// config.ini value for disk.dataPartition.size (e.g. "10G", "512M").
+pub fn data_partition_size_value(gb: f64) -> String {
+    if (gb - gb.round()).abs() < 0.001 {
+        format!("{}G", gb.round() as u64)
+    } else {
+        format!("{}M", (gb * 1000.0).round() as u64)
+    }
+}
+
+/// Parse a config.ini disk.dataPartition.size value to bytes.
+pub fn parse_data_partition_size(v: &str) -> Option<u64> {
+    let v = v.trim();
+    let (num, mult) = if let Some(n) = v.strip_suffix(['G', 'g']) {
+        (n, 1_000_000_000f64)
+    } else if let Some(n) = v.strip_suffix(['M', 'm']) {
+        (n, 1_000_000f64)
+    } else if let Some(n) = v.strip_suffix(['K', 'k']) {
+        (n, 1_000f64)
+    } else {
+        (v, 1f64)
+    };
+    num.trim().parse::<f64>().ok().map(|n| (n * mult) as u64)
+}
+
+pub fn config_value(content: &str, key: &str) -> Option<String> {
+    content.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        if k.trim() == key { Some(v.trim().to_string()) } else { None }
+    })
+}
+
+fn set_config_value(avd_path: &PathBuf, key: &str, value: &str) -> Result<(), String> {
+    let config_path = avd_path.join("config.ini");
+    let content = fs::read_to_string(&config_path)
+        .map_err(|e| format!("读取 config.ini 失败：{}", e))?;
+    let mut found = false;
+    let mut lines: Vec<String> = content.lines().map(|l| {
+        if l.split('=').next().map(|k| k.trim()) == Some(key) {
+            found = true;
+            format!("{}={}", key, value)
+        } else { l.to_string() }
+    }).collect();
+    if !found { lines.push(format!("{}={}", key, value)); }
+    let eol = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
+    fs::write(&config_path, lines.join(eol))
+        .map_err(|e| format!("写入 config.ini 失败：{}", e))
+}
+
+/// Block creation when the chosen capacity exceeds free disk space.
+pub fn validate_capacity(gb: f64, devices_dir: &PathBuf) -> Result<(), String> {
+    if !(gb > 0.0) || gb > 1024.0 {
+        return Err(format!("数据分区容量 {}GB 不合理，请输入 1–1024 之间的数值。", gb));
+    }
+    if let Some(free) = disk_free_bytes(devices_dir) {
+        if gb_to_bytes(gb) > free {
+            return Err(format!(
+                "数据分区容量 {:.1}GB 超过目标磁盘剩余空间 {}（{}），无法创建。请选更小的容量或清理磁盘。",
+                gb, format_gb(free), devices_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Post-create config.ini validation.
+pub fn validate_config_ini(avd_path: &PathBuf, avd_name: &str, expect_gb: Option<f64>) -> Result<(), String> {
+    let content = fs::read_to_string(avd_path.join("config.ini"))
+        .map_err(|e| format!("创建后校验失败：读不到 config.ini（{}）", e))?;
+    if let Some(id) = config_value(&content, "AvdId") {
+        if id != avd_name {
+            return Err(format!("创建后校验失败：config.ini AvdId={} 与 {} 不一致", id, avd_name));
+        }
+    }
+    if config_value(&content, "image.sysdir.1").is_none() {
+        return Err("创建后校验失败：config.ini 缺少 image.sysdir.1".into());
+    }
+    if let Some(gb) = expect_gb {
+        let want = data_partition_size_value(gb);
+        match config_value(&content, "disk.dataPartition.size") {
+            Some(v) if v == want => {}
+            other => return Err(format!(
+                "创建后校验失败：disk.dataPartition.size={:?}，期望 {}", other, want)),
+        }
+    }
+    Ok(())
+}
+
+/// Pre-start checks (beta.141): AVD ini pointer, config.ini,
+/// image.sysdir exists, stale *.lock cleanup, disk-space warning.
+/// Returns warning strings; Err blocks the start with a clear reason.
+pub fn preflight_start(sdk_path: &PathBuf, avd_name: &str, device_dir: &PathBuf) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    let config_path = device_dir.join("config.ini");
+    let content = fs::read_to_string(&config_path).map_err(|e| format!(
+        "启动前检查失败：读不到 {}（{}）。手机数据目录可能已损坏或被移动。", config_path.display(), e))?;
+    // AVD ini pointer: auto-repair if missing/stale.
+    if let Some(home) = dirs::home_dir() {
+        let ini = home.join(".android").join("avd").join(format!("{}.ini", avd_name));
+        let want = device_dir.to_string_lossy().replace('\\', "/");
+        let ok = fs::read_to_string(&ini)
+            .map(|c| config_value(&c, "path").map(|p| p.replace('\\', "/") == want).unwrap_or(false))
+            .unwrap_or(false);
+        if !ok {
+            register_avd_at_path(avd_name, device_dir)
+                .map_err(|e| format!("启动前检查失败：修复 AVD ini 指针失败：{}", e))?;
+            warnings.push("已修复 AVD ini 指针".to_string());
+        }
+    }
+    if let Some(sysdir) = config_value(&content, "image.sysdir.1") {
+        let p = PathBuf::from(sysdir.replace('\\', "/"));
+        let resolved = if p.is_absolute() { p } else { sdk_path.join(p) };
+        if !resolved.exists() {
+            return Err(format!(
+                "启动前检查失败：系统镜像目录不存在：{}。请确认 SDK 路径与镜像安装完整。", resolved.display()));
+        }
+    } else {
+        return Err("启动前检查失败：config.ini 缺少 image.sysdir.1".into());
+    }
+    // Stale locks from a crashed/failed previous run.
+    if let Ok(entries) = fs::read_dir(device_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".lock") {
+                if fs::remove_file(e.path()).is_ok() {
+                    warnings.push(format!("已清理残留锁文件 {}", name));
+                }
+            }
+        }
+    }
+    // Disk space vs data partition (only when userdata not yet created
+    // at full size; warn rather than block for existing phones).
+    if let (Some(size), Some(free)) = (
+        config_value(&content, "disk.dataPartition.size")
+            .and_then(|v| parse_data_partition_size(&v)),
+        disk_free_bytes(device_dir),
+    ) {
+        let userdata = device_dir.join("userdata-qemu.img");
+        let existing = fs::metadata(&userdata).map(|m| m.len()).unwrap_or(0);
+        if existing < size && size - existing > free {
+            warnings.push(format!(
+                "磁盘剩余 {}，小于数据分区还需的 {}，首次启动可能失败，请清理磁盘或减小容量",
+                format_gb(free), format_gb(size - existing)));
+        }
+    }
+    Ok(warnings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +604,7 @@ mod tests {
         };
         let err = create_avd(
             &dir, "gamma_instance", "Gamma_Instance", 34, bad_abi,
-            "google_apis_playstore", None, None, None, None, false, &devices_dir,
+            "google_apis_playstore", None, None, None, None, false, &devices_dir, None,
         )
         .unwrap_err();
         assert!(err.contains("不能在"), "create_avd fails early with Chinese message: {}", err);
@@ -419,6 +628,45 @@ mod tests {
         assert!(out.contains("hw.gpu.enabled=yes"), "{}", out);
         assert!(out.contains("AvdId=laiyu_x"), "other lines preserved: {}", out);
         assert_eq!(out.matches("hw.ramSize=").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_partition_size_format_and_parse() {
+        assert_eq!(data_partition_size_value(10.0), "10G");
+        assert_eq!(data_partition_size_value(4.5), "4500M");
+        assert_eq!(parse_data_partition_size("10G"), Some(10_000_000_000));
+        assert_eq!(parse_data_partition_size("512M"), Some(512_000_000));
+        assert_eq!(parse_data_partition_size("bad"), None);
+    }
+
+    #[test]
+    fn validate_capacity_blocks_over_free() {
+        let dir = std::env::temp_dir();
+        // 1024GB cap check first
+        assert!(validate_capacity(2000.0, &dir).is_err());
+        assert!(validate_capacity(0.0, &dir).is_err());
+        assert!(validate_capacity(1.0, &dir).is_ok());
+    }
+
+    #[test]
+    fn preflight_cleans_stale_lock_and_checks_sysdir() {
+        let dir = std::env::temp_dir().join("enmulator-preflight-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let dev = dir.join("delta_device");
+        std::fs::create_dir_all(&dev).unwrap();
+        let img = dir.join("system-images/android-35/google_apis/x86_64");
+        std::fs::create_dir_all(&img).unwrap();
+        std::fs::write(dev.join("config.ini"),
+            "AvdId=laiyu_delta_device\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\ndisk.dataPartition.size=10G\n").unwrap();
+        std::fs::write(dev.join("multiinstance.lock"), "").unwrap();
+        let w = preflight_start(&dir, "laiyu_delta_device", &dev).unwrap();
+        assert!(!dev.join("multiinstance.lock").exists());
+        assert!(w.iter().any(|x| x.contains("multiinstance.lock")), "{:?}", w);
+        // Missing sysdir blocks.
+        std::fs::write(dev.join("config.ini"),
+            "image.sysdir.1=system-images/nope/\n").unwrap();
+        assert!(preflight_start(&dir, "laiyu_delta_device", &dev).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

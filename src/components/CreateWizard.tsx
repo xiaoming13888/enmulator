@@ -81,6 +81,11 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
   // offers — and defaults to — ABIs the local emulator can actually run.
   const [hostArch, setHostArch] = useState('');
   const [hardwareKeyboard, setHardwareKeyboard] = useState(true);
+  // Data partition capacity (beta.141): default 10G exceeded the
+  // target disk free space for Delta_Device and first boot failed.
+  const [capacityGb, setCapacityGb] = useState<number>(10);
+  const [customCapacity, setCustomCapacity] = useState('');
+  const [diskFree, setDiskFree] = useState<{ path: string; free_bytes: number | null } | null>(null);
 
   // ── UI state ──
   const [loading, setLoading] = useState(false);
@@ -121,8 +126,10 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
       invoke<SystemImage[]>('list_available_images_cmd'),
       invoke<FingerprintProfile[]>('list_profiles').catch(() => [] as FingerprintProfile[]),
       invoke<string>('get_host_arch').catch(() => ''),
+      invoke<{ path: string; free_bytes: number | null }>('get_devices_disk_free').catch(() => null),
     ])
-      .then(([imgs, fpProfiles, arch]) => {
+      .then(([imgs, fpProfiles, arch, free]) => {
+        setDiskFree(free);
         setImages(imgs);
         setProfiles(fpProfiles || []);
         setHostArch(arch);
@@ -302,6 +309,17 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
       setError('请选择完整的系统镜像（API、ABI 和变体）');
       return;
     }
+    const effectiveCapacityGb = customCapacity.trim()
+      ? parseFloat(customCapacity)
+      : capacityGb;
+    if (!effectiveCapacityGb || effectiveCapacityGb <= 0) {
+      setError('数据分区容量请输入大于 0 的数值（GB）');
+      return;
+    }
+    if (diskFree?.free_bytes != null && effectiveCapacityGb * 1e9 > diskFree.free_bytes) {
+      setError(`数据分区容量 ${effectiveCapacityGb}GB 超过目标磁盘剩余空间 ${(diskFree.free_bytes / 1e9).toFixed(1)}GB（${diskFree.path}），无法创建。请选更小的容量或清理磁盘。`);
+      return;
+    }
     setError('');
     setStatusMsg('');
     setDownloadLines([]);
@@ -354,6 +372,7 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
         tag,
         fingerprintProfile: selectedProfile || null,
         hardwareKeyboard,
+        dataPartitionGb: effectiveCapacityGb,
       });
       setName('');
       setSelectedProfile('');
@@ -629,6 +648,36 @@ export default function CreateWizard({ isOpen, onClose, onCreated }: CreateWizar
             {currentDescription && (
               <div className="image-desc">{currentDescription}</div>
             )}
+
+            <label>数据分区容量</label>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              {[4, 6, 10, 16, 32].map((gb) => (
+                <button
+                  key={gb}
+                  type="button"
+                  className={!customCapacity && capacityGb === gb ? 'btn-primary' : 'btn-secondary'}
+                  onClick={() => { setCapacityGb(gb); setCustomCapacity(''); }}
+                  disabled={busy}
+                >
+                  {gb}GB
+                </button>
+              ))}
+              <input
+                type="number"
+                min="1"
+                step="0.5"
+                placeholder="自定义 GB"
+                value={customCapacity}
+                onChange={(e) => setCustomCapacity(e.target.value)}
+                disabled={busy}
+                style={{ width: '110px' }}
+              />
+            </div>
+            <div className="image-desc">
+              {diskFree
+                ? `目标磁盘剩余空间：${diskFree.free_bytes != null ? `${(diskFree.free_bytes / 1e9).toFixed(1)}GB` : '未知'}（${diskFree.path}）。容量超过剩余空间将无法创建。`
+                : '目标磁盘剩余空间：读取中…'}
+            </div>
           </div>
         )}
 

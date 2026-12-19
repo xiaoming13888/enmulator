@@ -10,7 +10,7 @@ use std::time::Duration;
 /// A wrong-ABI emulator panics and exits within milliseconds, so 1s is
 /// ample to catch an immediate failure while adding no perceptible delay
 /// to a healthy start.
-const START_GRACE: Duration = Duration::from_secs(1);
+const START_GRACE: Duration = Duration::from_secs(3);
 
 
 /// Emulator command-line arguments (pure, unit-tested). The
@@ -184,6 +184,15 @@ impl EmulatorStore {
         let headless = opts.headless;
         let ramdisk = opts.ramdisk;
         let http_proxy = opts.http_proxy;
+        // beta.141 pre-start checks: AVD ini/config/sysdir, stale
+        // lock cleanup, disk-space warning (Delta_Device lesson).
+        let mut preflight_warnings: Vec<String> = Vec::new();
+        if let Some(dir) = &opts.device_dir {
+            if dir.join("config.ini").exists() {
+                preflight_warnings =
+                    crate::avd_manager::preflight_start(sdk_path, avd_name, dir)?;
+            }
+        }
         let emulator = sdk::get_emulator_path(sdk_path);
         let port = {
             let mut p = self.next_port.lock().unwrap();
@@ -211,6 +220,14 @@ impl EmulatorStore {
                     redacted_args(&args).join(" ")
                 ),
             );
+            if !preflight_warnings.is_empty() {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+                    for w in &preflight_warnings {
+                        let _ = writeln!(f, "[启动前检查] {}", w);
+                    }
+                }
+            }
         }
         let mut cmd = sdk::new_command(&emulator);
         cmd.args(&args);
@@ -222,6 +239,10 @@ impl EmulatorStore {
         // was never checked, so clicking Start on such an AVD looked like
         // nothing happened at all.
         cmd.stderr(Stdio::piped());
+        // beta.141: capture stdout as well — data-partition/disk
+        // failures print there, and discarding it left only the
+        // misleading ABI guess in the failure banner.
+        cmd.stdout(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("Failed to start: {}", e))?;
 
         // Grace period: if the child has already exited, it failed to boot
@@ -248,6 +269,14 @@ impl EmulatorStore {
             if let Some(mut err_pipe) = child.stderr.take() {
                 let _ = err_pipe.read_to_string(&mut detail);
             }
+            let mut out_detail = String::new();
+            if let Some(mut out_pipe) = child.stdout.take() {
+                let _ = out_pipe.read_to_string(&mut out_detail);
+            }
+            if !out_detail.trim().is_empty() {
+                if !detail.trim().is_empty() { detail.push('\n'); }
+                detail.push_str(&out_detail);
+            }
             if let Some(path) = &log_path {
                 use std::io::Write as _;
                 if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
@@ -257,7 +286,7 @@ impl EmulatorStore {
             let detail = detail.trim();
             if detail.is_empty() {
                 return Err(format!(
-                    "模拟器启动后立即退出（退出码：{}），未输出错误信息。请检查系统镜像的 ABI 是否与本机架构匹配。",
+                    "模拟器启动后立即退出（退出码：{}），stdout/stderr 均无输出。详情见设备目录 emulator.log。",
                     status
                 ));
             }
@@ -276,6 +305,27 @@ impl EmulatorStore {
         // background thread into emulator.log (beta.132; previously
         // discarded) so a full pipe can never block the emulator
         // and GPU/accel warnings stay visible.
+        if let Some(mut out_pipe) = child.stdout.take() {
+            let log_path_out = log_path.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let mut file = log_path_out.as_ref().and_then(|p| {
+                    std::fs::OpenOptions::new().append(true).open(p).ok()
+                });
+                let mut buf = [0u8; 4096];
+                loop {
+                    match out_pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Some(f) = file.as_mut() {
+                                let _ = f.write_all(&buf[..n]);
+                                let _ = f.flush();
+                            }
+                        }
+                    }
+                }
+            });
+        }
         if let Some(mut err_pipe) = child.stderr.take() {
             std::thread::spawn(move || {
                 use std::io::Write as _;

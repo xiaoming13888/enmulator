@@ -37,6 +37,7 @@ pub struct CreateDeviceRequest {
     pub api_level: u8,
     pub abi: Option<String>,
     pub tag: Option<String>,
+    pub data_partition_gb: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +91,7 @@ async fn create_device(
         None,
         false,
         &state.device_store.devices_dir,
+        body.data_partition_gb,
     ) {
         Ok(dev) => {
             state.device_store.insert(dev.clone());
