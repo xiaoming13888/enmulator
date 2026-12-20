@@ -89,6 +89,13 @@ public final class ImeiHook {
     /** Entry point called from native postAppSpecialize. */
     public static void init(String proc) {
         processName = proc == null ? "" : proc;
+        // beta.145: phone-process only. Client-side sCache wrapping
+        // crash-looped Settings (beta.144); the re-published binder
+        // from com.android.phone serves all clients. Fail open:
+        // any other process is left completely untouched.
+        if (!"com.android.phone".equals(processName)) {
+            return;
+        }
         try {
             Thread t = new Thread(new Runnable() {
                 @Override

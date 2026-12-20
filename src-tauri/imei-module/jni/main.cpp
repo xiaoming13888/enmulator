@@ -6,11 +6,15 @@
 // IMEI (persist.radio.imei) instead of the emulator modem's hardcoded
 // value. See ../README.md for the design and scope rationale.
 //
-// Scope: only processes that plausibly read the IMEI are injected
-// (Settings, phone, SystemUI, dialer/telecom, telephony providers,
-// shell, and any system-uid process), plus every process when
-// persist.laiyu.imei.scope=all. Denylisted processes are never
-// touched. Everything else dlcloses the module library.
+// Scope (beta.145): ONLY com.android.phone is injected. The wrapped
+// binders are re-published from the phone process, so clients
+// (Settings About, privileged apps) reach them through
+// ServiceManager without any client-side hook. beta.144 injected
+// every system-uid process; Settings then crash-looped on its
+// splash screen (inject com.android.settings ~12x in 2 min, no
+// rewrite) because the client-side sCache wrapper broke it.
+// Denylisted processes are never touched. Everything else
+// dlcloses the module library.
 
 #include <android/log.h>
 #include <fcntl.h>
@@ -45,38 +49,10 @@ std::string get_prop(const char *key) {
     return len > 0 ? std::string(buf, len) : std::string();
 }
 
-bool starts_with(const std::string &s, const char *prefix) {
-    size_t n = strlen(prefix);
-    return s.size() >= n && s.compare(0, n, prefix) == 0;
-}
-
 bool is_target_process(const std::string &name, int uid) {
-    if (get_prop("persist.laiyu.imei.scope") == "all") {
-        return true;
-    }
-    if (uid >= 0 && uid < 10000) {
-        return true; // system processes (Settings=1000, phone=1001, ...)
-    }
-    static const char *kPrefixes[] = {
-        "com.android.settings",
-        "com.android.phone",
-        "com.android.systemui",
-        "com.android.dialer",
-        "com.google.android.dialer",
-        "com.android.telecom",
-        "com.android.server.telecom",
-        "com.android.providers.telephony",
-        "com.android.shell",
-        "com.android.cellbroadcastreceiver",
-        "com.android.mms",
-        "com.google.android.apps.messaging",
-    };
-    for (const char *p : kPrefixes) {
-        if (starts_with(name, p)) {
-            return true;
-        }
-    }
-    return false;
+    (void)uid;
+    // Exact match only: com.android.phone hosts iphonesubinfo/phone.
+    return name == "com.android.phone";
 }
 
 std::string jstring_to_string(JNIEnv *env, jstring s) {
@@ -255,9 +231,7 @@ jstring native_get_prop(JNIEnv *env, jclass, jstring key) {
 }
 
 bool is_important_process() {
-    return g_process_name == "com.android.phone" ||
-           g_process_name == "com.android.settings" ||
-           g_process_name == "com.android.systemui";
+    return g_process_name == "com.android.phone";
 }
 
 void native_log(JNIEnv *env, jclass, jstring message) {

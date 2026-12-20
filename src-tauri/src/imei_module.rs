@@ -12,8 +12,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub const MODULE_VERSION: &str = "v1.2.2";
-pub const MODULE_VERSION_CODE: u32 = 122;
+pub const MODULE_VERSION: &str = "v1.2.3";
+pub const MODULE_VERSION_CODE: u32 = 123;
 const REMOTE_ZIP: &str = "/data/local/tmp/laiyu-imei.zip";
 const MODULE_DIR: &str = "/data/adb/modules/laiyu_imei";
 const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_imei";
