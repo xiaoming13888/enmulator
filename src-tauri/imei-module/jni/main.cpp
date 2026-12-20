@@ -207,6 +207,10 @@ public:
         g_process_name = jstring_to_string(env_, args->nice_name);
         int uid = args->uid;
         if (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST) {
+            LOGI("skip denylisted %s", g_process_name.c_str());
+            if (is_important_process()) {
+                companion_log(api_, "skip denylisted " + g_process_name + "\n");
+            }
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -253,8 +257,13 @@ private:
 // LaiyuPhone's status view (and the user, via adb) can confirm the
 // module actually loaded into Settings/phone after a reboot.
 void companion_handler(int client) {
-    char buf[512];
-    ssize_t n = read(client, buf, sizeof(buf) - 1);
+    char buf[4096];
+    ssize_t n = 0;
+    while (n < (ssize_t)sizeof(buf) - 1) {
+        ssize_t r = read(client, buf + n, sizeof(buf) - 1 - n);
+        if (r <= 0) break;
+        n += r;
+    }
     if (n <= 0) return;
     buf[n] = '\0';
     const char *path = "/data/adb/modules/laiyu_imei/imei.log";

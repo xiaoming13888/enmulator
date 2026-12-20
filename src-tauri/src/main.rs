@@ -424,6 +424,31 @@ fn stop_device(
     Ok(())
 }
 
+/// beta.142: per-phone restart (user request). Stop then cold start
+/// through the same start_device path, so patched ramdisk, proxy and
+/// identity re-apply exactly as a manual stop/start would.
+#[tauri::command]
+fn restart_device(
+    config: tauri::State<Arc<Mutex<Config>>>,
+    store: tauri::State<Arc<DeviceStore>>,
+    emu_store: tauri::State<Arc<EmulatorStore>>,
+    proxy_store: tauri::State<Arc<ProxyStore>>,
+    id: String,
+    headless: bool,
+) -> Result<u16, String> {
+    // stop_device is a no-op success when already stopped.
+    let _ = stop_device(
+        tauri::State::clone(&config),
+        tauri::State::clone(&store),
+        tauri::State::clone(&emu_store),
+        id.clone(),
+    );
+    // Give the emulator process/adb a moment to release the port and
+    // locks before relaunch (pre-start checks also clear stale locks).
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    start_device(config, store, emu_store, proxy_store, id, headless)
+}
+
 #[tauri::command]
 fn check_device_alive(
     config: tauri::State<Arc<Mutex<Config>>>,
@@ -3379,6 +3404,7 @@ fn main() {
             clone_device,
             start_device,
             stop_device,
+            restart_device,
             check_device_alive,
             sync_device_statuses,
             batch_start,

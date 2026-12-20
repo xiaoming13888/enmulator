@@ -12,8 +12,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub const MODULE_VERSION: &str = "v1.1.0";
-pub const MODULE_VERSION_CODE: u32 = 110;
+pub const MODULE_VERSION: &str = "v1.2.0";
+pub const MODULE_VERSION_CODE: u32 = 120;
 const REMOTE_ZIP: &str = "/data/local/tmp/laiyu-imei.zip";
 const MODULE_DIR: &str = "/data/adb/modules/laiyu_imei";
 const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_imei";
@@ -424,6 +424,18 @@ pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
         )),
     }
 
+    // beta.142: if denylist enforcement lists phone/settings, Zygisk
+    // skips those processes entirely. Remove only our two target
+    // packages from the denylist (no-op when not listed).
+    for pkg in ["com.android.phone", "com.android.settings"] {
+        let _ = adb_bridge::su_shell(
+            sdk_path,
+            serial,
+            &format!("magisk --denylist rm {} 2>/dev/null", pkg),
+        );
+    }
+    notes.push("已确保电话/设置不在 Magisk denylist 中".to_string());
+
     adb_bridge::push(sdk_path, serial, &zip.to_string_lossy(), REMOTE_ZIP)
         .map_err(|e| format!("推送 IMEI 模块失败：{}", e))?;
     let out = adb_bridge::magisk_install_module(sdk_path, serial, REMOTE_ZIP)
@@ -462,7 +474,7 @@ pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
     }
 
     Ok(format!(
-        "{}。\n⚠️ 必须重启手机后才生效（停止再启动，或在手机里重启）：\
+        "{}。\n⚠️ 必须重启手机后才生效（点手机顶部的「重启」按钮）：\
          Zygisk 在开机时注入设置/电话进程。重启后点「刷新状态」确认，\
          再到设置→关于手机看 IMEI；之后改 IMEI 只需「应用身份」，不用重装模块。",
         notes.join("；")

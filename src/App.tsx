@@ -36,6 +36,7 @@ export default function App() {
   const [globalError, setGlobalError] = useState<string | null>(null);
   // Config (default_headless) drives whether Start opens a window.
   const [config, setConfig] = useState<Config | null>(null);
+  const [restartingId, setRestartingId] = useState<string | null>(null);
 
   const loadDevices = useCallback(async () => {
     try {
@@ -104,6 +105,18 @@ export default function App() {
       await invoke('stop_device', { id });
     } catch (e: any) {
       showError(`停止手机失败：${e?.message ?? String(e)}`);
+    }
+    await loadDevices();
+  };
+
+  const handleRestart = async (id: string) => {
+    setRestartingId(id);
+    try {
+      await invoke('restart_device', { id, headless: config?.default_headless ?? true });
+    } catch (e: any) {
+      showError(`重启手机失败：${e?.message ?? String(e)}`);
+    } finally {
+      setRestartingId(null);
     }
     await loadDevices();
   };
@@ -342,6 +355,13 @@ export default function App() {
                   ) : (
                     <button className="btn-primary" onClick={() => handleStart(selectedDevice.id)}>启动</button>
                   )}
+                  <button
+                    className="btn-secondary"
+                    disabled={restartingId === selectedDevice.id}
+                    onClick={() => handleRestart(selectedDevice.id)}
+                  >
+                    {restartingId === selectedDevice.id ? '重启中…' : '重启'}
+                  </button>
                   <button className="btn-secondary" onClick={() => handleClone(selectedDevice.id)}>克隆</button>
                   <button className="btn-danger" onClick={() => handleDelete(selectedDevice.id)}>删除</button>
                 </div>

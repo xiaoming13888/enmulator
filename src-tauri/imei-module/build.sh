@@ -69,12 +69,19 @@ cp out/dex/classes.dex out/stage/hook.dex
 build_so() {
   local triple="$1" abi="$2"
   "$NDK_BIN/${triple}${API}-clang++" \
-    -O2 -fPIC -shared -std=c++17 \
+    -O2 -fPIC -shared -std=c++17 -static-libstdc++ \
     -fno-exceptions -fno-rtti \
     -Wall -Wextra \
     -I jni jni/main.cpp \
     -llog \
     -o "out/stage/zygisk/${abi}.so"
+  # beta.142: zygote cannot resolve the NDK libc++_shared.so (not a
+  # system library); a DT_NEEDED on it makes Zygisk dlopen fail
+  # silently and the module never injects. Static-link libc++ and
+  # fail the build if the dependency ever comes back.
+  if "$NDK_BIN/llvm-readelf" -d "out/stage/zygisk/${abi}.so" | grep -q 'libc++_shared'; then
+    echo "ERROR: zygisk/${abi}.so depends on libc++_shared.so" >&2; exit 1
+  fi
   "$NDK_BIN/llvm-strip" "out/stage/zygisk/${abi}.so"
   echo "built zygisk/${abi}.so"
 }
