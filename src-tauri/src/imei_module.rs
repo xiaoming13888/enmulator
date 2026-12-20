@@ -12,8 +12,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub const MODULE_VERSION: &str = "v1.2.0";
-pub const MODULE_VERSION_CODE: u32 = 120;
+pub const MODULE_VERSION: &str = "v1.2.1";
+pub const MODULE_VERSION_CODE: u32 = 121;
 const REMOTE_ZIP: &str = "/data/local/tmp/laiyu-imei.zip";
 const MODULE_DIR: &str = "/data/adb/modules/laiyu_imei";
 const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_imei";
@@ -29,6 +29,12 @@ pub struct ImeiModuleStatus {
     /// Installed into modules_update: takes effect after reboot.
     pub module_pending_reboot: bool,
     pub module_disabled: bool,
+    /// beta.143: exact on-disk state — "installed" / "absent" /
+    /// "disabled" / "remove_flag" / "update_flag" / "pending_update".
+    pub module_state: String,
+    /// beta.143: `ls` of modules/ + modules_update/ (names + flags),
+    /// so a screenshot shows the exact on-disk state.
+    pub disk_evidence: Option<String>,
     pub bundled_version_code: u32,
     pub needs_update: bool,
     pub prop_imei: String,
@@ -200,9 +206,41 @@ pub fn status(sdk_path: &PathBuf, serial: &str) -> ImeiModuleStatus {
                 .and_then(parse_module_version_code)
         });
     let module_installed = installed_prop.is_some() || pending_prop.is_some();
-    let module_disabled = magisk
-        && (su_test(sdk_path, serial, &format!("{}/disable", MODULE_DIR))
-            || su_test(sdk_path, serial, &format!("{}/remove", MODULE_DIR)));
+    let flag_disable = magisk && su_test(sdk_path, serial, &format!("{}/disable", MODULE_DIR));
+    let flag_remove = magisk && su_test(sdk_path, serial, &format!("{}/remove", MODULE_DIR));
+    let flag_update = magisk && su_test(sdk_path, serial, &format!("{}/update", MODULE_DIR));
+    let module_disabled = flag_disable || flag_remove;
+    // beta.143: name the exact on-disk state. beta.142's install went
+    // through Magisk's modules_update staging; an abrupt power-off
+    // lost the staging while the update flag survived, Magisk dropped
+    // the module at boot, and status could only say "未安装" with no
+    // evidence of what was actually on disk.
+    let module_state = if flag_remove {
+        "remove_flag"
+    } else if flag_disable {
+        "disabled"
+    } else if module_pending_reboot {
+        "pending_update"
+    } else if flag_update {
+        "update_flag"
+    } else if installed_prop.is_some() {
+        "installed"
+    } else {
+        "absent"
+    }
+    .to_string();
+    let disk_evidence = if magisk {
+        adb_bridge::su_shell(
+            sdk_path,
+            serial,
+            "echo '[modules]'; ls /data/adb/modules 2>&1;              echo '[modules/laiyu_imei]'; ls -a /data/adb/modules/laiyu_imei 2>&1;              echo '[modules_update]'; ls /data/adb/modules_update 2>&1;              echo '[modules_update/laiyu_imei]'; ls -a /data/adb/modules_update/laiyu_imei 2>&1",
+        )
+        .ok()
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty())
+    } else {
+        None
+    };
 
     let prop_imei = adb_bridge::getprop(sdk_path, serial, "persist.radio.imei")
         .unwrap_or_default();
@@ -249,6 +287,8 @@ pub fn status(sdk_path: &PathBuf, serial: &str) -> ImeiModuleStatus {
         module_version_code,
         module_pending_reboot,
         module_disabled,
+        &module_state,
+        disk_evidence.as_deref(),
         &prop_imei,
         telephony_imei.as_deref(),
         android_api,
@@ -263,6 +303,8 @@ pub fn status(sdk_path: &PathBuf, serial: &str) -> ImeiModuleStatus {
         module_version_code,
         module_pending_reboot,
         module_disabled,
+        module_state,
+        disk_evidence,
         bundled_version_code: MODULE_VERSION_CODE,
         needs_update: needs_update(module_version_code),
         prop_imei,
@@ -284,6 +326,8 @@ fn summarize(
     module_version_code: Option<u32>,
     module_pending_reboot: bool,
     module_disabled: bool,
+    module_state: &str,
+    disk_evidence: Option<&str>,
     prop_imei: &str,
     telephony_imei: Option<&str>,
     android_api: Option<u32>,
@@ -313,8 +357,10 @@ fn summarize(
         Some(false) => parts.push("Zygisk 未启用（安装模块时会自动开启，需重启生效）".to_string()),
         None => parts.push("Zygisk 状态未知".to_string()),
     }
-    if module_disabled {
-        parts.push("IMEI 模块已被禁用/标记移除，请在 Magisk App 里恢复后重启".to_string());
+    if module_state == "remove_flag" {
+        parts.push("IMEI 模块被标记移除（remove 标记在磁盘上），重启后会被 Magisk 删除：请点「重装 IMEI 模块」直接重装（会清掉标记）再重启".to_string());
+    } else if module_state == "disabled" {
+        parts.push("IMEI 模块已被禁用（disable 标记在磁盘上）：请点「重装 IMEI 模块」直接重装（会清掉标记）再重启".to_string());
     } else if module_pending_reboot {
         parts.push(format!(
             "IMEI 模块已安装（versionCode {}），重启手机后生效",
@@ -334,8 +380,16 @@ fn summarize(
                 module_version_code.unwrap_or(0)
             ));
         }
+    } else if module_state == "update_flag" {
+        parts.push("IMEI 模块目录只剩 update 标记、模块本体不在磁盘上（上次安装的暂存已丢失）：请点「重装 IMEI 模块」直接装入 modules/ 再重启".to_string());
     } else {
-        parts.push("IMEI 模块未安装：点「安装/更新 IMEI 模块」，装完重启手机".to_string());
+        parts.push("IMEI 模块未安装（modules/ 与 modules_update/ 均无 laiyu_imei）：点「安装/更新 IMEI 模块」，装完重启手机".to_string());
+    }
+    if let Some(ev) = disk_evidence {
+        parts.push(format!(
+            "磁盘证据（模块状态 {}）：\n{}",
+            module_state, ev
+        ));
     }
     // beta.140: name the exact stage from the module log instead of
     // a generic "installed" — beta.139 failed silently with no
@@ -401,9 +455,18 @@ pub fn bundled_module_zip() -> Option<PathBuf> {
 }
 
 /// Install or update the module: enable Zygisk, push the bundled zip,
-/// `magisk --install-module`, verify the staged module.prop.
-/// The caller must reboot the phone afterwards (Zygisk injection and
-/// Magisk's modules_update merge both happen at boot).
+/// then install DETERMINISTICALLY straight into
+/// /data/adb/modules/laiyu_imei and `sync` before returning.
+///
+/// beta.143: do NOT use `magisk --install-module`. That stages into
+/// modules_update/ + an `update` flag in modules/, merged at boot.
+/// The emulator stop path used to power off abruptly (emu kill +
+/// immediate child.kill, no guest sync), which lost the unflushed
+/// staging; the flag survived, Magisk dropped the module entirely
+/// at boot, and after restart the module was simply gone
+/// (Delta_Station beta.142). Direct install + sync leaves nothing
+/// pending a boot merge. Reboot is still required for Zygisk
+/// injection into phone/settings.
 pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
     if !adb_bridge::has_magisk(sdk_path, serial) {
         return Err(format!(
@@ -438,36 +501,54 @@ pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
 
     adb_bridge::push(sdk_path, serial, &zip.to_string_lossy(), REMOTE_ZIP)
         .map_err(|e| format!("推送 IMEI 模块失败：{}", e))?;
-    let out = adb_bridge::magisk_install_module(sdk_path, serial, REMOTE_ZIP)
-        .map_err(|e| format!("Magisk 安装 IMEI 模块失败：{}", e))?;
 
-    // Verify what Magisk staged (modules_update until reboot, or
-    // modules/ if it merged immediately).
-    let staged = su_cat(
-        sdk_path,
-        serial,
-        &format!("{}/module.prop", MODULE_UPDATE_DIR),
-    )
-    .or_else(|| su_cat(sdk_path, serial, &format!("{}/module.prop", MODULE_DIR)));
-    let staged_code = staged.as_deref().and_then(parse_module_version_code);
-    match staged_code {
+    // One root shell script: unzip to a temp dir (Magisk busybox
+    // first, then system unzip/toybox), verify the staged prop,
+    // replace the module dir in place, clear disable/remove/update
+    // flags AND any stale modules_update staging (a leftover staging
+    // would merge over this install at boot), restore imei.log,
+    // fix perms/context, then sync so an abrupt power-off cannot
+    // lose the install. No single quotes inside (su_shell wraps).
+    let script = format!(
+        "set -e;          MOD={mod_dir}; UPD={upd_dir}; STAGE=/data/local/tmp/laiyu-imei-stage;          rm -rf $STAGE; mkdir -p $STAGE;          if [ -x /data/adb/magisk/busybox ]; then /data/adb/magisk/busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v busybox >/dev/null 2>&1; then busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v unzip >/dev/null 2>&1; then unzip -o {zip} -d $STAGE >/dev/null;          else toybox unzip -o {zip} -d $STAGE >/dev/null; fi;          test -f $STAGE/module.prop;          grep -q versionCode={code} $STAGE/module.prop;          if [ -f $MOD/imei.log ]; then cp $MOD/imei.log /data/local/tmp/laiyu-imei.log.bak; fi;          rm -rf $MOD $UPD; mkdir -p /data/adb/modules; mv $STAGE $MOD;          rm -f $MOD/disable $MOD/remove $MOD/update;          if [ -f /data/local/tmp/laiyu-imei.log.bak ]; then cp /data/local/tmp/laiyu-imei.log.bak $MOD/imei.log; rm -f /data/local/tmp/laiyu-imei.log.bak; fi;          chown -R 0:0 $MOD;          find $MOD -type d -exec chmod 0755 {{}} +;          find $MOD -type f -exec chmod 0644 {{}} +;          chmod 0755 $MOD/*.sh $MOD/META-INF/com/google/android/update-binary 2>/dev/null || true;          chcon -R u:object_r:system_file:s0 $MOD 2>/dev/null || true;          sync; sync /data 2>/dev/null || true; sync;          echo LAIYU_IMEI_INSTALLED; cat $MOD/module.prop; ls -a $MOD",
+        mod_dir = MODULE_DIR,
+        upd_dir = MODULE_UPDATE_DIR,
+        zip = REMOTE_ZIP,
+        code = MODULE_VERSION_CODE,
+    );
+    let out = adb_bridge::su_shell(sdk_path, serial, &script)
+        .map_err(|e| format!("直接安装 IMEI 模块到 {} 失败：{}", MODULE_DIR, e))?;
+    if !out.contains("LAIYU_IMEI_INSTALLED") {
+        return Err(format!(
+            "IMEI 模块直接安装未完成（无完成标记），设备输出：{}",
+            out.trim()
+        ));
+    }
+
+    // Read back from modules/ itself (never modules_update): the
+    // exact directory Magisk loads at boot.
+    let installed = su_cat(sdk_path, serial, &format!("{}/module.prop", MODULE_DIR));
+    let installed_code = installed.as_deref().and_then(parse_module_version_code);
+    match installed_code {
         Some(code) if code >= MODULE_VERSION_CODE => {
             notes.push(format!(
-                "IMEI 模块 {}（versionCode {}）已安装",
-                MODULE_VERSION, code
+                "IMEI 模块 {}（versionCode {}）已直接装入 {} 并 sync 落盘（不走 modules_update 暂存）",
+                MODULE_VERSION, code, MODULE_DIR
             ));
         }
-        Some(code) => {
+        other => {
+            let evidence = adb_bridge::su_shell(
+                sdk_path,
+                serial,
+                "ls -a /data/adb/modules/laiyu_imei 2>&1; ls -a /data/adb/modules_update/laiyu_imei 2>&1",
+            )
+            .unwrap_or_default();
             return Err(format!(
-                "IMEI 模块安装后回读 versionCode {}，低于内置 {}，请查看 Magisk 输出：{}",
-                code,
+                "IMEI 模块安装后从 {} 回读 versionCode {:?}，与内置 {} 不符。磁盘证据：{}；安装输出：{}",
+                MODULE_DIR,
+                other,
                 MODULE_VERSION_CODE,
-                out.trim()
-            ));
-        }
-        None => {
-            return Err(format!(
-                "IMEI 模块安装后未能回读 module.prop，请查看 Magisk 输出：{}",
+                evidence.trim(),
                 out.trim()
             ));
         }
@@ -475,9 +556,10 @@ pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
 
     Ok(format!(
         "{}。\n⚠️ 必须重启手机后才生效（点手机顶部的「重启」按钮）：\
-         Zygisk 在开机时注入设置/电话进程。重启后点「刷新状态」确认，\
-         再到设置→关于手机看 IMEI；之后改 IMEI 只需「应用身份」，不用重装模块。",
-        notes.join("；")
+         Zygisk 在开机时注入设置/电话进程。重启后先点「刷新状态」确认模块仍在（{}），\
+         再「应用身份」，到设置→关于手机看 IMEI；之后改 IMEI 只需「应用身份」，不用重装模块。",
+        notes.join("；"),
+        MODULE_VERSION
     ))
 }
 
@@ -529,7 +611,7 @@ mod tests {
     #[test]
     fn summarize_without_magisk_gives_root_guidance() {
         let s = summarize(false, None, None, false, None, false, false,
-                          "", None, Some(35), None);
+                          "absent", None, "", None, Some(35), None);
         assert!(s.contains("未检测到 Magisk"));
         assert!(s.contains("运行中"), "guidance must say running device: {}", s);
         assert!(!s.contains("停机"), "no contradictory stop-first copy: {}", s);
@@ -540,6 +622,7 @@ mod tests {
     fn summarize_installed_and_matching() {
         let s = summarize(true, Some((28, 1)), Some(true), true,
                           Some(MODULE_VERSION_CODE), false, false,
+                          "installed", None,
                           "867400022047199", Some("867400022047199"), Some(35),
                           Some("inject com.android.phone uid=1001\nrewrite iphonesubinfo slot=0"));
         assert!(s.contains("Zygisk 已启用"));
@@ -548,11 +631,33 @@ mod tests {
     }
 
     #[test]
+    fn summarize_distinguishes_disk_states_with_evidence() {
+        // beta.142 Delta_Station: staging lost, update flag left.
+        let s = summarize(true, Some((30, 6)), Some(true), false,
+                          None, false, false,
+                          "update_flag", Some("[modules/laiyu_imei]\n. .. update"),
+                          "359468585442771", None, Some(35), None);
+        assert!(s.contains("只剩 update 标记"), "{}", s);
+        assert!(s.contains("磁盘证据"), "{}", s);
+        let s = summarize(true, Some((30, 6)), Some(true), true,
+                          Some(MODULE_VERSION_CODE), false, true,
+                          "remove_flag", None,
+                          "359468585442771", None, Some(35), None);
+        assert!(s.contains("标记移除"), "{}", s);
+        let s = summarize(true, Some((30, 6)), Some(true), false,
+                          None, false, false,
+                          "absent", None,
+                          "359468585442771", None, Some(35), None);
+        assert!(s.contains("均无 laiyu_imei"), "{}", s);
+    }
+
+    #[test]
     fn summarize_no_inject_lines_says_zygisk_not_injected() {
         // beta.139 exact state: installed, Zygisk on, log has only
         // post-fs-data lines, readback still stock.
         let s = summarize(true, Some((30, 6)), Some(true), true,
                           Some(MODULE_VERSION_CODE), false, false,
+                          "installed", None,
                           "359468585442771", Some("867400022047199"), Some(35),
                           Some("post-fs-data boot\nboot_completed=1"));
         assert!(s.contains("Zygisk 未注入"), "{}", s);

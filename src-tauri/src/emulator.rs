@@ -12,6 +12,35 @@ use std::time::Duration;
 /// to a healthy start.
 const START_GRACE: Duration = Duration::from_secs(3);
 
+/// Run a command best-effort with a hard timeout (beta.143 guest
+/// sync before power-off). Output is discarded; on timeout the
+/// child is killed so callers never hang on a wedged guest/adb.
+fn run_with_timeout(program: &PathBuf, args: &[&str], timeout: Duration) {
+    let mut child = match sdk::new_command(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
 
 /// Emulator command-line arguments (pure, unit-tested). The
 /// per-device patched ramdisk is passed with `-ramdisk` only when
@@ -354,12 +383,38 @@ impl EmulatorStore {
     pub fn stop(&self, sdk_path: &PathBuf, avd_name: &str, port: u16) {
         let adb = sdk::get_adb_path(sdk_path);
         let serial = format!("emulator-{}", port);
+        // beta.143: flush guest writes BEFORE power-off. The old
+        // emu-kill + immediate child.kill() was an abrupt power cut:
+        // unflushed /data writes (e.g. a just-installed Magisk
+        // module) were lost and the module vanished after restart.
+        // Best-effort and timeout-bounded so a wedged guest cannot
+        // hang the stop/restart path.
+        run_with_timeout(
+            &adb,
+            &["-s", &serial, "shell", "sync; sync /data 2>/dev/null; sync"],
+            Duration::from_secs(8),
+        );
         let _ = sdk::new_command(&adb)
             .args(["-s", &serial, "emu", "avd", "snapshot", "delete", "default_boot"])
             .output();
         let _ = sdk::new_command(&adb).args(["-s", &serial, "emu", "kill"]).output();
         if let Some(mut child) = self.processes.lock().unwrap().remove(avd_name) {
-            let _ = child.kill();
+            // Give the emulator up to ~10s to shut down cleanly
+            // (flush disk images) before forcing it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
     }
 

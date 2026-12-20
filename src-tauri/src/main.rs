@@ -3018,7 +3018,9 @@ fn imei_module_status(
 }
 
 /// Install/update the bundled Laiyu IMEI module (enables Zygisk,
-/// pushes laiyu-imei.zip, magisk --install-module). Reboot required.
+/// pushes laiyu-imei.zip, installs directly into
+/// /data/adb/modules/laiyu_imei + sync; beta.143, no modules_update
+/// staging). Reboot required for Zygisk injection.
 #[tauri::command]
 fn install_imei_module(
     config: tauri::State<Arc<Mutex<Config>>>,

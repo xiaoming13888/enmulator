@@ -84,6 +84,8 @@ interface ImeiModuleStatus {
   module_version_code: number | null;
   module_pending_reboot: boolean;
   module_disabled: boolean;
+  module_state: string;
+  disk_evidence: string | null;
   bundled_version_code: number;
   needs_update: boolean;
   prop_imei: string;
@@ -484,6 +486,7 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
               {moduleStatus.log_tail ? `\n模块日志（尾部）：\n${moduleStatus.log_tail}` : ''}
               {moduleStatus.denylist_status ? `\ndenylist 状态：${moduleStatus.denylist_status}` : ''}
               {moduleStatus.logcat_tail ? `\nlogcat LaiyuImei（尾部）：\n${moduleStatus.logcat_tail}` : ''}
+              {moduleStatus.disk_evidence ? `\n磁盘证据（${moduleStatus.module_state}）：\n${moduleStatus.disk_evidence}` : ''}
             </span>
           </div>
         )}
