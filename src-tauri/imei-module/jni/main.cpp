@@ -15,9 +15,13 @@
 #include <android/log.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <map>
+#include <mutex>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -116,8 +120,136 @@ void companion_log(zygisk::Api *api, const std::string &line) {
     close(fd);
 }
 
+// ---- beta.144: companion value channel ----
+//
+// beta.143 evidence (Delta_Station): module injected, binders
+// republished, but every reply passed through with no valid custom
+// value while persist.radio.imei was set. com.android.phone cannot
+// read persist.radio.* from its own process (SELinux property
+// context), so __system_property_get in-process returns empty. The
+// root companion can read both the properties and
+// /data/adb/modules/laiyu_imei/identity.txt (written by LaiyuPhone
+// on 应用身份 and by post-fs-data.sh at boot), so values are fetched
+// from the companion ("GETVALS\n" -> key=value lines), cached here,
+// and refreshed at most once per 5 s on the binder path so an
+// identity change applies without a process restart. A failed fetch
+// keeps the previous cache; a direct property read remains the
+// fallback when the cache has no value.
+
+std::map<std::string, std::string> g_values;      // imei/imei2/meid/phone
+std::map<std::string, std::string> g_value_src;   // file/prop/empty
+std::mutex g_values_mutex;
+time_t g_values_fetched_at = 0;
+
+std::string mask_value(const std::string &v) {
+    if (v.size() <= 4) return "****";
+    return "****" + v.substr(v.size() - 4);
+}
+
+// Fetch values from the companion. Returns true when a reply was
+// parsed (cache replaced, even if values are empty — the companion
+// is authoritative); false keeps the old cache.
+bool companion_fetch_values(zygisk::Api *api) {
+    int fd = api->connectCompanion();
+    if (fd < 0) return false;
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    const char *req = "GETVALS\n";
+    if (write(fd, req, strlen(req)) < 0) {
+        close(fd);
+        return false;
+    }
+    shutdown(fd, SHUT_WR); // companion reads to EOF, then replies
+    std::string reply;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        reply.append(buf, n);
+        if (reply.size() > 8192) break;
+    }
+    close(fd);
+    if (reply.empty()) return false;
+    std::map<std::string, std::string> values;
+    std::map<std::string, std::string> src;
+    size_t pos = 0;
+    while (pos < reply.size()) {
+        size_t eol = reply.find('\n', pos);
+        std::string line = reply.substr(
+            pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = eol == std::string::npos ? reply.size() : eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        if (k == "imei" || k == "imei2" || k == "meid" || k == "phone") {
+            values[k] = v;
+        } else if (k.size() > 4 && k.compare(k.size() - 4, 4, "_src") == 0) {
+            src[k.substr(0, k.size() - 4)] = v;
+        }
+    }
+    if (values.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_values_mutex);
+    g_values = values;
+    g_value_src = src;
+    g_values_fetched_at = time(nullptr);
+    return true;
+}
+
+// Throttled refresh: at most one companion round-trip per 5 s, and
+// never block a binder thread behind another thread's refresh.
+void refresh_values_throttled(zygisk::Api *api) {
+    if (api == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(g_values_mutex);
+        if (time(nullptr) - g_values_fetched_at < 5) return;
+        // Claim the slot before dropping the lock so concurrent
+        // binder threads do not stampede the companion.
+        g_values_fetched_at = time(nullptr);
+    }
+    companion_fetch_values(api);
+}
+
+std::string cached_value(const std::string &key) {
+    std::lock_guard<std::mutex> lock(g_values_mutex);
+    auto it = g_values.find(key);
+    return it == g_values.end() ? std::string() : it->second;
+}
+
+std::string values_summary() {
+    std::lock_guard<std::mutex> lock(g_values_mutex);
+    std::string out;
+    for (const char *k : {"imei", "imei2", "meid", "phone"}) {
+        auto it = g_values.find(k);
+        auto st = g_value_src.find(k);
+        if (!out.empty()) out += " ";
+        out += k;
+        out += "=";
+        out += (it == g_values.end() || it->second.empty())
+                   ? "<empty>"
+                   : mask_value(it->second);
+        out += "(";
+        out += st == g_value_src.end() ? "?" : st->second;
+        out += ")";
+    }
+    return out;
+}
+
 jstring native_get_prop(JNIEnv *env, jclass, jstring key) {
     std::string k = jstring_to_string(env, key);
+    const char *cache_key = nullptr;
+    if (k == "persist.radio.imei") cache_key = "imei";
+    else if (k == "persist.radio.imei2") cache_key = "imei2";
+    else if (k == "persist.radio.meid") cache_key = "meid";
+    else if (k == "gsm.sim.phone_number") cache_key = "phone";
+    if (cache_key != nullptr) {
+        refresh_values_throttled(g_api);
+        std::string v = cached_value(cache_key);
+        if (!v.empty()) return env->NewStringUTF(v.c_str());
+    }
     std::string v = get_prop(k.c_str());
     return env->NewStringUTF(v.c_str());
 }
@@ -229,9 +361,17 @@ public:
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
+        // beta.144: fetch identity values from the root companion
+        // before specialization (zygote context, companion always
+        // reachable); the binder path refreshes throttled after that.
+        bool fetched = companion_fetch_values(api_);
         if (is_important_process()) {
             companion_log(api_, "inject " + g_process_name +
                                     " uid=" + std::to_string(uid) + "\n");
+            companion_log(api_, "vals fetch " +
+                                    std::string(fetched ? "ok " : "FAILED ") +
+                                    values_summary() + " in " +
+                                    g_process_name + "\n");
         }
     }
 
@@ -253,9 +393,45 @@ private:
     JNIEnv *env_ = nullptr;
 };
 
-// Root companion: appends injection events to the module log file so
-// LaiyuPhone's status view (and the user, via adb) can confirm the
-// module actually loaded into Settings/phone after a reboot.
+// Parse identity.txt (key=value lines: imei/imei2/meid/phone).
+std::map<std::string, std::string> read_identity_file() {
+    std::map<std::string, std::string> out;
+    int fd = open("/data/adb/modules/laiyu_imei/identity.txt",
+                  O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return out;
+    std::string content;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        content.append(buf, n);
+        if (content.size() > 8192) break;
+    }
+    close(fd);
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t eol = content.find('\n', pos);
+        std::string line = content.substr(
+            pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = eol == std::string::npos ? content.size() : eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        if (k == "imei" || k == "imei2" || k == "meid" || k == "phone") {
+            out[k] = line.substr(eq + 1);
+        }
+    }
+    return out;
+}
+
+// Root companion, two protocols on the same socket:
+//  - "GETVALS\n" (beta.144): reply key=value lines (+ <key>_src=
+//    file/prop/empty) for imei/imei2/meid/phone. identity.txt is
+//    authoritative per key; the persist.radio.* / gsm.* properties
+//    (readable here as root, unlike in com.android.phone) fill gaps.
+//  - anything else: append the line to the module log file so
+//    LaiyuPhone's status view (and the user, via adb) can confirm
+//    the module actually loaded into Settings/phone after a reboot.
 void companion_handler(int client) {
     char buf[4096];
     ssize_t n = 0;
@@ -266,6 +442,42 @@ void companion_handler(int client) {
     }
     if (n <= 0) return;
     buf[n] = '\0';
+    if (strncmp(buf, "GETVALS", 7) == 0) {
+        std::map<std::string, std::string> file = read_identity_file();
+        static const struct {
+            const char *key;
+            const char *prop;
+        } kKeys[] = {
+            {"imei", "persist.radio.imei"},
+            {"imei2", "persist.radio.imei2"},
+            {"meid", "persist.radio.meid"},
+            {"phone", "gsm.sim.phone_number"},
+        };
+        std::string reply;
+        for (const auto &k : kKeys) {
+            std::string v;
+            const char *src = "empty";
+            auto it = file.find(k.key);
+            if (it != file.end() && !it->second.empty()) {
+                v = it->second;
+                src = "file";
+            } else {
+                v = get_prop(k.prop);
+                if (!v.empty()) src = "prop";
+            }
+            reply += k.key;
+            reply += "=";
+            reply += v;
+            reply += "\n";
+            reply += k.key;
+            reply += "_src=";
+            reply += src;
+            reply += "\n";
+        }
+        ssize_t ignored = write(client, reply.data(), reply.size());
+        (void)ignored;
+        return;
+    }
     const char *path = "/data/adb/modules/laiyu_imei/imei.log";
     struct stat st;
     if (stat(path, &st) == 0 && st.st_size > 256 * 1024) {

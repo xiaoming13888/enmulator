@@ -377,6 +377,15 @@ fn start_device(
             }
             if let Some(fp) = profile {
                 let _ = fingerprint::apply_to_device(&sdk, &serial, &fp);
+                // beta.144: identity.txt for the IMEI module companion.
+                let _ = imei_module::write_identity_file(
+                    &sdk,
+                    &serial,
+                    Some(&fp.imei),
+                    Some(&fp.imei2),
+                    Some(&fp.meid),
+                    Some(&fp.phone_number),
+                );
             } else if let Some(identity) = identity {
                 // Manual identity without a fingerprint profile: re-apply
                 // the properties and restart radio so telephony
@@ -393,6 +402,15 @@ fn start_device(
                         let _ = adb_bridge::setprop(&sdk, &serial, &key, &value);
                     }
                 }
+                // beta.144: identity.txt for the IMEI module companion.
+                let _ = imei_module::write_identity_file(
+                    &sdk,
+                    &serial,
+                    identity.imei.as_deref(),
+                    identity.imei2.as_deref(),
+                    identity.meid.as_deref(),
+                    identity.phone_number.as_deref(),
+                );
                 if let Err(e) = adb_bridge::restart_radio(&sdk, &serial, use_magisk) {
                     eprintln!("identity re-apply: radio restart failed: {}", e);
                 }
@@ -927,6 +945,16 @@ fn apply_profile(
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
     let serial = format!("emulator-{}", dev.port);
     let result = fingerprint::apply_to_device(&sdk_path, &serial, &profile)?;
+    // beta.144: keep the IMEI module's identity.txt in sync (see
+    // set_device_identity). Best-effort.
+    let _ = imei_module::write_identity_file(
+        &sdk_path,
+        &serial,
+        Some(&profile.imei),
+        Some(&profile.imei2),
+        Some(&profile.meid),
+        Some(&profile.phone_number),
+    );
     // Persist the profile identity so it is re-applied after reboot,
     // same as a manually applied identity.
     let opt = |v: &String| if v.is_empty() { None } else { Some(v.clone()) };
@@ -1017,6 +1045,20 @@ fn set_device_identity(
     }
     if let Some(v) = &sim_serial { set_prop("gsm.sim.serial", v)?; }
 
+    // beta.144: also write identity.txt into the IMEI module dir.
+    // com.android.phone cannot read persist.radio.* itself (SELinux
+    // property context — beta.143 pass-through), so the module's
+    // root companion serves values from this file. Best-effort; the
+    // note is appended to the result message below.
+    let identity_file_note = imei_module::write_identity_file(
+        &sdk_path,
+        &serial,
+        imei.as_deref(),
+        imei2.as_deref(),
+        meid.as_deref(),
+        phone_number.as_deref(),
+    );
+
     // Persist the identity so it is re-applied after the next boot.
     store.set_identity(&device_id, crate::device::DeviceIdentity {
         imei: imei.clone(),
@@ -1085,6 +1127,7 @@ fn set_device_identity(
             msg.push_str("；未能回读系统 IMEI，请到设置→关于手机确认（若仍 Unknown，请重启手机后再看）");
         }
     }
+    msg.push_str(&format!("；{}", identity_file_note));
     Ok(msg)
 }
 

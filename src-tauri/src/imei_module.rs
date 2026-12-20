@@ -12,8 +12,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub const MODULE_VERSION: &str = "v1.2.1";
-pub const MODULE_VERSION_CODE: u32 = 121;
+pub const MODULE_VERSION: &str = "v1.2.2";
+pub const MODULE_VERSION_CODE: u32 = 122;
 const REMOTE_ZIP: &str = "/data/local/tmp/laiyu-imei.zip";
 const MODULE_DIR: &str = "/data/adb/modules/laiyu_imei";
 const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_imei";
@@ -121,6 +121,54 @@ pub fn magisk_too_old_for_android(
     match (magisk_version, android_api) {
         (Some((major, _)), Some(api)) => api >= 35 && major < 27,
         _ => false,
+    }
+}
+
+/// beta.144: identity.txt in the module dir is the authoritative
+/// value channel — the module's root companion serves it to the hook
+/// because com.android.phone cannot read persist.radio.* itself
+/// (SELinux property context; beta.143 passed through empty).
+/// Written on every identity apply, sync'd so an abrupt power-off
+/// cannot lose it. Best-effort: returns a short Chinese note for the
+/// apply result message, never fails the apply. Only writes when
+/// the module dir exists (never create a bare module dir Magisk
+/// would trip over).
+pub fn write_identity_file(
+    sdk_path: &PathBuf,
+    serial: &str,
+    imei: Option<&str>,
+    imei2: Option<&str>,
+    meid: Option<&str>,
+    phone: Option<&str>,
+) -> String {
+    // Values land in a root shell script: keep only identifier chars.
+    let clean = |v: Option<&str>| -> String {
+        v.unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '*' | '#' | ' ' | '-'))
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let script = format!(
+        "if [ -d {dir} ]; then printf 'imei={imei}\\nimei2={imei2}\\nmeid={meid}\\nphone={phone}\\n' > {dir}/identity.txt && chmod 0644 {dir}/identity.txt && sync && echo LAIYU_IDENTITY_FILE_OK; else echo LAIYU_IDENTITY_FILE_NO_MODULE; fi",
+        dir = MODULE_DIR,
+        imei = clean(imei),
+        imei2 = clean(imei2),
+        meid = clean(meid),
+        phone = clean(phone),
+    );
+    let out = adb_bridge::su_shell(sdk_path, serial, &script)
+        .or_else(|_| adb_bridge::shell(sdk_path, serial, &script));
+    match out {
+        Ok(o) if o.contains("LAIYU_IDENTITY_FILE_OK") => {
+            "identity.txt 已写入模块目录并 sync".to_string()
+        }
+        Ok(o) if o.contains("NO_MODULE") => {
+            "IMEI 模块未安装，identity.txt 未写（装模块时会自动从属性生成）".to_string()
+        }
+        Ok(o) => format!("identity.txt 写入结果不明：{}", o.trim()),
+        Err(e) => format!("identity.txt 写入失败（{}），模块将回退读属性", e.trim()),
     }
 }
 
@@ -404,6 +452,23 @@ fn summarize(
                  请确认 Zygisk 已开启并重启手机；仍无 inject 时看下方 denylist 与 logcat 诊断"
                     .to_string(),
             );
+        } else if log.rfind("pass-through ").map_or(false, |p| {
+            log.rfind("rewrite ").map_or(true, |r| p > r)
+        }) {
+            // beta.144: latest outcome wins — an old rewrite from a
+            // previous boot must not mask a current pass-through.
+            let last = log
+                .lines()
+                .rev()
+                .find(|l| l.contains("pass-through "))
+                .unwrap_or("");
+            parts.push(format!(
+                "模块已注入，但最近一次是 pass-through（未改写）：{}。\
+                 reason=empty 表示模块没读到自定义值：确认已「应用身份」\
+                 （会写 identity.txt）且模块为 {}，改完打开设置→关于手机再刷新",
+                last.trim(),
+                MODULE_VERSION
+            ));
         } else if log.contains("rewrite ") {
             parts.push("模块日志已有 rewrite 记录，拦截已生效".to_string());
         } else if log.contains("dex load FAILED") {
@@ -510,7 +575,7 @@ pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
     // fix perms/context, then sync so an abrupt power-off cannot
     // lose the install. No single quotes inside (su_shell wraps).
     let script = format!(
-        "set -e;          MOD={mod_dir}; UPD={upd_dir}; STAGE=/data/local/tmp/laiyu-imei-stage;          rm -rf $STAGE; mkdir -p $STAGE;          if [ -x /data/adb/magisk/busybox ]; then /data/adb/magisk/busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v busybox >/dev/null 2>&1; then busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v unzip >/dev/null 2>&1; then unzip -o {zip} -d $STAGE >/dev/null;          else toybox unzip -o {zip} -d $STAGE >/dev/null; fi;          test -f $STAGE/module.prop;          grep -q versionCode={code} $STAGE/module.prop;          if [ -f $MOD/imei.log ]; then cp $MOD/imei.log /data/local/tmp/laiyu-imei.log.bak; fi;          rm -rf $MOD $UPD; mkdir -p /data/adb/modules; mv $STAGE $MOD;          rm -f $MOD/disable $MOD/remove $MOD/update;          if [ -f /data/local/tmp/laiyu-imei.log.bak ]; then cp /data/local/tmp/laiyu-imei.log.bak $MOD/imei.log; rm -f /data/local/tmp/laiyu-imei.log.bak; fi;          chown -R 0:0 $MOD;          find $MOD -type d -exec chmod 0755 {{}} +;          find $MOD -type f -exec chmod 0644 {{}} +;          chmod 0755 $MOD/*.sh $MOD/META-INF/com/google/android/update-binary 2>/dev/null || true;          chcon -R u:object_r:system_file:s0 $MOD 2>/dev/null || true;          sync; sync /data 2>/dev/null || true; sync;          echo LAIYU_IMEI_INSTALLED; cat $MOD/module.prop; ls -a $MOD",
+        "set -e;          MOD={mod_dir}; UPD={upd_dir}; STAGE=/data/local/tmp/laiyu-imei-stage;          rm -rf $STAGE; mkdir -p $STAGE;          if [ -x /data/adb/magisk/busybox ]; then /data/adb/magisk/busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v busybox >/dev/null 2>&1; then busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v unzip >/dev/null 2>&1; then unzip -o {zip} -d $STAGE >/dev/null;          else toybox unzip -o {zip} -d $STAGE >/dev/null; fi;          test -f $STAGE/module.prop;          grep -q versionCode={code} $STAGE/module.prop;          if [ -f $MOD/imei.log ]; then cp $MOD/imei.log /data/local/tmp/laiyu-imei.log.bak; fi;          if [ -f $MOD/identity.txt ]; then cp $MOD/identity.txt /data/local/tmp/laiyu-identity.txt.bak; fi;          rm -rf $MOD $UPD; mkdir -p /data/adb/modules; mv $STAGE $MOD;          rm -f $MOD/disable $MOD/remove $MOD/update;          if [ -f /data/local/tmp/laiyu-imei.log.bak ]; then cp /data/local/tmp/laiyu-imei.log.bak $MOD/imei.log; rm -f /data/local/tmp/laiyu-imei.log.bak; fi;          if [ -f /data/local/tmp/laiyu-identity.txt.bak ]; then cp /data/local/tmp/laiyu-identity.txt.bak $MOD/identity.txt; rm -f /data/local/tmp/laiyu-identity.txt.bak; fi;          if ! grep -q ^imei=. $MOD/identity.txt 2>/dev/null; then PI=$(getprop persist.radio.imei); if [ -n \"$PI\" ]; then printf 'imei=%s\\nimei2=%s\\nmeid=%s\\nphone=%s\\n' \"$PI\" \"$(getprop persist.radio.imei2)\" \"$(getprop persist.radio.meid)\" \"$(getprop gsm.sim.phone_number)\" > $MOD/identity.txt; fi; fi;          chown -R 0:0 $MOD;          find $MOD -type d -exec chmod 0755 {{}} +;          find $MOD -type f -exec chmod 0644 {{}} +;          chmod 0755 $MOD/*.sh $MOD/META-INF/com/google/android/update-binary 2>/dev/null || true;          chcon -R u:object_r:system_file:s0 $MOD 2>/dev/null || true;          sync; sync /data 2>/dev/null || true; sync;          echo LAIYU_IMEI_INSTALLED; cat $MOD/module.prop; ls -a $MOD",
         mod_dir = MODULE_DIR,
         upd_dir = MODULE_UPDATE_DIR,
         zip = REMOTE_ZIP,

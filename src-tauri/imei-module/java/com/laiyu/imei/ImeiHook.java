@@ -39,10 +39,14 @@ import java.util.Map;
  * Transaction codes are discovered at runtime from the AIDL Stub
  * TRANSACTION_* fields and classified by method name (ImeiLogic), so
  * no Android-version-specific code table is baked in. The custom
- * values are read from system properties on every call via JNI
- * (__system_property_get), so changing the identity in LaiyuPhone
- * takes effect without reinstalling the module; only installing or
- * updating the module itself needs a reboot (Zygisk injection).
+ * values come via JNI from the native side, which fetches them from
+ * the root companion (identity.txt in the module dir, else the
+ * persist.radio.* properties read as root) and caches them with a
+ * throttled refresh — com.android.phone cannot read persist.radio.*
+ * itself (SELinux property context; beta.143 pass-through), so
+ * changing the identity in LaiyuPhone still takes effect without
+ * reinstalling the module; only installing or updating the module
+ * itself needs a reboot (Zygisk injection).
  *
  * Everything is fail-open: any reflection/binder failure logs and
  * leaves the stock behaviour untouched.
@@ -56,8 +60,11 @@ public final class ImeiHook {
     };
 
     private static String processName = "";
-    private static boolean loggedRewrite = false;
-    private static boolean loggedPassThrough = false;
+    // beta.144: log the first rewrite/pass-through AND every change
+    // of (service, slot, stock, custom, reason) after it. The old
+    // once-only flags hid the recovery: after 应用身份 fixed the
+    // value, imei.log still showed only the boot-time pass-through.
+    private static String lastOutcomeSig = "";
 
     /** service name -> (transaction code -> {action, argKind}) */
     private static final Map<String, Map<Integer, int[]>> CODE_MAPS =
@@ -298,21 +305,39 @@ public final class ImeiHook {
             }
             String original = reply.readString();
             int slot = resolveSlot(actionAndArg[1], data);
+            // Values come from nativeGetProp, which (beta.144) serves
+            // the root companion's identity.txt/property read from a
+            // cache — com.android.phone itself cannot read
+            // persist.radio.* (SELinux property context), which is
+            // why beta.143 passed through with an empty custom value
+            // even though the property was set.
+            String imei = prop("persist.radio.imei");
+            String imei2 = prop("persist.radio.imei2");
+            String meid = prop("persist.radio.meid");
+            String phone = prop("gsm.sim.phone_number");
             String replacement = ImeiLogic.replacement(
-                    actionAndArg[0], slot, original,
-                    prop("persist.radio.imei"),
-                    prop("persist.radio.imei2"),
-                    prop("persist.radio.meid"),
-                    prop("gsm.sim.phone_number"));
-            if (replacement == null || replacement.equals(original)) {
+                    actionAndArg[0], slot, original, imei, imei2, meid, phone);
+            String custom = ImeiLogic.customValue(
+                    actionAndArg[0], slot, imei, imei2, meid, phone);
+            boolean rewrite = replacement != null
+                    && !replacement.equals(original);
+            String reason = rewrite ? "ok"
+                    : (replacement != null ? "same-as-stock"
+                    : ImeiLogic.rejectionReason(actionAndArg[0], slot,
+                            original, imei, imei2, meid, phone));
+            String sig = service + "|" + slot + "|" + ImeiLogic.mask(original)
+                    + "|" + ImeiLogic.mask(custom) + "|" + reason;
+            if (!sig.equals(lastOutcomeSig)) {
+                lastOutcomeSig = sig;
+                log((rewrite ? "rewrite " : "pass-through ") + service
+                        + " slot=" + slot
+                        + " stock=" + ImeiLogic.mask(original)
+                        + " custom=" + ImeiLogic.mask(custom)
+                        + " reason=" + reason
+                        + " in " + processName);
+            }
+            if (!rewrite) {
                 reply.setDataPosition(0);
-                if (!loggedPassThrough) {
-                    loggedPassThrough = true;
-                    log("pass-through " + service + " slot=" + slot
-                            + " stock=" + ImeiLogic.mask(original)
-                            + " in " + processName
-                            + " (no valid custom value)");
-                }
                 return;
             }
             reply.setDataSize(0);
@@ -320,13 +345,6 @@ public final class ImeiHook {
             reply.writeNoException();
             reply.writeString(replacement);
             reply.setDataPosition(0);
-            if (!loggedRewrite) {
-                loggedRewrite = true;
-                log("rewrite " + service + " slot=" + slot
-                        + " stock=" + ImeiLogic.mask(original)
-                        + " custom=" + ImeiLogic.mask(replacement)
-                        + " in " + processName);
-            }
         } catch (Throwable e) {
             try {
                 reply.setDataPosition(0);

@@ -2,7 +2,7 @@
 # Ships Zygisk libraries for x86_64 (emulator primary) and arm64-v8a.
 # 32-bit processes simply do not load the module.
 
-ui_print "- Laiyu IMEI v1.2.1"
+ui_print "- Laiyu IMEI v1.2.2"
 ui_print "- Custom per-phone IMEI from persist.radio.imei"
 ui_print "- Device platform: $ARCH"
 

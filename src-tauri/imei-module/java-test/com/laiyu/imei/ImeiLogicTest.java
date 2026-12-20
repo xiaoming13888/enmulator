@@ -94,6 +94,30 @@ public final class ImeiLogicTest {
         eq(null, ImeiLogic.replacement(ImeiLogic.ACTION_NONE, 0, stock,
                 custom, custom, "A0000012345678", "+1"), "none pass-through");
 
+        // beta.144: rejection reasons for pass-through logging.
+        eq("ok", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 0, stock,
+                custom, "", "", ""), "reason ok");
+        eq("empty", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 0, stock,
+                "", "", "", ""), "reason empty slot0");
+        eq("slot-no-value", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 1, stock,
+                custom, "", "", ""), "reason slot1 no imei2");
+        eq("slot-no-value", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 2, stock,
+                custom, custom, "", ""), "reason slot2");
+        eq("slot-null-stock", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 1, null,
+                custom, custom, "", ""), "reason slot1 null stock");
+        eq("invalid-luhn", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 0, stock,
+                "867400022047190", "", "", ""), "reason invalid luhn");
+        eq("invalid-format", ImeiLogic.rejectionReason(ImeiLogic.ACTION_IMEI, 0, stock,
+                "123", "", "", ""), "reason invalid format short");
+        eq("invalid-format", ImeiLogic.rejectionReason(ImeiLogic.ACTION_MEID, 0, stock,
+                "", "", "Z0000012345678", ""), "reason invalid meid");
+        eq(custom, ImeiLogic.customValue(ImeiLogic.ACTION_IMEI, 0,
+                custom, stock, "", ""), "customValue slot0");
+        eq(stock, ImeiLogic.customValue(ImeiLogic.ACTION_IMEI, 1,
+                custom, stock, "", ""), "customValue slot1");
+        eq(null, ImeiLogic.customValue(ImeiLogic.ACTION_IMEI, 2,
+                custom, stock, "", ""), "customValue slot2 null");
+
         eq("****7199", ImeiLogic.mask(stock), "mask keeps last4");
         eq("****", ImeiLogic.mask(null), "mask null");
 

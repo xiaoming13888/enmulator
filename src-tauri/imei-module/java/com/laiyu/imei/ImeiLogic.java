@@ -142,6 +142,82 @@ public final class ImeiLogic {
      * @param meid     persist.radio.meid value
      * @param phone    gsm.sim.phone_number value
      */
+    /**
+     * The raw custom value selected for an action/slot, before
+     * validation. Null when the identity carries no value for that
+     * slot at all (slot >= 2 IMEI, unknown action); empty string when
+     * the slot exists but no value was configured. beta.144: the hook
+     * logs this (masked) with rejectionReason() so a pass-through in
+     * imei.log names exactly what the module read — the beta.143 log
+     * only said "no valid custom value" while the real cause was
+     * com.android.phone being unable to read persist.radio.* props.
+     */
+    public static String customValue(int action, int slot, String imei,
+                                     String imei2, String meid,
+                                     String phone) {
+        if (slot < 0) {
+            slot = 0;
+        }
+        switch (action) {
+            case ACTION_IMEI:
+                return slot == 0 ? imei : (slot == 1 ? imei2 : null);
+            case ACTION_MEID:
+                return meid;
+            case ACTION_PHONE:
+                return phone;
+            default:
+                return null;
+        }
+    }
+
+    public static boolean isValidForAction(int action, String v) {
+        switch (action) {
+            case ACTION_IMEI:
+                return isValidImei(v);
+            case ACTION_MEID:
+                return isValidMeid(v);
+            case ACTION_PHONE:
+                return isValidPhoneNumber(v);
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Why replacement() would pass through, or "ok" when it rewrites:
+     * "empty" (nothing configured/read for slot 0), "slot-no-value"
+     * (no identity value for this slot), "slot-null-stock" (slot >= 1
+     * and the modem reported nothing — never invent a second SIM),
+     * "invalid-luhn" (15 digits, bad check digit), "invalid-format"
+     * (anything else malformed).
+     */
+    public static String rejectionReason(int action, int slot,
+                                         String original, String imei,
+                                         String imei2, String meid,
+                                         String phone) {
+        if (slot < 0) {
+            slot = 0;
+        }
+        if (slot > 0 && original == null) {
+            return "slot-null-stock";
+        }
+        String want = customValue(action, slot, imei, imei2, meid, phone);
+        if (want == null) {
+            return "slot-no-value";
+        }
+        if (want.length() == 0) {
+            return slot > 0 ? "slot-no-value" : "empty";
+        }
+        if (isValidForAction(action, want)) {
+            return "ok";
+        }
+        if (action == ACTION_IMEI && want.length() == 15
+                && want.matches("[0-9]+")) {
+            return "invalid-luhn";
+        }
+        return "invalid-format";
+    }
+
     public static String replacement(int action, int slot, String original,
                                      String imei, String imei2,
                                      String meid, String phone) {
@@ -152,18 +228,8 @@ public final class ImeiLogic {
         if (slot > 0 && original == null) {
             return null;
         }
-        switch (action) {
-            case ACTION_IMEI: {
-                String want = slot == 0 ? imei : (slot == 1 ? imei2 : null);
-                return isValidImei(want) ? want : null;
-            }
-            case ACTION_MEID:
-                return isValidMeid(meid) ? meid : null;
-            case ACTION_PHONE:
-                return isValidPhoneNumber(phone) ? phone : null;
-            default:
-                return null;
-        }
+        String want = customValue(action, slot, imei, imei2, meid, phone);
+        return isValidForAction(action, want) ? want : null;
     }
 
     /** Mask an identifier for logs: keep only the last 4 characters. */
