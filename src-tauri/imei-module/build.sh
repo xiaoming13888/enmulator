@@ -62,7 +62,9 @@ mkdir -p out/classes out/dex out/stage/zygisk
   out/classes/com/laiyu/imei/ImeiLogic.class \
   'out/classes/com/laiyu/imei/ImeiHook.class' \
   'out/classes/com/laiyu/imei/ImeiHook$1.class' \
-  'out/classes/com/laiyu/imei/ImeiHook$WrapperBinder.class'
+  'out/classes/com/laiyu/imei/ImeiHook$WrapperBinder.class' \
+  'out/classes/com/laiyu/imei/ImeiHook$MethodInfo.class' \
+  'out/classes/com/laiyu/imei/ImeiHook$SlotResult.class'
 cp out/dex/classes.dex out/stage/hook.dex
 
 # --- Native Zygisk libraries (x86_64 primary, arm64-v8a) ---

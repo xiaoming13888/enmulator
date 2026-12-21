@@ -58,6 +58,10 @@ public final class ImeiHook {
             "com.android.internal.telephony.IPhoneSubInfo$Stub",
             "com.android.internal.telephony.ITelephony$Stub",
     };
+    private static final String[] DESCRIPTORS = {
+            "com.android.internal.telephony.IPhoneSubInfo",
+            "com.android.internal.telephony.ITelephony",
+    };
 
     private static String processName = "";
     // beta.144: log the first rewrite/pass-through AND every change
@@ -66,9 +70,38 @@ public final class ImeiHook {
     // value, imei.log still showed only the boot-time pass-through.
     private static String lastOutcomeSig = "";
 
-    /** service name -> (transaction code -> {action, argKind}) */
-    private static final Map<String, Map<Integer, int[]>> CODE_MAPS =
-            new HashMap<String, Map<Integer, int[]>>();
+    /**
+     * beta.146: the code map keeps the AIDL method name, not just
+     * {action, argKind}. beta.145 logs named only service+slot, so a
+     * correct getLine1Number rewrite to the phone tail read like an
+     * IMEI rewrite, while the real IMEI path passed through with a
+     * garbage slot and no method to blame.
+     */
+    static final class MethodInfo {
+        final String method;
+        final int action;
+        final int argKind;
+
+        MethodInfo(String method, int action, int argKind) {
+            this.method = method;
+            this.action = action;
+            this.argKind = argKind;
+        }
+    }
+
+    static final class SlotResult {
+        final int slot;
+        final String note;
+
+        SlotResult(int slot, String note) {
+            this.slot = slot;
+            this.note = note;
+        }
+    }
+
+    /** service name -> (transaction code -> classified method) */
+    private static final Map<String, Map<Integer, MethodInfo>> CODE_MAPS =
+            new HashMap<String, Map<Integer, MethodInfo>>();
 
     private ImeiHook() {
     }
@@ -222,17 +255,18 @@ public final class ImeiHook {
 
     // ---- Transaction-code discovery ----
 
-    private static Map<Integer, int[]> codeMap(String service) {
+    private static Map<Integer, MethodInfo> codeMap(String service) {
         synchronized (CODE_MAPS) {
-            Map<Integer, int[]> map = CODE_MAPS.get(service);
+            Map<Integer, MethodInfo> map = CODE_MAPS.get(service);
             if (map != null) {
                 return map;
             }
-            map = new HashMap<Integer, int[]>();
+            map = new HashMap<Integer, MethodInfo>();
             String stubName = service.equals(SERVICES[0])
                     ? STUB_CLASSES[0] : STUB_CLASSES[1];
             try {
                 Class<?> stub = Class.forName(stubName);
+                StringBuilder names = new StringBuilder();
                 for (Field f : stub.getDeclaredFields()) {
                     String name = f.getName();
                     if (!name.startsWith("TRANSACTION_")) {
@@ -245,10 +279,15 @@ public final class ImeiHook {
                     }
                     f.setAccessible(true);
                     int code = f.getInt(null);
-                    map.put(code, new int[]{action, ImeiLogic.argKind(method)});
+                    map.put(code, new MethodInfo(method, action,
+                            ImeiLogic.argKind(method)));
+                    if (names.length() > 0) {
+                        names.append(',');
+                    }
+                    names.append(method);
                 }
                 log("codeMap " + service + " entries=" + map.size()
-                        + " in " + processName);
+                        + " methods=" + names + " in " + processName);
             } catch (Throwable e) {
                 log("codeMap " + service + " failed in " + processName + ": " + e);
             }
@@ -257,38 +296,106 @@ public final class ImeiHook {
         }
     }
 
-    private static int resolveSlot(int argKind, Parcel data) {
-        if (argKind == ImeiLogic.ARG_NONE || data == null) {
-            return 0;
+    /**
+     * beta.146: parse the request parcel with the platform's own
+     * enforceInterface() instead of hand-reading int+String. The
+     * interface token is not int+String on current Android (strict
+     * mode, work source, 'SYST' magic, descriptor); the hand parse
+     * landed on the magic and produced slot=1398362964, which then
+     * passed through as slot-no-value and About phone kept the
+     * stock IMEI. Fallbacks, in order: scan for the descriptor
+     * string at small int offsets; skip a leading String argument
+     * (String-first signature variants) when the first int is
+     * implausible; validate slot/sub and fall back to slot 0 with
+     * the reason named, never pass garbage through.
+     */
+    private static SlotResult resolveSlot(String service, MethodInfo info,
+                                          Parcel data) {
+        if (info.argKind == ImeiLogic.ARG_NONE || data == null) {
+            return new SlotResult(0, "none");
         }
-        int value;
+        String descriptor = service.equals(SERVICES[0])
+                ? DESCRIPTORS[0] : DESCRIPTORS[1];
         Parcel copy = Parcel.obtain();
         try {
             copy.appendFrom(data, 0, data.dataSize());
-            copy.setDataPosition(0);
-            // Interface token layout (Parcel.writeInterfaceToken):
-            // int strict-mode mask + String descriptor. Parsed manually
-            // because readInterfaceToken() is a hidden API.
-            copy.readInt();
-            copy.readString();
-            value = copy.readInt();
+            if (!skipInterfaceToken(copy, descriptor)) {
+                return new SlotResult(0, "token-parse-fallback");
+            }
+            int argsStart = copy.dataPosition();
+            SlotResult direct = readSlotArg(info, copy);
+            if (direct != null) {
+                return direct;
+            }
+            // String-first variant: callingPackage before the int.
+            copy.setDataPosition(argsStart);
+            try {
+                copy.readString();
+            } catch (Throwable ignored) {
+                return new SlotResult(0, "slot-parse-fallback");
+            }
+            SlotResult skipped = readSlotArg(info, copy);
+            if (skipped != null) {
+                return new SlotResult(skipped.slot,
+                        skipped.note + "+string-first");
+            }
+            return new SlotResult(0, info.argKind == ImeiLogic.ARG_SUB
+                    ? "sub-fallback" : "slot-parse-fallback");
         } catch (Throwable e) {
-            return 0;
+            return new SlotResult(0, "slot-parse-fallback");
         } finally {
             copy.recycle();
         }
-        if (argKind == ImeiLogic.ARG_SLOT) {
-            return value;
-        }
-        // Subscription id -> slot index; fall back to slot 0 (the
-        // emulator is single-SIM in practice, and slot 0 is the
-        // identity LaiyuPhone writes to persist.radio.imei).
+    }
+
+    /** Position copy just past the interface token; false if unknown. */
+    private static boolean skipInterfaceToken(Parcel copy, String descriptor) {
+        copy.setDataPosition(0);
         try {
-            int slot = SubscriptionManager.getSlotIndex(value);
-            return slot >= 0 ? slot : 0;
-        } catch (Throwable e) {
-            return 0;
+            copy.enforceInterface(descriptor);
+            return true;
+        } catch (Throwable ignored) {
+            // Fall through to the descriptor scan.
         }
+        for (int offset = 0; offset <= 16; offset += 4) {
+            try {
+                copy.setDataPosition(offset);
+                if (descriptor.equals(copy.readString())) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+                // Keep scanning.
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Read one int argument at the current position and resolve it.
+     * Null when the value is implausible (caller may retry with a
+     * different layout); a fallback SlotResult is the caller's job.
+     */
+    private static SlotResult readSlotArg(MethodInfo info, Parcel copy) {
+        int value;
+        try {
+            value = copy.readInt();
+        } catch (Throwable e) {
+            return null;
+        }
+        int subSlot = -1;
+        if (info.argKind == ImeiLogic.ARG_SUB) {
+            try {
+                subSlot = SubscriptionManager.getSlotIndex(value);
+            } catch (Throwable ignored) {
+                subSlot = -1;
+            }
+        }
+        if (!ImeiLogic.plausibleRaw(info.argKind, value, subSlot)) {
+            return null;
+        }
+        return new SlotResult(
+                ImeiLogic.validateSlot(info.argKind, value, subSlot),
+                ImeiLogic.slotNote(info.argKind, value, subSlot));
     }
 
     private static String prop(String key) {
@@ -301,7 +408,7 @@ public final class ImeiHook {
     }
 
     /** Rewrite a String reply parcel in place when a custom value applies. */
-    private static void maybeRewrite(String service, int[] actionAndArg,
+    private static void maybeRewrite(String service, MethodInfo info,
                                      Parcel data, Parcel reply) {
         try {
             reply.setDataPosition(0);
@@ -311,7 +418,8 @@ public final class ImeiHook {
                 return; // error reply: pass through untouched
             }
             String original = reply.readString();
-            int slot = resolveSlot(actionAndArg[1], data);
+            SlotResult slotResult = resolveSlot(service, info, data);
+            int slot = slotResult.slot;
             // Values come from nativeGetProp, which (beta.144) serves
             // the root companion's identity.txt/property read from a
             // cache — com.android.phone itself cannot read
@@ -323,24 +431,31 @@ public final class ImeiHook {
             String meid = prop("persist.radio.meid");
             String phone = prop("gsm.sim.phone_number");
             String replacement = ImeiLogic.replacement(
-                    actionAndArg[0], slot, original, imei, imei2, meid, phone);
+                    info.action, slot, original, imei, imei2, meid, phone);
             String custom = ImeiLogic.customValue(
-                    actionAndArg[0], slot, imei, imei2, meid, phone);
+                    info.action, slot, imei, imei2, meid, phone);
             boolean rewrite = replacement != null
                     && !replacement.equals(original);
             String reason = rewrite ? "ok"
                     : (replacement != null ? "same-as-stock"
-                    : ImeiLogic.rejectionReason(actionAndArg[0], slot,
+                    : ImeiLogic.rejectionReason(info.action, slot,
                             original, imei, imei2, meid, phone));
-            String sig = service + "|" + slot + "|" + ImeiLogic.mask(original)
-                    + "|" + ImeiLogic.mask(custom) + "|" + reason;
+            String field = ImeiLogic.fieldName(info.action, slot);
+            String sig = service + "|" + info.method + "|" + info.action
+                    + "|" + field + "|" + slot + "|"
+                    + ImeiLogic.mask(original) + "|"
+                    + ImeiLogic.mask(custom) + "|" + reason + "|"
+                    + slotResult.note;
             if (!sig.equals(lastOutcomeSig)) {
                 lastOutcomeSig = sig;
                 log((rewrite ? "rewrite " : "pass-through ") + service
+                        + " method=" + info.method
+                        + " field=" + field
                         + " slot=" + slot
                         + " stock=" + ImeiLogic.mask(original)
                         + " custom=" + ImeiLogic.mask(custom)
                         + " reason=" + reason
+                        + " slotNote=" + slotResult.note
                         + " in " + processName);
             }
             if (!rewrite) {
@@ -386,11 +501,11 @@ public final class ImeiHook {
         @Override
         protected boolean onTransact(int code, Parcel data, Parcel reply,
                                      int flags) throws RemoteException {
-            int[] actionAndArg = codeMap(service).get(code);
+            MethodInfo info = codeMap(service).get(code);
             boolean ok = real.transact(code, data, reply, flags);
-            if (ok && actionAndArg != null && reply != null
+            if (ok && info != null && reply != null
                     && (flags & FLAG_ONEWAY) == 0) {
-                maybeRewrite(service, actionAndArg, data, reply);
+                maybeRewrite(service, info, data, reply);
             }
             return ok;
         }

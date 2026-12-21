@@ -121,10 +121,111 @@ public final class ImeiLogicTest {
         eq("****7199", ImeiLogic.mask(stock), "mask keeps last4");
         eq("****", ImeiLogic.mask(null), "mask null");
 
+
+        // beta.146: distinct sentinel per field. Every classified
+        // method on both stubs must map to exactly one field and
+        // return that field's sentinel only — the beta.145 log could
+        // not tell a getLine1Number rewrite (phone tail) from an
+        // IMEI rewrite because it named no method/field.
+        String sImei = validImeiWithPrefix("35360336747799");
+        String sImei2 = validImeiWithPrefix("35360336747798");
+        String sMeid = "A0000012343726";
+        String sPhone = "+15550004881";
+        check(!sImei.equals(sImei2), "sentinel imeis distinct");
+        // {method, action, argKind, slot, field, sentinel}
+        Object[][] table = {
+            {"getDeviceId", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_NONE, 0, "imei", sImei},
+            {"getDeviceIdForSlot", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_SLOT, 0, "imei", sImei},
+            {"getDeviceIdForPhone", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_SLOT, 0, "imei", sImei},
+            {"getDeviceIdForSubscriber", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_SUB, 0, "imei", sImei},
+            {"getImeiForSlot", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_SLOT, 0, "imei", sImei},
+            {"getImeiForSubscriber", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_SUB, 0, "imei", sImei},
+            {"getPrimaryImei", ImeiLogic.ACTION_IMEI, ImeiLogic.ARG_NONE, 0, "imei", sImei},
+            {"getMeidForSlot", ImeiLogic.ACTION_MEID, ImeiLogic.ARG_SLOT, 0, "meid", sMeid},
+            {"getLine1Number", ImeiLogic.ACTION_PHONE, ImeiLogic.ARG_NONE, 0, "phone", sPhone},
+            {"getLine1NumberForSubscriber", ImeiLogic.ACTION_PHONE, ImeiLogic.ARG_SUB, 0, "phone", sPhone},
+            {"getLine1NumberForDisplay", ImeiLogic.ACTION_PHONE, ImeiLogic.ARG_SUB, 0, "phone", sPhone},
+        };
+        for (Object[] row : table) {
+            String method = (String) row[0];
+            int action = (Integer) row[1];
+            int slot = (Integer) row[3];
+            eq(action, ImeiLogic.classifyMethod(method), "table classify " + method);
+            eq(row[2], ImeiLogic.argKind(method), "table argKind " + method);
+            eq(row[4], ImeiLogic.fieldName(action, slot), "table field " + method);
+            eq(row[5], ImeiLogic.replacement(action, slot, stock,
+                    sImei, sImei2, sMeid, sPhone), "table sentinel " + method);
+            eq(row[5], ImeiLogic.customValue(action, slot,
+                    sImei, sImei2, sMeid, sPhone), "table custom " + method);
+        }
+        // Slot 1 IMEI methods return imei2 sentinel, field imei2.
+        eq("imei2", ImeiLogic.fieldName(ImeiLogic.ACTION_IMEI, 1), "field imei2");
+        eq(sImei2, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI, 1, stock,
+                sImei, sImei2, sMeid, sPhone), "slot1 sentinel imei2");
+        // Defensive classify order: line-1 wins over device-id/imei.
+        eq(ImeiLogic.ACTION_PHONE,
+                ImeiLogic.classifyMethod("getLine1NumberForDeviceId"),
+                "classify line1 before deviceid");
+        eq(ImeiLogic.ACTION_PHONE,
+                ImeiLogic.classifyMethod("getPhoneNumberForSubscriber"),
+                "classify phone number");
+        eq(ImeiLogic.ARG_SUB,
+                ImeiLogic.argKind("getPhoneNumberForSubscriber"),
+                "arg phone number sub");
+        eq(ImeiLogic.ACTION_NONE,
+                ImeiLogic.classifyMethod("getImeiSvForSubscriber"),
+                "sv sub untouched");
+
+        // beta.146 slot validation: garbage (the beta.145 'SYST'
+        // magic 1398362964) falls back to slot 0, never passes
+        // through as slot-no-value.
+        int syst = 1398362964;
+        check(!ImeiLogic.plausibleRaw(ImeiLogic.ARG_SLOT, syst, -1),
+                "syst slot implausible");
+        eq(0, ImeiLogic.validateSlot(ImeiLogic.ARG_SLOT, syst, -1),
+                "syst slot falls back 0");
+        eq("slot-parse-fallback",
+                ImeiLogic.slotNote(ImeiLogic.ARG_SLOT, syst, -1),
+                "syst slot note");
+        eq(sImei, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI,
+                ImeiLogic.validateSlot(ImeiLogic.ARG_SLOT, syst, -1),
+                stock, sImei, sImei2, sMeid, sPhone),
+                "syst fallback rewrites slot0 imei");
+        eq(1, ImeiLogic.validateSlot(ImeiLogic.ARG_SLOT, 1, -1), "slot1 ok");
+        eq("ok", ImeiLogic.slotNote(ImeiLogic.ARG_SLOT, 1, -1), "slot1 note ok");
+        eq(0, ImeiLogic.validateSlot(ImeiLogic.ARG_SLOT, -1, -1),
+                "negative slot falls back");
+        eq(0, ImeiLogic.validateSlot(ImeiLogic.ARG_SLOT, 2, -1),
+                "slot2 falls back");
+        // Subscription ids resolve through getSlotIndex.
+        eq(1, ImeiLogic.validateSlot(ImeiLogic.ARG_SUB, 7, 1), "sub slot1");
+        eq("ok", ImeiLogic.slotNote(ImeiLogic.ARG_SUB, 7, 1), "sub note ok");
+        eq(0, ImeiLogic.validateSlot(ImeiLogic.ARG_SUB, syst, -1),
+                "garbage sub falls back 0");
+        eq("sub-fallback", ImeiLogic.slotNote(ImeiLogic.ARG_SUB, syst, -1),
+                "garbage sub note");
+        eq(0, ImeiLogic.validateSlot(ImeiLogic.ARG_SUB, 7, -1),
+                "unresolved sub falls back 0");
+        eq(0, ImeiLogic.validateSlot(ImeiLogic.ARG_NONE, syst, -1),
+                "arg none slot0");
+        eq("none", ImeiLogic.slotNote(ImeiLogic.ARG_NONE, syst, -1),
+                "arg none note");
+
         System.out.println("ImeiLogicTest: " + checks + " checks, "
                 + failures + " failures");
         if (failures > 0) {
             System.exit(1);
         }
+    }
+
+    /** 14-digit prefix + the check digit that makes it Luhn-valid. */
+    private static String validImeiWithPrefix(String prefix14) {
+        for (int d = 0; d <= 9; d++) {
+            String candidate = prefix14 + d;
+            if (ImeiLogic.isValidImei(candidate)) {
+                return candidate;
+            }
+        }
+        throw new IllegalStateException("no check digit for " + prefix14);
     }
 }

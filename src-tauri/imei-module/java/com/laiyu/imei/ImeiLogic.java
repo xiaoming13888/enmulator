@@ -101,25 +101,78 @@ public final class ImeiLogic {
         if (method.contains("Sv") || method.contains("SoftwareVersion")) {
             return ACTION_NONE;
         }
-        if (method.contains("Imei")) {
-            return ACTION_IMEI; // getImeiForSubscriber, getPrimaryImei, ...
+        // beta.146 defensive order: line-1 number first, so a name
+        // mentioning both a number and a device id can never rewrite
+        // the phone field with an IMEI (or vice versa). The beta.145
+        // log showed a rewrite to the phone tail with no method name,
+        // which read exactly like an IMEI rewrite gone wrong.
+        if (method.contains("Line1Number")
+                || method.contains("PhoneNumber")) {
+            return ACTION_PHONE;
         }
         if (method.contains("Meid")) {
             return ACTION_MEID;
+        }
+        if (method.contains("Imei")) {
+            return ACTION_IMEI; // getImeiForSubscriber, getPrimaryImei, ...
         }
         if (method.contains("DeviceId")) {
             // GSM device id is the IMEI (emulator modem is GSM).
             return ACTION_IMEI;
         }
-        if (method.contains("Line1Number")) {
-            return ACTION_PHONE;
-        }
         return ACTION_NONE;
     }
 
+    /** Log field name for an action/slot: imei, imei2, meid, phone. */
+    public static String fieldName(int action, int slot) {
+        switch (action) {
+            case ACTION_IMEI:
+                return slot == 1 ? "imei2" : "imei";
+            case ACTION_MEID:
+                return "meid";
+            case ACTION_PHONE:
+                return "phone";
+            default:
+                return "none";
+        }
+    }
+
+    /**
+     * How the slot/subscription argument of a classified method is
+     * laid out in the request parcel (after the interface token).
+     * Explicit table for the known IPhoneSubInfo / ITelephony AIDL
+     * signatures (Android 15); suffix heuristic as fallback for
+     * names a future Android adds. ARG_NONE methods take only
+     * (callingPackage, callingFeatureId) strings and mean slot 0.
+     * Every ARG_SLOT/ARG_SUB method in the table carries its int
+     * first, before the callingPackage string.
+     */
     public static int argKind(String method) {
         if (method == null) {
             return ARG_NONE;
+        }
+        switch (method) {
+            case "getImeiForSlot":
+            case "getMeidForSlot":
+            case "getDeviceIdForSlot":
+            case "getDeviceIdForPhone":
+            case "getImeiForPhone":
+            case "getMeidForPhone":
+                return ARG_SLOT;
+            case "getImeiForSubscriber":
+            case "getMeidForSubscriber":
+            case "getDeviceIdForSubscriber":
+            case "getLine1NumberForSubscriber":
+            case "getLine1NumberForDisplay":
+                return ARG_SUB;
+            case "getPrimaryImei":
+            case "getDeviceId":
+            case "getImei":
+            case "getMeid":
+            case "getLine1Number":
+                return ARG_NONE;
+            default:
+                break;
         }
         if (method.contains("ForSlot") || method.contains("ForPhone")) {
             return ARG_SLOT;
@@ -128,6 +181,65 @@ public final class ImeiLogic {
             return ARG_SUB;
         }
         return ARG_NONE;
+    }
+
+    /**
+     * beta.146: a parsed slot/sub value is only trusted when it is
+     * plausible. The beta.145 phone-service log showed
+     * slot=1398362964 (0x53595354, the 'SYST' interface-token magic)
+     * because the token was parsed by hand as int+String; the
+     * garbage slot then passed through as "slot-no-value" and About
+     * phone kept the stock IMEI. Garbage now falls back to slot 0
+     * (single-SIM emulator) with the fallback named in the log.
+     *
+     * @param rawValue     first int argument as parsed (slot or subId)
+     * @param subSlotIndex SubscriptionManager.getSlotIndex(rawValue)
+     *                     for ARG_SUB, else ignored
+     */
+    public static boolean plausibleRaw(int argKind, int rawValue,
+                                       int subSlotIndex) {
+        switch (argKind) {
+            case ARG_SLOT:
+                return rawValue == 0 || rawValue == 1;
+            case ARG_SUB:
+                return subSlotIndex == 0 || subSlotIndex == 1;
+            default:
+                return true;
+        }
+    }
+
+    /** Resolved slot 0/1; any implausible parse falls back to 0. */
+    public static int validateSlot(int argKind, int rawValue,
+                                   int subSlotIndex) {
+        switch (argKind) {
+            case ARG_SLOT:
+                return plausibleRaw(argKind, rawValue, subSlotIndex)
+                        ? rawValue : 0;
+            case ARG_SUB:
+                return plausibleRaw(argKind, rawValue, subSlotIndex)
+                        ? subSlotIndex : 0;
+            default:
+                return 0;
+        }
+    }
+
+    /**
+     * Why validateSlot chose its slot: "ok", "none" (no slot arg),
+     * "slot-parse-fallback" (garbage slot int), "sub-fallback"
+     * (subscription id did not resolve to a slot).
+     */
+    public static String slotNote(int argKind, int rawValue,
+                                  int subSlotIndex) {
+        switch (argKind) {
+            case ARG_SLOT:
+                return plausibleRaw(argKind, rawValue, subSlotIndex)
+                        ? "ok" : "slot-parse-fallback";
+            case ARG_SUB:
+                return plausibleRaw(argKind, rawValue, subSlotIndex)
+                        ? "ok" : "sub-fallback";
+            default:
+                return "none";
+        }
     }
 
     /**
