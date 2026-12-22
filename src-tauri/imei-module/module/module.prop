@@ -1,6 +1,6 @@
 id=laiyu_imei
 name=Laiyu IMEI (per-phone custom IMEI)
-version=v1.2.6
-versionCode=126
+version=v1.2.7
+versionCode=127
 author=LaiyuPhone
 description=Shows each virtual phone's own custom IMEI and phone number in Settings and to privileged apps, instead of the emulator modem's hardcoded IMEI / Unknown number (synthesizes a slot-0 subscription when no SIM is present). Reboot required after install/update.

@@ -261,9 +261,9 @@ public final class ImeiLogicTest {
         eq(ImeiLogic.ACTION_NONE,
                 ImeiLogic.classifyIsubMethod("setDisplayName"),
                 "isub setter untouched");
-        eq(ImeiLogic.ACTION_NONE,
+        eq(ImeiLogic.ACTION_PHONE,
                 ImeiLogic.classifyIsubMethod("getPhoneNumberFromSim"),
-                "isub phone-from-sim untouched");
+                "isub phone-from-sim covered beta149");
         eq(ImeiLogic.ACTION_NONE, ImeiLogic.classifyIsubMethod(null),
                 "isub null untouched");
         eq(ImeiLogic.ARG_NONE,
@@ -360,6 +360,88 @@ public final class ImeiLogicTest {
         check(!ImeiLogic.shouldFillSlotIndex(
                 ImeiLogic.SYNTH_SUB_ID, -1, ""),
                 "no phone no slot index fill");
+
+        // beta.149: every number-returning method covered.
+        String[] numberMethods = {
+            "getPhoneNumber", "getPhoneNumberFromFirstAvailableSource",
+            "getLine1Number", "getLine1NumberForSubscriber",
+            "getLine1NumberForDisplay", "getMsisdn",
+            "getMsisdnForSubscriber", "getNumber",
+            "getNumberForSubscriber", "getDisplayNumber",
+        };
+        for (String m : numberMethods) {
+            eq(ImeiLogic.ACTION_PHONE, ImeiLogic.classifyMethod(m),
+                    "beta149 classify " + m);
+            eq(ImeiLogic.ACTION_PHONE, ImeiLogic.classifyIsubMethod(m),
+                    "beta149 isub classify " + m);
+            check(ImeiLogic.isNumberMethodName(m),
+                    "beta149 number name " + m);
+            // Sentinel: number method returns phone sentinel only,
+            // never IMEI/MEID sentinels, over empty/null stock.
+            eq(sPhone, ImeiLogic.replacement(
+                    ImeiLogic.classifyMethod(m), 0, "",
+                    sImei, sImei2, sMeid, sPhone),
+                    "beta149 sentinel empty " + m);
+            eq(sPhone, ImeiLogic.replacement(
+                    ImeiLogic.classifyMethod(m), 0, null,
+                    sImei, sImei2, sMeid, sPhone),
+                    "beta149 sentinel null " + m);
+        }
+        eq(ImeiLogic.ARG_SUB,
+                ImeiLogic.argKind("getPhoneNumberFromFirstAvailableSource"),
+                "beta149 arg first-available sub");
+        eq(ImeiLogic.ARG_SUB, ImeiLogic.argKind("getMsisdnForSubscriber"),
+                "beta149 arg msisdn sub");
+        eq(ImeiLogic.ARG_NONE, ImeiLogic.argKind("getMsisdn"),
+                "beta149 arg msisdn none");
+        eq(ImeiLogic.ARG_NONE, ImeiLogic.argKind("getNumber"),
+                "beta149 arg number none");
+        // Setters / voicemail / alpha-tag never touched.
+        String[] untouched = {
+            "setPhoneNumber", "setDisplayNumber", "setLine1NumberForDisplay",
+            "getVoiceMailNumber", "getVoiceMailNumberForSubscriber",
+            "getLine1AlphaTag", "getLine1AlphaTagForDisplay",
+            "getEmergencyNumberList", "getSubscriberIdForSubscriber",
+            "getIccSerialNumberForSubscriber",
+        };
+        for (String m : untouched) {
+            eq(ImeiLogic.ACTION_NONE, ImeiLogic.classifyMethod(m),
+                    "beta149 untouched " + m);
+            eq(ImeiLogic.ACTION_NONE, ImeiLogic.classifyIsubMethod(m),
+                    "beta149 isub untouched " + m);
+        }
+        // Real SIM passthrough vs synthesized/empty fill.
+        check(!ImeiLogic.shouldFillPhone("+442071234567", false, sPhone),
+                "beta149 real number passthrough");
+        eq("pass-through-real-number", ImeiLogic.phoneFillReason(
+                "+442071234567", false, sPhone), "beta149 real reason");
+        check(ImeiLogic.shouldFillPhone("", false, sPhone),
+                "beta149 empty stock fill");
+        check(ImeiLogic.shouldFillPhone(null, false, sPhone),
+                "beta149 null stock fill");
+        eq("fill-empty-stock", ImeiLogic.phoneFillReason("", false, sPhone),
+                "beta149 empty reason");
+        check(ImeiLogic.shouldFillPhone("+442071234567", true, sPhone),
+                "beta149 synthesized active fill");
+        eq("fill-synthesized-active", ImeiLogic.phoneFillReason(
+                "+442071234567", true, sPhone), "beta149 synth reason");
+        check(!ImeiLogic.shouldFillPhone("", true, ""),
+                "beta149 no phone no fill");
+        check(!ImeiLogic.shouldFillPhone("", false, "call-me"),
+                "beta149 invalid phone no fill");
+        eq("pass-through-no-valid-phone",
+                ImeiLogic.phoneFillReason("", true, ""),
+                "beta149 no-phone reason");
+        // Exception cases: synthesized fills, real passes.
+        check(ImeiLogic.shouldFillPhoneException(true, sPhone),
+                "beta149 exception synth fill");
+        check(!ImeiLogic.shouldFillPhoneException(false, sPhone),
+                "beta149 exception real passthrough");
+        // IMEI sentinel regression alongside number coverage.
+        eq(sImei, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI, 0, stock,
+                sImei, sImei2, sMeid, sPhone), "beta149 imei regression");
+        eq(null, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI, 1, null,
+                sImei, sImei2, sMeid, sPhone), "beta149 imei slot1 guard");
 
         System.out.println("ImeiLogicTest: " + checks + " checks, "
                 + failures + " failures");

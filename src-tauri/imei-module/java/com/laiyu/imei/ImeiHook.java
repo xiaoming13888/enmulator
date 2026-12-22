@@ -314,6 +314,7 @@ public final class ImeiHook {
             try {
                 Class<?> stub = Class.forName(stubName);
                 StringBuilder names = new StringBuilder();
+                StringBuilder numberNames = new StringBuilder();
                 for (Field f : stub.getDeclaredFields()) {
                     String name = f.getName();
                     if (!name.startsWith("TRANSACTION_")) {
@@ -325,6 +326,18 @@ public final class ImeiHook {
                     int action = service.equals("isub")
                             ? ImeiLogic.classifyIsubMethod(method)
                             : ImeiLogic.classifyMethod(method);
+                    // beta.149: enumerate every number-ish AIDL
+                    // method this Android actually has, classified
+                    // or not, so a missed variant names itself in
+                    // the log instead of staying invisible.
+                    if (ImeiLogic.isNumberMethodName(method)) {
+                        if (numberNames.length() > 0) {
+                            numberNames.append(',');
+                        }
+                        numberNames.append(method).append(':')
+                                .append(action == ImeiLogic.ACTION_PHONE
+                                        ? "phone" : "none");
+                    }
                     if (action == ImeiLogic.ACTION_NONE) {
                         continue;
                     }
@@ -339,6 +352,8 @@ public final class ImeiHook {
                 }
                 log("codeMap " + service + " entries=" + map.size()
                         + " methods=" + names + " in " + processName);
+                log("codeMapNumberMethods " + service + " "
+                        + numberNames + " in " + processName);
             } catch (Throwable e) {
                 log("codeMap " + service + " failed in " + processName + ": " + e);
             }
@@ -490,23 +505,21 @@ public final class ImeiHook {
                     String reason = ImeiLogic.phoneExceptionReason(
                             synthesizedActive, phone);
                     SlotResult slotResult = resolveSlot(service, info, data);
-                    String sig = service + "|" + info.method
-                            + "|phone|exception|" + slotResult.raw + "|"
-                            + ImeiLogic.mask(phone) + "|" + reason;
-                    if (!sig.equals(lastOutcomeSig)) {
-                        lastOutcomeSig = sig;
-                        log((ImeiLogic.shouldFillPhoneException(
-                                        synthesizedActive, phone)
-                                        ? "rewrite " : "pass-through ")
-                                + service + " method=" + info.method
-                                + " field=phone slot=" + slotResult.slot
-                                + " raw=" + slotResult.raw
-                                + " stock=exception custom="
-                                + ImeiLogic.mask(phone)
-                                + " reason=" + reason
-                                + " slotNote=" + slotResult.note
-                                + " in " + processName);
-                    }
+                    boolean fillExc = ImeiLogic.shouldFillPhoneException(
+                            synthesizedActive, phone);
+                    // beta.149: log EVERY number-method call.
+                    log((fillExc ? "rewrite " : "pass-through ")
+                            + service + " method=" + info.method
+                            + " field=phone slot=" + slotResult.slot
+                            + " subId=" + slotResult.raw
+                            + " stock=exception result="
+                            + (fillExc ? ImeiLogic.mask(phone)
+                                    : "exception")
+                            + " custom=" + ImeiLogic.mask(phone)
+                            + " synthesizedActive=" + synthesizedActive
+                            + " reason=" + reason
+                            + " slotNote=" + slotResult.note
+                            + " in " + processName);
                     if (ImeiLogic.shouldFillPhoneException(
                             synthesizedActive, phone)) {
                         reply.setDataSize(0);
@@ -535,28 +548,47 @@ public final class ImeiHook {
             String phone = prop("gsm.sim.phone_number");
             String replacement = ImeiLogic.replacement(
                     info.action, slot, original, imei, imei2, meid, phone);
+            // beta.149: a real SIM's non-empty number passes
+            // through; fill only empty/null stock or while the
+            // synthesized subscription is active.
+            if (info.action == ImeiLogic.ACTION_PHONE
+                    && !ImeiLogic.shouldFillPhone(original,
+                            synthesizedActive, phone)) {
+                replacement = null;
+            }
             String custom = ImeiLogic.customValue(
                     info.action, slot, imei, imei2, meid, phone);
             boolean rewrite = replacement != null
                     && !replacement.equals(original);
-            String reason = rewrite ? "ok"
+            String reason = info.action == ImeiLogic.ACTION_PHONE
+                    ? ImeiLogic.phoneFillReason(original,
+                            synthesizedActive, phone)
+                    : (rewrite ? "ok"
                     : (replacement != null ? "same-as-stock"
                     : ImeiLogic.rejectionReason(info.action, slot,
-                            original, imei, imei2, meid, phone));
+                            original, imei, imei2, meid, phone)));
             String field = ImeiLogic.fieldName(info.action, slot);
             String sig = service + "|" + info.method + "|" + info.action
                     + "|" + field + "|" + slot + "|"
                     + ImeiLogic.mask(original) + "|"
                     + ImeiLogic.mask(custom) + "|" + reason + "|"
                     + slotResult.note;
-            if (!sig.equals(lastOutcomeSig)) {
+            // beta.149: log EVERY number-method call (service,
+            // method, subId, masked stock/result, reason); other
+            // fields keep change-only logging.
+            if (info.action == ImeiLogic.ACTION_PHONE
+                    || !sig.equals(lastOutcomeSig)) {
                 lastOutcomeSig = sig;
                 log((rewrite ? "rewrite " : "pass-through ") + service
                         + " method=" + info.method
                         + " field=" + field
                         + " slot=" + slot
+                        + " subId=" + slotResult.raw
                         + " stock=" + ImeiLogic.mask(original)
+                        + " result=" + ImeiLogic.mask(
+                                rewrite ? replacement : original)
                         + " custom=" + ImeiLogic.mask(custom)
+                        + " synthesizedActive=" + synthesizedActive
                         + " reason=" + reason
                         + " slotNote=" + slotResult.note
                         + " in " + processName);

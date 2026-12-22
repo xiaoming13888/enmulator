@@ -24,6 +24,18 @@ package com.laiyu.imei;
  *    not resolve to a slot when there is no SIM, so the stock reply
  *    is null/empty exactly when the custom number must fill in).
  *    IMEI/MEID keep the guard: never invent a second SIM identity.
+ *  - beta.149: cover every number-returning method, not just
+ *    line-1: ISub.getPhoneNumberFromFirstAvailableSource (the
+ *    SubscriptionManager.getPhoneNumber(subId) path Android 15
+ *    Settings uses; beta.148 classified only exact getPhoneNumber
+ *    on isub, so that call was invisible and About stayed
+ *    "Unknown"), getPhoneNumber(subId, source, ...),
+ *    getMsisdn[ForSubscriber], getNumber* getters. Setters
+ *    (setPhoneNumber/setDisplayNumber), voicemail and alpha-tag
+ *    methods are never touched. A non-empty stock number from a
+ *    real SIM passes through; the custom number fills only an
+ *    empty/null stock reply or while the synthesized
+ *    subscription is active.
  *  - beta.147: with no SIM the emulator has no active subscription,
  *    and Settings' PhoneNumberPreferenceController returns "Unknown"
  *    without ever calling a line-1 method when the active
@@ -126,13 +138,27 @@ public final class ImeiLogic {
         if (method.contains("Sv") || method.contains("SoftwareVersion")) {
             return ACTION_NONE;
         }
+        // beta.149: never touch setters or non-subscriber numbers.
+        if (!method.startsWith("get")
+                || method.contains("VoiceMail")
+                || method.contains("AlphaTag")
+                || method.contains("Emergency")) {
+            return ACTION_NONE;
+        }
         // beta.146 defensive order: line-1 number first, so a name
         // mentioning both a number and a device id can never rewrite
         // the phone field with an IMEI (or vice versa). The beta.145
         // log showed a rewrite to the phone tail with no method name,
         // which read exactly like an IMEI rewrite gone wrong.
+        // beta.149: MSISDN is the same subscriber number under its
+        // other AIDL name (IPhoneSubInfo.getMsisdn[ForSubscriber]).
         if (method.contains("Line1Number")
-                || method.contains("PhoneNumber")) {
+                || method.contains("PhoneNumber")
+                || method.contains("Msisdn")
+                || method.equals("getNumber")
+                || method.startsWith("getNumberFor")
+                || method.startsWith("getNumberFrom")
+                || method.equals("getDisplayNumber")) {
             return ACTION_PHONE;
         }
         if (method.contains("Meid")) {
@@ -146,6 +172,13 @@ public final class ImeiLogic {
             return ACTION_IMEI;
         }
         return ACTION_NONE;
+    }
+
+    /** True for a number-returning getter name (log enumeration). */
+    public static boolean isNumberMethodName(String method) {
+        return method != null && method.startsWith("get")
+                && (method.contains("Number") || method.contains("Msisdn")
+                        || method.contains("Line1"));
     }
 
     /**
@@ -166,11 +199,17 @@ public final class ImeiLogic {
             case "getActiveSubscriptionInfo":
                 return ACTION_SUB_INFO;
             case "getPhoneNumber":
+            case "getPhoneNumberFromFirstAvailableSource":
                 return ACTION_PHONE;
             case "getSlotIndex":
                 return ACTION_SLOT_INDEX;
             default:
-                return ACTION_NONE;
+                // beta.149: any other number getter on isub
+                // (getMsisdn*, getLine1Number*, getNumber*) is a
+                // plain String reply filled like a line-1 number;
+                // setters and everything else pass through.
+                return classifyMethod(method) == ACTION_PHONE
+                        ? ACTION_PHONE : ACTION_NONE;
         }
     }
 
@@ -219,8 +258,11 @@ public final class ImeiLogic {
             case "getDeviceIdForSubscriber":
             case "getLine1NumberForSubscriber":
             case "getLine1NumberForDisplay":
+            case "getMsisdnForSubscriber":
+            case "getNumberForSubscriber":
             case "getActiveSubscriptionInfo":
             case "getPhoneNumber":
+            case "getPhoneNumberFromFirstAvailableSource":
             case "getSlotIndex":
                 return ARG_SUB;
             case "getPrimaryImei":
@@ -228,6 +270,9 @@ public final class ImeiLogic {
             case "getImei":
             case "getMeid":
             case "getLine1Number":
+            case "getMsisdn":
+            case "getNumber":
+            case "getDisplayNumber":
             case "getActiveSubscriptionInfoList":
                 return ARG_NONE;
             default:
@@ -236,7 +281,10 @@ public final class ImeiLogic {
         if (method.contains("ForSlot") || method.contains("ForPhone")) {
             return ARG_SLOT;
         }
-        if (method.contains("ForSubscriber") || method.contains("ForDisplay")) {
+        if (method.contains("ForSubscriber") || method.contains("ForDisplay")
+                || method.startsWith("getPhoneNumber")
+                || method.startsWith("getNumberFor")
+                || method.startsWith("getNumberFrom")) {
             return ARG_SUB;
         }
         return ARG_NONE;
@@ -495,6 +543,38 @@ public final class ImeiLogic {
             }
         }
         return v;
+    }
+
+    /**
+     * beta.149: fill a number reply with the custom number only
+     * when the stock reply carries nothing (empty/null: no SIM, or
+     * a SIM with no MSISDN recorded) or while our synthesized
+     * subscription is the active one. A non-empty stock number
+     * with no synthesized subscription is a real SIM's number and
+     * passes through untouched.
+     */
+    public static boolean shouldFillPhone(String original,
+            boolean synthesizedActive, String phone) {
+        if (!isValidPhoneNumber(phone)) {
+            return false;
+        }
+        return synthesizedActive || original == null
+                || original.length() == 0;
+    }
+
+    /** Why a number reply was / was not filled (log). */
+    public static String phoneFillReason(String original,
+            boolean synthesizedActive, String phone) {
+        if (!isValidPhoneNumber(phone)) {
+            return "pass-through-no-valid-phone";
+        }
+        if (synthesizedActive) {
+            return "fill-synthesized-active";
+        }
+        if (original == null || original.length() == 0) {
+            return "fill-empty-stock";
+        }
+        return "pass-through-real-number";
     }
 
     /**
