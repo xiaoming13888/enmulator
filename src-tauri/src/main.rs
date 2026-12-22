@@ -3156,6 +3156,17 @@ fn install_play_store_blocking(
 
     // ── Stage: 检查 ──
     progress("检查", "确认手机镜像与空间…");
+    // Connection preflight: the serial is emulator-<console port>;
+    // ports outside 5554-5585 (seen in the wild: 5613) still work,
+    // but a stale port record makes every later adb call fail with
+    // empty output and a misleading reason. Name it here instead.
+    if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
+        return Err(play_store::stage_err("检查", &format!(
+            "无法通过 adb 连接这台手机（serial {}）。请确认手机已启动完成，必要时点顶部「重启」后再试。adb devices 输出：\n{}",
+            serial,
+            adb_bridge::devices(&sdk_path).trim()
+        )));
+    }
     let vending = play_store::classify_vending(&shell("pm path com.android.vending"));
     let abi = shell("getprop ro.product.cpu.abi");
     let sdk = shell("getprop ro.build.version.sdk");

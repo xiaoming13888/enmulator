@@ -66,6 +66,19 @@ pub fn adb_unroot(sdk_path: &PathBuf, serial: &str) {
         .output();
 }
 
+/// `adb devices` output, for connection-failure diagnostics.
+pub fn devices(sdk_path: &PathBuf) -> String {
+    let adb = sdk::get_adb_path(sdk_path);
+    match sdk::new_command(&adb).arg("devices").output() {
+        Ok(o) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+        Err(e) => format!("adb devices 失败：{}", e),
+    }
+}
+
 /// Poll until the guest shell answers again (adbd restarts on
 /// root/unroot). True when it answered within the budget.
 pub fn wait_ready(sdk_path: &PathBuf, serial: &str, timeout_secs: u64) -> bool {
