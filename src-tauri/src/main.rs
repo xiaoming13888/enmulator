@@ -385,6 +385,8 @@ fn start_device(
                     Some(&fp.imei2),
                     Some(&fp.meid),
                     Some(&fp.phone_number),
+                    Some(&fp.sim_operator_name),
+                    Some(&fp.sim_serial),
                 );
             } else if let Some(identity) = identity {
                 // Manual identity without a fingerprint profile: re-apply
@@ -410,6 +412,8 @@ fn start_device(
                     identity.imei2.as_deref(),
                     identity.meid.as_deref(),
                     identity.phone_number.as_deref(),
+                    identity.sim_operator_name.as_deref(),
+                    identity.sim_serial.as_deref(),
                 );
                 if let Err(e) = adb_bridge::restart_radio(&sdk, &serial, use_magisk) {
                     eprintln!("identity re-apply: radio restart failed: {}", e);
@@ -954,6 +958,8 @@ fn apply_profile(
         Some(&profile.imei2),
         Some(&profile.meid),
         Some(&profile.phone_number),
+        Some(&profile.sim_operator_name),
+        Some(&profile.sim_serial),
     );
     // Persist the profile identity so it is re-applied after reboot,
     // same as a manually applied identity.
@@ -1057,6 +1063,8 @@ fn set_device_identity(
         imei2.as_deref(),
         meid.as_deref(),
         phone_number.as_deref(),
+        sim_operator_name.as_deref(),
+        sim_serial.as_deref(),
     );
 
     // Persist the identity so it is re-applied after the next boot.

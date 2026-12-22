@@ -7,10 +7,14 @@ import android.os.Parcel;
 import android.os.RemoteException;
 import android.telephony.SubscriptionManager;
 
+import android.os.Parcelable;
+
 import java.io.FileDescriptor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -25,12 +29,19 @@ import java.util.Map;
  * present each phone's own custom IMEI without patching the modem,
  * framework, or TeleServices APK is the binder reply itself.
  *
- * Two installation points, both pass-through except for the IMEI /
- * MEID / line-1-number transaction codes:
+ * Installation point, pass-through except for the IMEI / MEID /
+ * line-1-number / active-subscription transaction codes:
  *  1. In com.android.phone: re-publish wrapped binders for
- *     "iphonesubinfo" and "phone" via ServiceManager.addService, so
- *     every client (Settings, privileged apps, `service call`) sees
- *     the custom value.
+ *     "iphonesubinfo", "phone" and "isub" via
+ *     ServiceManager.addService, so every client (Settings,
+ *     privileged apps, `service call`) sees the custom value.
+ *     beta.147 adds "isub": with no SIM there is no active
+ *     subscription, and Settings' phone-number controller returns
+ *     "Unknown" without calling any line-1 method when the active
+ *     list is empty — so an empty/null active-subscription reply is
+ *     answered with one synthesized slot-0 subscription carrying
+ *     the custom number (a real SIM's reply passes through
+ *     untouched). SIM state / service state are not faked.
  *  2. In client processes: replace the ServiceManager.sCache entries
  *     with wrapped binders, covering clients that cached the original
  *     binder before (1) happened and the case where re-publishing is
@@ -53,15 +64,26 @@ import java.util.Map;
  */
 public final class ImeiHook {
 
-    private static final String[] SERVICES = {"iphonesubinfo", "phone"};
+    private static final String[] SERVICES = {"iphonesubinfo", "phone", "isub"};
     private static final String[] STUB_CLASSES = {
             "com.android.internal.telephony.IPhoneSubInfo$Stub",
             "com.android.internal.telephony.ITelephony$Stub",
+            "com.android.internal.telephony.ISub$Stub",
     };
     private static final String[] DESCRIPTORS = {
             "com.android.internal.telephony.IPhoneSubInfo",
             "com.android.internal.telephony.ITelephony",
+            "com.android.internal.telephony.ISub",
     };
+
+    private static int serviceIndex(String service) {
+        for (int i = 0; i < SERVICES.length; i++) {
+            if (SERVICES[i].equals(service)) {
+                return i;
+            }
+        }
+        return 1;
+    }
 
     private static String processName = "";
     // beta.144: log the first rewrite/pass-through AND every change
@@ -92,10 +114,21 @@ public final class ImeiHook {
     static final class SlotResult {
         final int slot;
         final String note;
+        /** Raw first int argument (slot or subId), beta.147: the
+         *  isub subscription-addressed decision needs the subId
+         *  itself, which does not resolve to a slot with no SIM. */
+        final int raw;
+        final boolean plausible;
 
         SlotResult(int slot, String note) {
+            this(slot, note, 0, true);
+        }
+
+        SlotResult(int slot, String note, int raw, boolean plausible) {
             this.slot = slot;
             this.note = note;
+            this.raw = raw;
+            this.plausible = plausible;
         }
     }
 
@@ -174,8 +207,11 @@ public final class ImeiHook {
                 return;
             }
         }
-        log("install timed out in " + processName
-                + " iphonesubinfo=" + done[0] + " phone=" + done[1]);
+        StringBuilder state = new StringBuilder();
+        for (int i = 0; i < SERVICES.length; i++) {
+            state.append(' ').append(SERVICES[i]).append('=').append(done[i]);
+        }
+        log("install timed out in " + processName + state);
     }
 
     private static boolean installOne(String service) {
@@ -262,8 +298,7 @@ public final class ImeiHook {
                 return map;
             }
             map = new HashMap<Integer, MethodInfo>();
-            String stubName = service.equals(SERVICES[0])
-                    ? STUB_CLASSES[0] : STUB_CLASSES[1];
+            String stubName = STUB_CLASSES[serviceIndex(service)];
             try {
                 Class<?> stub = Class.forName(stubName);
                 StringBuilder names = new StringBuilder();
@@ -273,7 +308,11 @@ public final class ImeiHook {
                         continue;
                     }
                     String method = name.substring("TRANSACTION_".length());
-                    int action = ImeiLogic.classifyMethod(method);
+                    // beta.147: isub uses exact-name classification;
+                    // its wide surface must not be name-matched.
+                    int action = service.equals("isub")
+                            ? ImeiLogic.classifyIsubMethod(method)
+                            : ImeiLogic.classifyMethod(method);
                     if (action == ImeiLogic.ACTION_NONE) {
                         continue;
                     }
@@ -314,8 +353,7 @@ public final class ImeiHook {
         if (info.argKind == ImeiLogic.ARG_NONE || data == null) {
             return new SlotResult(0, "none");
         }
-        String descriptor = service.equals(SERVICES[0])
-                ? DESCRIPTORS[0] : DESCRIPTORS[1];
+        String descriptor = DESCRIPTORS[serviceIndex(service)];
         Parcel copy = Parcel.obtain();
         try {
             copy.appendFrom(data, 0, data.dataSize());
@@ -324,7 +362,7 @@ public final class ImeiHook {
             }
             int argsStart = copy.dataPosition();
             SlotResult direct = readSlotArg(info, copy);
-            if (direct != null) {
+            if (direct != null && direct.plausible) {
                 return direct;
             }
             // String-first variant: callingPackage before the int.
@@ -332,15 +370,22 @@ public final class ImeiHook {
             try {
                 copy.readString();
             } catch (Throwable ignored) {
-                return new SlotResult(0, "slot-parse-fallback");
+                return new SlotResult(0, "slot-parse-fallback",
+                        direct == null ? 0 : direct.raw, false);
             }
             SlotResult skipped = readSlotArg(info, copy);
-            if (skipped != null) {
+            if (skipped != null && skipped.plausible) {
                 return new SlotResult(skipped.slot,
-                        skipped.note + "+string-first");
+                        skipped.note + "+string-first",
+                        skipped.raw, true);
             }
+            // Keep the first int read as raw (beta.147): for
+            // getActiveSubscriptionInfo(subId=1) with no SIM the
+            // subId resolves to no slot, but the raw value is
+            // exactly what the synthesize decision needs.
             return new SlotResult(0, info.argKind == ImeiLogic.ARG_SUB
-                    ? "sub-fallback" : "slot-parse-fallback");
+                    ? "sub-fallback" : "slot-parse-fallback",
+                    direct == null ? 0 : direct.raw, false);
         } catch (Throwable e) {
             return new SlotResult(0, "slot-parse-fallback");
         } finally {
@@ -372,8 +417,10 @@ public final class ImeiHook {
 
     /**
      * Read one int argument at the current position and resolve it.
-     * Null when the value is implausible (caller may retry with a
-     * different layout); a fallback SlotResult is the caller's job.
+     * Null only when no int could be read at all; an implausible
+     * value returns plausible=false with the raw value kept, so the
+     * caller can retry another layout and still fall back with the
+     * raw argument in hand (beta.147 isub subId).
      */
     private static SlotResult readSlotArg(MethodInfo info, Parcel copy) {
         int value;
@@ -390,12 +437,12 @@ public final class ImeiHook {
                 subSlot = -1;
             }
         }
-        if (!ImeiLogic.plausibleRaw(info.argKind, value, subSlot)) {
-            return null;
-        }
+        boolean plausible =
+                ImeiLogic.plausibleRaw(info.argKind, value, subSlot);
         return new SlotResult(
                 ImeiLogic.validateSlot(info.argKind, value, subSlot),
-                ImeiLogic.slotNote(info.argKind, value, subSlot));
+                ImeiLogic.slotNote(info.argKind, value, subSlot),
+                value, plausible);
     }
 
     private static String prop(String key) {
@@ -407,9 +454,14 @@ public final class ImeiHook {
         }
     }
 
-    /** Rewrite a String reply parcel in place when a custom value applies. */
+    /** Rewrite a reply parcel in place when a custom value applies. */
     private static void maybeRewrite(String service, MethodInfo info,
                                      Parcel data, Parcel reply) {
+        if (info.action == ImeiLogic.ACTION_SUB_LIST
+                || info.action == ImeiLogic.ACTION_SUB_INFO) {
+            maybeSynthesizeSubscription(service, info, data, reply);
+            return;
+        }
         try {
             reply.setDataPosition(0);
             int exception = reply.readInt();
@@ -473,6 +525,163 @@ public final class ImeiHook {
             } catch (Throwable ignored) {
             }
             log("rewrite failed in " + processName + ": " + e);
+        }
+    }
+
+    /**
+     * beta.147: answer an empty/null active-subscription reply with
+     * one synthesized slot-0 subscription carrying the custom phone
+     * number. A non-empty original (real SIM) passes through
+     * untouched; SIM/service state are not faked. The synthesized
+     * SubscriptionInfo is fully built before the reply parcel is
+     * touched, so any reflection failure leaves the original reply
+     * intact (fail-open).
+     *
+     * Reply shapes (AIDL Stub): writeNoException, then for the list
+     * writeTypedList (int count, -1 = null, then typed objects);
+     * for a single info writeTypedObject (int 0 = null, 1 + object).
+     * Peeking that first int tells empty from non-empty without
+     * unmarshalling the original.
+     */
+    private static void maybeSynthesizeSubscription(String service,
+            MethodInfo info, Parcel data, Parcel reply) {
+        try {
+            reply.setDataPosition(0);
+            int exception = reply.readInt();
+            if (exception != 0) {
+                reply.setDataPosition(0);
+                return; // error reply: pass through untouched
+            }
+            int marker = reply.readInt();
+            boolean originalEmpty = info.action == ImeiLogic.ACTION_SUB_LIST
+                    ? marker <= 0 : marker == 0;
+            SlotResult slotResult = resolveSlot(service, info, data);
+            String phone = prop("gsm.sim.phone_number");
+            boolean synthesize;
+            String reason;
+            if (info.action == ImeiLogic.ACTION_SUB_LIST) {
+                synthesize = ImeiLogic.shouldSynthesizeSubscription(
+                        originalEmpty, phone);
+                reason = ImeiLogic.synthesizeReason(originalEmpty, phone);
+            } else if (info.argKind == ImeiLogic.ARG_SLOT) {
+                synthesize = ImeiLogic.shouldSynthesizeForSlot(
+                        slotResult.raw, originalEmpty, phone);
+                reason = synthesize || !originalEmpty
+                        || !ImeiLogic.isValidPhoneNumber(phone)
+                        ? ImeiLogic.synthesizeReason(originalEmpty, phone)
+                        : "pass-through-slot-not-zero";
+            } else {
+                synthesize = ImeiLogic.shouldSynthesizeForSubId(
+                        slotResult.raw, originalEmpty, phone);
+                reason = synthesize || !originalEmpty
+                        || !ImeiLogic.isValidPhoneNumber(phone)
+                        ? ImeiLogic.synthesizeReason(originalEmpty, phone)
+                        : "pass-through-foreign-subid";
+            }
+            int slot = info.action == ImeiLogic.ACTION_SUB_LIST
+                    ? ImeiLogic.SYNTH_SLOT : slotResult.slot;
+            String sig = service + "|" + info.method + "|phone|" + slot
+                    + "|" + slotResult.raw + "|"
+                    + ImeiLogic.mask(phone) + "|" + reason + "|"
+                    + slotResult.note;
+            boolean logIt = !sig.equals(lastOutcomeSig);
+            if (!synthesize) {
+                if (logIt) {
+                    lastOutcomeSig = sig;
+                    log("pass-through " + service
+                            + " method=" + info.method
+                            + " field=phone slot=" + slot
+                            + " raw=" + slotResult.raw
+                            + " custom=" + ImeiLogic.mask(phone)
+                            + " reason=" + reason
+                            + " slotNote=" + slotResult.note
+                            + " in " + processName);
+                }
+                reply.setDataPosition(0);
+                return;
+            }
+            Parcelable subInfo = buildSyntheticSubscription(phone);
+            if (subInfo == null) {
+                reply.setDataPosition(0);
+                return; // build failed: original reply untouched
+            }
+            reply.setDataSize(0);
+            reply.setDataPosition(0);
+            reply.writeNoException();
+            if (info.action == ImeiLogic.ACTION_SUB_LIST) {
+                List<Parcelable> list = new ArrayList<Parcelable>();
+                list.add(subInfo);
+                reply.writeTypedList(list);
+            } else {
+                reply.writeTypedObject(subInfo, 0);
+            }
+            reply.setDataPosition(0);
+            if (logIt) {
+                lastOutcomeSig = sig;
+                log("rewrite " + service
+                        + " method=" + info.method
+                        + " field=phone slot=" + ImeiLogic.SYNTH_SLOT
+                        + " subId=" + ImeiLogic.SYNTH_SUB_ID
+                        + " custom=" + ImeiLogic.mask(phone)
+                        + " reason=" + reason
+                        + " slotNote=" + slotResult.note
+                        + " in " + processName);
+            }
+        } catch (Throwable e) {
+            try {
+                reply.setDataPosition(0);
+            } catch (Throwable ignored) {
+            }
+            log("synthesize subscription failed in " + processName
+                    + ": " + e);
+        }
+    }
+
+    /**
+     * Build the synthesized SubscriptionInfo via its hidden Builder
+     * (phone process is exempt from hidden-API blocks). Every
+     * setter is best-effort: a missing/renamed setter on some
+     * Android version must not lose the subscription itself —
+     * Settings falls back to the line-1 binder rewrite when the
+     * number field is empty. Null on hard failure (fail-open).
+     */
+    private static Parcelable buildSyntheticSubscription(String phone) {
+        try {
+            Class<?> builderClass = Class.forName(
+                    "android.telephony.SubscriptionInfo$Builder");
+            Object builder = builderClass.getDeclaredConstructor()
+                    .newInstance();
+            String name = ImeiLogic.subscriptionDisplayName(
+                    prop("gsm.sim.operator.alpha"));
+            String iccId = ImeiLogic.subscriptionIccId(
+                    prop("gsm.sim.serial"));
+            trySet(builder, "setId", int.class, ImeiLogic.SYNTH_SUB_ID);
+            trySet(builder, "setSimSlotIndex", int.class,
+                    ImeiLogic.SYNTH_SLOT);
+            trySet(builder, "setIccId", String.class, iccId);
+            trySet(builder, "setDisplayName", CharSequence.class, name);
+            trySet(builder, "setCarrierName", CharSequence.class, name);
+            trySet(builder, "setNumber", String.class, phone);
+            trySet(builder, "setCountryIso", String.class, "");
+            trySet(builder, "setCardString", String.class, iccId);
+            trySet(builder, "setPortIndex", int.class, 0);
+            Method build = builderClass.getMethod("build");
+            Object info = build.invoke(builder);
+            return info instanceof Parcelable ? (Parcelable) info : null;
+        } catch (Throwable e) {
+            log("buildSyntheticSubscription failed in " + processName
+                    + ": " + e);
+            return null;
+        }
+    }
+
+    private static void trySet(Object target, String method,
+                               Class<?> paramType, Object value) {
+        try {
+            Method m = target.getClass().getMethod(method, paramType);
+            m.invoke(target, value);
+        } catch (Throwable ignored) {
+            // Best-effort setter; see buildSyntheticSubscription.
         }
     }
 

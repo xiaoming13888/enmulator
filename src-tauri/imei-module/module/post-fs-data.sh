@@ -16,6 +16,8 @@ if [ -n "$IMEI" ] && ! grep -q '^imei=.' "$IDENTITY" 2>/dev/null; then
     echo "imei2=$(getprop persist.radio.imei2)"
     echo "meid=$(getprop persist.radio.meid)"
     echo "phone=$(getprop gsm.sim.phone_number)"
+    echo "operator_name=$(getprop gsm.sim.operator.alpha)"
+    echo "sim_serial=$(getprop gsm.sim.serial)"
   } > "$IDENTITY" 2>/dev/null
   chmod 0644 "$IDENTITY" 2>/dev/null
   sync

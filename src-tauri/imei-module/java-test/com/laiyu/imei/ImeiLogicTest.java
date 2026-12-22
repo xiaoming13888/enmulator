@@ -211,6 +211,124 @@ public final class ImeiLogicTest {
         eq("none", ImeiLogic.slotNote(ImeiLogic.ARG_NONE, syst, -1),
                 "arg none note");
 
+        // beta.147: phone fills empty/null stock at any slot (the
+        // no-SIM case: subscription-addressed line-1 asks resolve to
+        // no slot and the stock reply is null), while the IMEI/MEID
+        // slot >= 1 null-stock guard stays intact.
+        eq(sPhone, ImeiLogic.replacement(ImeiLogic.ACTION_PHONE, 0, null,
+                sImei, sImei2, sMeid, sPhone), "phone fill null slot0");
+        eq(sPhone, ImeiLogic.replacement(ImeiLogic.ACTION_PHONE, 0, "",
+                sImei, sImei2, sMeid, sPhone), "phone fill empty slot0");
+        eq(sPhone, ImeiLogic.replacement(ImeiLogic.ACTION_PHONE, 1, null,
+                sImei, sImei2, sMeid, sPhone), "phone fill null slot1");
+        eq(sPhone, ImeiLogic.replacement(ImeiLogic.ACTION_PHONE, 1, "",
+                sImei, sImei2, sMeid, sPhone), "phone fill empty slot1");
+        eq("ok", ImeiLogic.rejectionReason(ImeiLogic.ACTION_PHONE, 1, null,
+                sImei, sImei2, sMeid, sPhone), "phone slot1 null reason ok");
+        eq(null, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI, 1, null,
+                sImei, sImei2, sMeid, sPhone), "imei slot1 null guard intact");
+        eq("slot-null-stock", ImeiLogic.rejectionReason(
+                ImeiLogic.ACTION_IMEI, 1, null, sImei, sImei2, sMeid, sPhone),
+                "imei slot1 null reason intact");
+        eq(null, ImeiLogic.replacement(ImeiLogic.ACTION_MEID, 1, null,
+                sImei, sImei2, sMeid, sPhone), "meid slot1 null guard intact");
+        // IMEI rewrite regression with the phone sentinel present:
+        // an IMEI method never returns the phone value and vice versa.
+        eq(sImei, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI, 0, stock,
+                sImei, sImei2, sMeid, sPhone), "imei regression slot0");
+        eq(sImei, ImeiLogic.replacement(ImeiLogic.ACTION_IMEI, 0, null,
+                sImei, sImei2, sMeid, sPhone), "imei regression null stock");
+
+        // beta.147 isub classification: exact names only.
+        eq(ImeiLogic.ACTION_SUB_LIST,
+                ImeiLogic.classifyIsubMethod("getActiveSubscriptionInfoList"),
+                "isub classify list");
+        eq(ImeiLogic.ACTION_SUB_INFO,
+                ImeiLogic.classifyIsubMethod("getActiveSubscriptionInfoForSimSlotIndex"),
+                "isub classify info slot");
+        eq(ImeiLogic.ACTION_SUB_INFO,
+                ImeiLogic.classifyIsubMethod("getActiveSubscriptionInfo"),
+                "isub classify info sub");
+        eq(ImeiLogic.ACTION_PHONE,
+                ImeiLogic.classifyIsubMethod("getPhoneNumber"),
+                "isub classify phone number");
+        eq(ImeiLogic.ACTION_NONE,
+                ImeiLogic.classifyIsubMethod("getAllSubscriptionInfoList"),
+                "isub all-list untouched");
+        eq(ImeiLogic.ACTION_NONE,
+                ImeiLogic.classifyIsubMethod("getActiveSubscriptionInfoCount"),
+                "isub count untouched");
+        eq(ImeiLogic.ACTION_NONE,
+                ImeiLogic.classifyIsubMethod("setDisplayName"),
+                "isub setter untouched");
+        eq(ImeiLogic.ACTION_NONE,
+                ImeiLogic.classifyIsubMethod("getPhoneNumberFromSim"),
+                "isub phone-from-sim untouched");
+        eq(ImeiLogic.ACTION_NONE, ImeiLogic.classifyIsubMethod(null),
+                "isub null untouched");
+        eq(ImeiLogic.ARG_NONE,
+                ImeiLogic.argKind("getActiveSubscriptionInfoList"),
+                "isub list arg none");
+        eq(ImeiLogic.ARG_SLOT,
+                ImeiLogic.argKind("getActiveSubscriptionInfoForSimSlotIndex"),
+                "isub info arg slot");
+        eq(ImeiLogic.ARG_SUB,
+                ImeiLogic.argKind("getActiveSubscriptionInfo"),
+                "isub info arg sub");
+        eq(ImeiLogic.ARG_SUB, ImeiLogic.argKind("getPhoneNumber"),
+                "isub phone arg sub");
+        eq("phone", ImeiLogic.fieldName(ImeiLogic.ACTION_SUB_LIST, 0),
+                "field sub list phone");
+        eq("phone", ImeiLogic.fieldName(ImeiLogic.ACTION_SUB_INFO, 0),
+                "field sub info phone");
+
+        // beta.147 synthesize-only-when-empty decision.
+        check(ImeiLogic.shouldSynthesizeSubscription(true, sPhone),
+                "synthesize empty+valid phone");
+        check(!ImeiLogic.shouldSynthesizeSubscription(false, sPhone),
+                "real subscription wins");
+        check(!ImeiLogic.shouldSynthesizeSubscription(true, ""),
+                "no phone no synthesize");
+        check(!ImeiLogic.shouldSynthesizeSubscription(true, null),
+                "null phone no synthesize");
+        check(!ImeiLogic.shouldSynthesizeSubscription(true, "call-me"),
+                "invalid phone no synthesize");
+        check(ImeiLogic.shouldSynthesizeForSlot(0, true, sPhone),
+                "synthesize slot0");
+        check(!ImeiLogic.shouldSynthesizeForSlot(1, true, sPhone),
+                "no phantom slot1 subscription");
+        check(!ImeiLogic.shouldSynthesizeForSlot(0, false, sPhone),
+                "slot0 real subscription wins");
+        check(ImeiLogic.shouldSynthesizeForSubId(
+                ImeiLogic.SYNTH_SUB_ID, true, sPhone), "synthesize own subId");
+        check(!ImeiLogic.shouldSynthesizeForSubId(7, true, sPhone),
+                "foreign subId pass-through");
+        check(!ImeiLogic.shouldSynthesizeForSubId(-1, true, sPhone),
+                "invalid subId pass-through");
+        eq("synthesized-subscription",
+                ImeiLogic.synthesizeReason(true, sPhone), "reason synthesized");
+        eq("pass-through-real-subscription",
+                ImeiLogic.synthesizeReason(false, sPhone), "reason real sub");
+        eq("pass-through-no-valid-phone",
+                ImeiLogic.synthesizeReason(true, ""), "reason no phone");
+
+        // Synthesized subscription fields.
+        eq("China Mobile",
+                ImeiLogic.subscriptionDisplayName("China Mobile"),
+                "display name operator");
+        eq("SIM", ImeiLogic.subscriptionDisplayName(""), "display name empty");
+        eq("SIM", ImeiLogic.subscriptionDisplayName(null), "display name null");
+        eq("SIM", ImeiLogic.subscriptionDisplayName("  \n "),
+                "display name control only");
+        eq("8986001234567890123",
+                ImeiLogic.subscriptionIccId("8986001234567890123"),
+                "iccid from sim serial");
+        eq("", ImeiLogic.subscriptionIccId("12345"), "iccid short rejected");
+        eq("", ImeiLogic.subscriptionIccId("89860012345678901ab"),
+                "iccid alpha rejected");
+        eq("", ImeiLogic.subscriptionIccId(null), "iccid null empty");
+        eq("", ImeiLogic.subscriptionIccId(""), "iccid empty empty");
+
         System.out.println("ImeiLogicTest: " + checks + " checks, "
                 + failures + " failures");
         if (failures > 0) {

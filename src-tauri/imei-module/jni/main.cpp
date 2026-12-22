@@ -112,7 +112,7 @@ void companion_log(zygisk::Api *api, const std::string &line) {
 // keeps the previous cache; a direct property read remains the
 // fallback when the cache has no value.
 
-std::map<std::string, std::string> g_values;      // imei/imei2/meid/phone
+std::map<std::string, std::string> g_values;      // imei/imei2/meid/phone/operator_name/sim_serial
 std::map<std::string, std::string> g_value_src;   // file/prop/empty
 std::mutex g_values_mutex;
 time_t g_values_fetched_at = 0;
@@ -161,7 +161,8 @@ bool companion_fetch_values(zygisk::Api *api) {
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
-        if (k == "imei" || k == "imei2" || k == "meid" || k == "phone") {
+        if (k == "imei" || k == "imei2" || k == "meid" || k == "phone"
+                || k == "operator_name" || k == "sim_serial") {
             values[k] = v;
         } else if (k.size() > 4 && k.compare(k.size() - 4, 4, "_src") == 0) {
             src[k.substr(0, k.size() - 4)] = v;
@@ -198,7 +199,8 @@ std::string cached_value(const std::string &key) {
 std::string values_summary() {
     std::lock_guard<std::mutex> lock(g_values_mutex);
     std::string out;
-    for (const char *k : {"imei", "imei2", "meid", "phone"}) {
+    for (const char *k : {"imei", "imei2", "meid", "phone",
+                          "operator_name", "sim_serial"}) {
         auto it = g_values.find(k);
         auto st = g_value_src.find(k);
         if (!out.empty()) out += " ";
@@ -221,6 +223,9 @@ jstring native_get_prop(JNIEnv *env, jclass, jstring key) {
     else if (k == "persist.radio.imei2") cache_key = "imei2";
     else if (k == "persist.radio.meid") cache_key = "meid";
     else if (k == "gsm.sim.phone_number") cache_key = "phone";
+    // beta.147: synthesized-subscription display/carrier + ICCID.
+    else if (k == "gsm.sim.operator.alpha") cache_key = "operator_name";
+    else if (k == "gsm.sim.serial") cache_key = "sim_serial";
     if (cache_key != nullptr) {
         refresh_values_throttled(g_api);
         std::string v = cached_value(cache_key);
@@ -367,7 +372,8 @@ private:
     JNIEnv *env_ = nullptr;
 };
 
-// Parse identity.txt (key=value lines: imei/imei2/meid/phone).
+// Parse identity.txt (key=value lines: imei/imei2/meid/phone/
+// operator_name/sim_serial).
 std::map<std::string, std::string> read_identity_file() {
     std::map<std::string, std::string> out;
     int fd = open("/data/adb/modules/laiyu_imei/identity.txt",
@@ -391,7 +397,8 @@ std::map<std::string, std::string> read_identity_file() {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq);
-        if (k == "imei" || k == "imei2" || k == "meid" || k == "phone") {
+        if (k == "imei" || k == "imei2" || k == "meid" || k == "phone"
+                || k == "operator_name" || k == "sim_serial") {
             out[k] = line.substr(eq + 1);
         }
     }
@@ -400,7 +407,8 @@ std::map<std::string, std::string> read_identity_file() {
 
 // Root companion, two protocols on the same socket:
 //  - "GETVALS\n" (beta.144): reply key=value lines (+ <key>_src=
-//    file/prop/empty) for imei/imei2/meid/phone. identity.txt is
+//    file/prop/empty) for imei/imei2/meid/phone/operator_name/
+//    sim_serial. identity.txt is
 //    authoritative per key; the persist.radio.* / gsm.* properties
 //    (readable here as root, unlike in com.android.phone) fill gaps.
 //  - anything else: append the line to the module log file so
@@ -426,6 +434,8 @@ void companion_handler(int client) {
             {"imei2", "persist.radio.imei2"},
             {"meid", "persist.radio.meid"},
             {"phone", "gsm.sim.phone_number"},
+            {"operator_name", "gsm.sim.operator.alpha"},
+            {"sim_serial", "gsm.sim.serial"},
         };
         std::string reply;
         for (const auto &k : kKeys) {

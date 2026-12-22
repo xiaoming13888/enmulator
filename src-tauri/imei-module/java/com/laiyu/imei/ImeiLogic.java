@@ -19,6 +19,18 @@ package com.laiyu.imei;
  *  - MEID / line-1 number are rewritten only when the identity already
  *    carries them (persist.radio.meid / gsm.sim.phone_number) and the
  *    value is well-formed.
+ *  - beta.147: the phone number is exempt from the slot >= 1
+ *    null-stock guard (Settings asks by subscription id, which does
+ *    not resolve to a slot when there is no SIM, so the stock reply
+ *    is null/empty exactly when the custom number must fill in).
+ *    IMEI/MEID keep the guard: never invent a second SIM identity.
+ *  - beta.147: with no SIM the emulator has no active subscription,
+ *    and Settings' PhoneNumberPreferenceController returns "Unknown"
+ *    without ever calling a line-1 method when the active
+ *    subscription list is empty. So the isub service is wrapped too:
+ *    only when the original active-subscription reply is empty/null
+ *    (a real SIM always wins, untouched) and a valid custom phone
+ *    number exists, one subscription for slot 0 is synthesized.
  */
 public final class ImeiLogic {
 
@@ -26,6 +38,16 @@ public final class ImeiLogic {
     public static final int ACTION_IMEI = 1;
     public static final int ACTION_MEID = 2;
     public static final int ACTION_PHONE = 3;
+    /** isub getActiveSubscriptionInfoList: synthesize list when empty. */
+    public static final int ACTION_SUB_LIST = 4;
+    /** isub getActiveSubscriptionInfo[ForSimSlotIndex]: synthesize
+     *  the slot-0 subscription when the original reply is null. */
+    public static final int ACTION_SUB_INFO = 5;
+
+    /** Subscription id of the synthesized slot-0 subscription. */
+    public static final int SYNTH_SUB_ID = 1;
+    /** Slot index of the synthesized subscription. */
+    public static final int SYNTH_SLOT = 0;
 
     /** How the first int argument of an AIDL method should be read. */
     public static final int ARG_NONE = 0; // no slot/sub argument: slot 0
@@ -123,6 +145,30 @@ public final class ImeiLogic {
         return ACTION_NONE;
     }
 
+    /**
+     * beta.147: classify an ISub ("isub") AIDL method name. Exact
+     * names only — the isub surface is wide (all-subscription lists,
+     * setters, listeners) and only these four reads may be touched;
+     * everything else passes through. getPhoneNumber is a plain
+     * String reply filled like a line-1 number.
+     */
+    public static int classifyIsubMethod(String method) {
+        if (method == null) {
+            return ACTION_NONE;
+        }
+        switch (method) {
+            case "getActiveSubscriptionInfoList":
+                return ACTION_SUB_LIST;
+            case "getActiveSubscriptionInfoForSimSlotIndex":
+            case "getActiveSubscriptionInfo":
+                return ACTION_SUB_INFO;
+            case "getPhoneNumber":
+                return ACTION_PHONE;
+            default:
+                return ACTION_NONE;
+        }
+    }
+
     /** Log field name for an action/slot: imei, imei2, meid, phone. */
     public static String fieldName(int action, int slot) {
         switch (action) {
@@ -131,6 +177,8 @@ public final class ImeiLogic {
             case ACTION_MEID:
                 return "meid";
             case ACTION_PHONE:
+            case ACTION_SUB_LIST:
+            case ACTION_SUB_INFO:
                 return "phone";
             default:
                 return "none";
@@ -158,18 +206,22 @@ public final class ImeiLogic {
             case "getDeviceIdForPhone":
             case "getImeiForPhone":
             case "getMeidForPhone":
+            case "getActiveSubscriptionInfoForSimSlotIndex":
                 return ARG_SLOT;
             case "getImeiForSubscriber":
             case "getMeidForSubscriber":
             case "getDeviceIdForSubscriber":
             case "getLine1NumberForSubscriber":
             case "getLine1NumberForDisplay":
+            case "getActiveSubscriptionInfo":
+            case "getPhoneNumber":
                 return ARG_SUB;
             case "getPrimaryImei":
             case "getDeviceId":
             case "getImei":
             case "getMeid":
             case "getLine1Number":
+            case "getActiveSubscriptionInfoList":
                 return ARG_NONE;
             default:
                 break;
@@ -310,7 +362,8 @@ public final class ImeiLogic {
         if (slot < 0) {
             slot = 0;
         }
-        if (slot > 0 && original == null) {
+        // beta.147: phone exempt — see class doc. IMEI/MEID keep it.
+        if (action != ACTION_PHONE && slot > 0 && original == null) {
             return "slot-null-stock";
         }
         String want = customValue(action, slot, imei, imei2, meid, phone);
@@ -336,12 +389,105 @@ public final class ImeiLogic {
         if (slot < 0) {
             slot = 0;
         }
-        // Never invent a second SIM identity the modem did not report.
-        if (slot > 0 && original == null) {
+        // Never invent a second SIM identity the modem did not
+        // report. beta.147: the phone number is exempt — with no
+        // SIM the stock reply is null/empty at any slot/subscription
+        // the caller asks about, and filling it is the whole point;
+        // it cannot create a phantom IMEI/MEID.
+        if (action != ACTION_PHONE && slot > 0 && original == null) {
             return null;
         }
         String want = customValue(action, slot, imei, imei2, meid, phone);
         return isValidForAction(action, want) ? want : null;
+    }
+
+    /**
+     * beta.147: synthesize the slot-0 subscription only when the
+     * original active-subscription reply carried nothing (empty
+     * list / null info) and a valid custom phone number exists.
+     * A non-empty original means a real SIM/subscription is present
+     * and always wins untouched.
+     */
+    public static boolean shouldSynthesizeSubscription(
+            boolean originalEmpty, String phone) {
+        return originalEmpty && isValidPhoneNumber(phone);
+    }
+
+    /**
+     * Slot-addressed variant (getActiveSubscriptionInfoForSimSlotIndex):
+     * only slot 0 is synthesized; a slot >= 1 request passes through
+     * so a single-SIM phone never gains a phantom second SIM.
+     */
+    public static boolean shouldSynthesizeForSlot(
+            int slot, boolean originalEmpty, String phone) {
+        return slot == SYNTH_SLOT
+                && shouldSynthesizeSubscription(originalEmpty, phone);
+    }
+
+    /**
+     * Subscription-addressed variant (getActiveSubscriptionInfo):
+     * only our own synthesized subId is answered; any other subId
+     * (including INVALID_SUBSCRIPTION_ID) passes through.
+     */
+    public static boolean shouldSynthesizeForSubId(
+            int subId, boolean originalEmpty, String phone) {
+        return subId == SYNTH_SUB_ID
+                && shouldSynthesizeSubscription(originalEmpty, phone);
+    }
+
+    /** Why a subscription reply was / was not synthesized (log). */
+    public static String synthesizeReason(boolean originalEmpty,
+                                          String phone) {
+        if (!originalEmpty) {
+            return "pass-through-real-subscription";
+        }
+        if (!isValidPhoneNumber(phone)) {
+            return "pass-through-no-valid-phone";
+        }
+        return "synthesized-subscription";
+    }
+
+    /**
+     * Display/carrier name for the synthesized subscription: the
+     * identity's operator name when present, else a neutral "SIM".
+     * Control characters are stripped (the value crosses identity.txt
+     * and a root shell script on its way here).
+     */
+    public static String subscriptionDisplayName(String operatorName) {
+        if (operatorName == null) {
+            return "SIM";
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < operatorName.length() && out.length() < 32; i++) {
+            char c = operatorName.charAt(i);
+            if (c >= 0x20 && c != 0x7f) {
+                out.append(c);
+            }
+        }
+        String name = out.toString().trim();
+        return name.length() == 0 ? "SIM" : name;
+    }
+
+    /**
+     * ICCID for the synthesized subscription: the identity's SIM
+     * serial when it looks like one (18-22 digits), else empty —
+     * never invent an ICCID the identity does not carry.
+     */
+    public static String subscriptionIccId(String simSerial) {
+        if (simSerial == null) {
+            return "";
+        }
+        String v = simSerial.trim();
+        if (v.length() < 18 || v.length() > 22) {
+            return "";
+        }
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            if (c < '0' || c > '9') {
+                return "";
+            }
+        }
+        return v;
     }
 
     /** Mask an identifier for logs: keep only the last 4 characters. */

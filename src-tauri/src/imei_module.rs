@@ -12,8 +12,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub const MODULE_VERSION: &str = "v1.2.4";
-pub const MODULE_VERSION_CODE: u32 = 124;
+pub const MODULE_VERSION: &str = "v1.2.5";
+pub const MODULE_VERSION_CODE: u32 = 125;
 const REMOTE_ZIP: &str = "/data/local/tmp/laiyu-imei.zip";
 const MODULE_DIR: &str = "/data/adb/modules/laiyu_imei";
 const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_imei";
@@ -140,23 +140,31 @@ pub fn write_identity_file(
     imei2: Option<&str>,
     meid: Option<&str>,
     phone: Option<&str>,
+    operator_name: Option<&str>,
+    sim_serial: Option<&str>,
 ) -> String {
-    // Values land in a root shell script: keep only identifier chars.
+    // Values land in a root shell script: keep only identifier chars
+    // (unicode alphanumeric so a Chinese operator name survives;
+    // quotes/backslash/newline never do). beta.147: operator_name /
+    // sim_serial feed the synthesized subscription's carrier name
+    // and ICCID.
     let clean = |v: Option<&str>| -> String {
         v.unwrap_or("")
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '*' | '#' | ' ' | '-'))
+            .filter(|c| c.is_alphanumeric() || matches!(c, '+' | '*' | '#' | ' ' | '-' | '.' | '&'))
             .collect::<String>()
             .trim()
             .to_string()
     };
     let script = format!(
-        "if [ -d {dir} ]; then printf 'imei={imei}\\nimei2={imei2}\\nmeid={meid}\\nphone={phone}\\n' > {dir}/identity.txt && chmod 0644 {dir}/identity.txt && sync && echo LAIYU_IDENTITY_FILE_OK; else echo LAIYU_IDENTITY_FILE_NO_MODULE; fi",
+        "if [ -d {dir} ]; then printf 'imei={imei}\\nimei2={imei2}\\nmeid={meid}\\nphone={phone}\\noperator_name={operator_name}\\nsim_serial={sim_serial}\\n' > {dir}/identity.txt && chmod 0644 {dir}/identity.txt && sync && echo LAIYU_IDENTITY_FILE_OK; else echo LAIYU_IDENTITY_FILE_NO_MODULE; fi",
         dir = MODULE_DIR,
         imei = clean(imei),
         imei2 = clean(imei2),
         meid = clean(meid),
         phone = clean(phone),
+        operator_name = clean(operator_name),
+        sim_serial = clean(sim_serial),
     );
     let out = adb_bridge::su_shell(sdk_path, serial, &script)
         .or_else(|_| adb_bridge::shell(sdk_path, serial, &script));
@@ -575,7 +583,7 @@ pub fn install(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
     // fix perms/context, then sync so an abrupt power-off cannot
     // lose the install. No single quotes inside (su_shell wraps).
     let script = format!(
-        "set -e;          MOD={mod_dir}; UPD={upd_dir}; STAGE=/data/local/tmp/laiyu-imei-stage;          rm -rf $STAGE; mkdir -p $STAGE;          if [ -x /data/adb/magisk/busybox ]; then /data/adb/magisk/busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v busybox >/dev/null 2>&1; then busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v unzip >/dev/null 2>&1; then unzip -o {zip} -d $STAGE >/dev/null;          else toybox unzip -o {zip} -d $STAGE >/dev/null; fi;          test -f $STAGE/module.prop;          grep -q versionCode={code} $STAGE/module.prop;          if [ -f $MOD/imei.log ]; then cp $MOD/imei.log /data/local/tmp/laiyu-imei.log.bak; fi;          if [ -f $MOD/identity.txt ]; then cp $MOD/identity.txt /data/local/tmp/laiyu-identity.txt.bak; fi;          rm -rf $MOD $UPD; mkdir -p /data/adb/modules; mv $STAGE $MOD;          rm -f $MOD/disable $MOD/remove $MOD/update;          if [ -f /data/local/tmp/laiyu-imei.log.bak ]; then cp /data/local/tmp/laiyu-imei.log.bak $MOD/imei.log; rm -f /data/local/tmp/laiyu-imei.log.bak; fi;          if [ -f /data/local/tmp/laiyu-identity.txt.bak ]; then cp /data/local/tmp/laiyu-identity.txt.bak $MOD/identity.txt; rm -f /data/local/tmp/laiyu-identity.txt.bak; fi;          if ! grep -q ^imei=. $MOD/identity.txt 2>/dev/null; then PI=$(getprop persist.radio.imei); if [ -n \"$PI\" ]; then printf 'imei=%s\\nimei2=%s\\nmeid=%s\\nphone=%s\\n' \"$PI\" \"$(getprop persist.radio.imei2)\" \"$(getprop persist.radio.meid)\" \"$(getprop gsm.sim.phone_number)\" > $MOD/identity.txt; fi; fi;          chown -R 0:0 $MOD;          find $MOD -type d -exec chmod 0755 {{}} +;          find $MOD -type f -exec chmod 0644 {{}} +;          chmod 0755 $MOD/*.sh $MOD/META-INF/com/google/android/update-binary 2>/dev/null || true;          chcon -R u:object_r:system_file:s0 $MOD 2>/dev/null || true;          sync; sync /data 2>/dev/null || true; sync;          echo LAIYU_IMEI_INSTALLED; cat $MOD/module.prop; ls -a $MOD",
+        "set -e;          MOD={mod_dir}; UPD={upd_dir}; STAGE=/data/local/tmp/laiyu-imei-stage;          rm -rf $STAGE; mkdir -p $STAGE;          if [ -x /data/adb/magisk/busybox ]; then /data/adb/magisk/busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v busybox >/dev/null 2>&1; then busybox unzip -o {zip} -d $STAGE >/dev/null;          elif command -v unzip >/dev/null 2>&1; then unzip -o {zip} -d $STAGE >/dev/null;          else toybox unzip -o {zip} -d $STAGE >/dev/null; fi;          test -f $STAGE/module.prop;          grep -q versionCode={code} $STAGE/module.prop;          if [ -f $MOD/imei.log ]; then cp $MOD/imei.log /data/local/tmp/laiyu-imei.log.bak; fi;          if [ -f $MOD/identity.txt ]; then cp $MOD/identity.txt /data/local/tmp/laiyu-identity.txt.bak; fi;          rm -rf $MOD $UPD; mkdir -p /data/adb/modules; mv $STAGE $MOD;          rm -f $MOD/disable $MOD/remove $MOD/update;          if [ -f /data/local/tmp/laiyu-imei.log.bak ]; then cp /data/local/tmp/laiyu-imei.log.bak $MOD/imei.log; rm -f /data/local/tmp/laiyu-imei.log.bak; fi;          if [ -f /data/local/tmp/laiyu-identity.txt.bak ]; then cp /data/local/tmp/laiyu-identity.txt.bak $MOD/identity.txt; rm -f /data/local/tmp/laiyu-identity.txt.bak; fi;          if ! grep -q ^imei=. $MOD/identity.txt 2>/dev/null; then PI=$(getprop persist.radio.imei); if [ -n \"$PI\" ]; then printf 'imei=%s\\nimei2=%s\\nmeid=%s\\nphone=%s\\noperator_name=%s\\nsim_serial=%s\\n' \"$PI\" \"$(getprop persist.radio.imei2)\" \"$(getprop persist.radio.meid)\" \"$(getprop gsm.sim.phone_number)\" \"$(getprop gsm.sim.operator.alpha)\" \"$(getprop gsm.sim.serial)\" > $MOD/identity.txt; fi; fi;          chown -R 0:0 $MOD;          find $MOD -type d -exec chmod 0755 {{}} +;          find $MOD -type f -exec chmod 0644 {{}} +;          chmod 0755 $MOD/*.sh $MOD/META-INF/com/google/android/update-binary 2>/dev/null || true;          chcon -R u:object_r:system_file:s0 $MOD 2>/dev/null || true;          sync; sync /data 2>/dev/null || true; sync;          echo LAIYU_IMEI_INSTALLED; cat $MOD/module.prop; ls -a $MOD",
         mod_dir = MODULE_DIR,
         upd_dir = MODULE_UPDATE_DIR,
         zip = REMOTE_ZIP,
