@@ -329,6 +329,38 @@ public final class ImeiLogicTest {
         eq("", ImeiLogic.subscriptionIccId(null), "iccid null empty");
         eq("", ImeiLogic.subscriptionIccId(""), "iccid empty empty");
 
+        // beta.148 exception-fill / slot-index decisions.
+        check(ImeiLogic.shouldFillPhoneException(true, sPhone),
+                "fill phone exception when synthesized");
+        check(!ImeiLogic.shouldFillPhoneException(false, sPhone),
+                "real subscription exception passes through");
+        check(!ImeiLogic.shouldFillPhoneException(true, ""),
+                "no phone no exception fill");
+        check(!ImeiLogic.shouldFillPhoneException(true, null),
+                "null phone no exception fill");
+        eq("exception-fill-synthesized",
+                ImeiLogic.phoneExceptionReason(true, sPhone),
+                "reason exception fill");
+        eq("pass-through-exception-real-subscription",
+                ImeiLogic.phoneExceptionReason(false, sPhone),
+                "reason exception real sub");
+        eq(ImeiLogic.ACTION_SLOT_INDEX,
+                ImeiLogic.classifyIsubMethod("getSlotIndex"),
+                "isub getSlotIndex classified");
+        eq(ImeiLogic.ARG_SUB, ImeiLogic.argKind("getSlotIndex"),
+                "isub getSlotIndex arg sub");
+        check(ImeiLogic.shouldFillSlotIndex(
+                ImeiLogic.SYNTH_SUB_ID, -1, sPhone),
+                "fill slot index for synth subId");
+        check(!ImeiLogic.shouldFillSlotIndex(
+                ImeiLogic.SYNTH_SUB_ID, 0, sPhone),
+                "real slot index wins");
+        check(!ImeiLogic.shouldFillSlotIndex(7, -1, sPhone),
+                "foreign subId slot index pass-through");
+        check(!ImeiLogic.shouldFillSlotIndex(
+                ImeiLogic.SYNTH_SUB_ID, -1, ""),
+                "no phone no slot index fill");
+
         System.out.println("ImeiLogicTest: " + checks + " checks, "
                 + failures + " failures");
         if (failures > 0) {

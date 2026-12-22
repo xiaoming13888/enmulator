@@ -93,6 +93,18 @@ public final class ImeiHook {
     private static String lastOutcomeSig = "";
 
     /**
+     * beta.148: true while the synthesized slot-0 subscription is
+     * the one clients see (an empty original active-subscription
+     * reply was observed and synthesized); false once a real
+     * subscription reply is observed. Gates filling phone-number
+     * exception replies: Settings asks getLine1NumberForDisplay
+     * for the synthesized subId, the real service throws for the
+     * unknown subId, and the exception parcel must become the
+     * custom number — but a real SIM's exception passes through.
+     */
+    private static volatile boolean synthesizedActive = false;
+
+    /**
      * beta.146: the code map keeps the AIDL method name, not just
      * {action, argKind}. beta.145 logs named only service+slot, so a
      * correct getLine1Number rewrite to the phone tail read like an
@@ -462,10 +474,49 @@ public final class ImeiHook {
             maybeSynthesizeSubscription(service, info, data, reply);
             return;
         }
+        if (info.action == ImeiLogic.ACTION_SLOT_INDEX) {
+            maybeFillSlotIndex(service, info, data, reply);
+            return;
+        }
         try {
             reply.setDataPosition(0);
             int exception = reply.readInt();
             if (exception != 0) {
+                // beta.148: a phone-number exception for the
+                // synthesized subId becomes the custom number;
+                // every other exception passes through untouched.
+                if (info.action == ImeiLogic.ACTION_PHONE) {
+                    String phone = prop("gsm.sim.phone_number");
+                    String reason = ImeiLogic.phoneExceptionReason(
+                            synthesizedActive, phone);
+                    SlotResult slotResult = resolveSlot(service, info, data);
+                    String sig = service + "|" + info.method
+                            + "|phone|exception|" + slotResult.raw + "|"
+                            + ImeiLogic.mask(phone) + "|" + reason;
+                    if (!sig.equals(lastOutcomeSig)) {
+                        lastOutcomeSig = sig;
+                        log((ImeiLogic.shouldFillPhoneException(
+                                        synthesizedActive, phone)
+                                        ? "rewrite " : "pass-through ")
+                                + service + " method=" + info.method
+                                + " field=phone slot=" + slotResult.slot
+                                + " raw=" + slotResult.raw
+                                + " stock=exception custom="
+                                + ImeiLogic.mask(phone)
+                                + " reason=" + reason
+                                + " slotNote=" + slotResult.note
+                                + " in " + processName);
+                    }
+                    if (ImeiLogic.shouldFillPhoneException(
+                            synthesizedActive, phone)) {
+                        reply.setDataSize(0);
+                        reply.setDataPosition(0);
+                        reply.writeNoException();
+                        reply.writeString(phone);
+                        reply.setDataPosition(0);
+                        return;
+                    }
+                }
                 reply.setDataPosition(0);
                 return; // error reply: pass through untouched
             }
@@ -578,6 +629,11 @@ public final class ImeiHook {
                         ? ImeiLogic.synthesizeReason(originalEmpty, phone)
                         : "pass-through-foreign-subid";
             }
+            if (!originalEmpty) {
+                synthesizedActive = false; // real SIM wins
+            } else if (synthesize) {
+                synthesizedActive = true;
+            }
             int slot = info.action == ImeiLogic.ACTION_SUB_LIST
                     ? ImeiLogic.SYNTH_SLOT : slotResult.slot;
             String sig = service + "|" + info.method + "|phone|" + slot
@@ -638,6 +694,59 @@ public final class ImeiHook {
     }
 
     /**
+     * beta.148: answer getSlotIndex(synthSubId) with slot 0 when
+     * the real service returns -1. Reply shape: writeNoException
+     * then one int. Anything else passes through untouched.
+     */
+    private static void maybeFillSlotIndex(String service,
+            MethodInfo info, Parcel data, Parcel reply) {
+        try {
+            reply.setDataPosition(0);
+            int exception = reply.readInt();
+            if (exception != 0) {
+                reply.setDataPosition(0);
+                return;
+            }
+            int originalSlot = reply.readInt();
+            SlotResult slotResult = resolveSlot(service, info, data);
+            String phone = prop("gsm.sim.phone_number");
+            boolean fill = ImeiLogic.shouldFillSlotIndex(
+                    slotResult.raw, originalSlot, phone);
+            String sig = service + "|" + info.method + "|phone|slotIndex|"
+                    + slotResult.raw + "|" + originalSlot + "|" + fill;
+            if (!sig.equals(lastOutcomeSig)) {
+                lastOutcomeSig = sig;
+                log((fill ? "rewrite " : "pass-through ") + service
+                        + " method=" + info.method
+                        + " field=phone slot=" + ImeiLogic.SYNTH_SLOT
+                        + " raw=" + slotResult.raw
+                        + " stock=" + originalSlot
+                        + " custom=" + ImeiLogic.mask(phone)
+                        + " reason=" + (fill
+                                ? "slot-index-fill-synthesized"
+                                : "pass-through-slot-index")
+                        + " in " + processName);
+            }
+            if (!fill) {
+                reply.setDataPosition(0);
+                return;
+            }
+            synthesizedActive = true;
+            reply.setDataSize(0);
+            reply.setDataPosition(0);
+            reply.writeNoException();
+            reply.writeInt(ImeiLogic.SYNTH_SLOT);
+            reply.setDataPosition(0);
+        } catch (Throwable e) {
+            try {
+                reply.setDataPosition(0);
+            } catch (Throwable ignored) {
+            }
+            log("fill slot index failed in " + processName + ": " + e);
+        }
+    }
+
+    /**
      * Build the synthesized SubscriptionInfo via its hidden Builder
      * (phone process is exempt from hidden-API blocks). Every
      * setter is best-effort: a missing/renamed setter on some
@@ -667,7 +776,41 @@ public final class ImeiHook {
             trySet(builder, "setPortIndex", int.class, 0);
             Method build = builderClass.getMethod("build");
             Object info = build.invoke(builder);
-            return info instanceof Parcelable ? (Parcelable) info : null;
+            if (!(info instanceof Parcelable)) {
+                return null;
+            }
+            // beta.148: verify the number actually landed in the
+            // built SubscriptionInfo (Builder.setNumber is a
+            // best-effort trySet; a renamed/removed setter would
+            // silently leave it empty). Fall back to the mNumber
+            // field, and log the masked read-back either way so
+            // the status page shows which path carried it.
+            String readBack = "";
+            try {
+                Object v = info.getClass().getMethod("getNumber")
+                        .invoke(info);
+                readBack = v == null ? "" : v.toString();
+            } catch (Throwable ignored) {
+            }
+            if (!phone.equals(readBack)) {
+                try {
+                    Field f = info.getClass().getDeclaredField("mNumber");
+                    f.setAccessible(true);
+                    f.set(info, phone);
+                    readBack = phone + "(field)";
+                } catch (Throwable ignored) {
+                    readBack = readBack + "(unfilled)";
+                }
+            }
+            log("synthesized subscription number="
+                    + ImeiLogic.mask(phone) + " readBack="
+                    + ImeiLogic.mask(readBack.replace("(field)", "")
+                            .replace("(unfilled)", ""))
+                    + (readBack.endsWith("(field)") ? " via=field"
+                            : readBack.endsWith("(unfilled)")
+                                    ? " via=none" : " via=builder")
+                    + " in " + processName);
+            return (Parcelable) info;
         } catch (Throwable e) {
             log("buildSyntheticSubscription failed in " + processName
                     + ": " + e);

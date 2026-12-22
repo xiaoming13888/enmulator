@@ -43,6 +43,9 @@ public final class ImeiLogic {
     /** isub getActiveSubscriptionInfo[ForSimSlotIndex]: synthesize
      *  the slot-0 subscription when the original reply is null. */
     public static final int ACTION_SUB_INFO = 5;
+    /** isub getSlotIndex: answer slot 0 for our synthesized subId
+     *  when the real service knows no such subscription (-1). */
+    public static final int ACTION_SLOT_INDEX = 6;
 
     /** Subscription id of the synthesized slot-0 subscription. */
     public static final int SYNTH_SUB_ID = 1;
@@ -164,6 +167,8 @@ public final class ImeiLogic {
                 return ACTION_SUB_INFO;
             case "getPhoneNumber":
                 return ACTION_PHONE;
+            case "getSlotIndex":
+                return ACTION_SLOT_INDEX;
             default:
                 return ACTION_NONE;
         }
@@ -179,6 +184,7 @@ public final class ImeiLogic {
             case ACTION_PHONE:
             case ACTION_SUB_LIST:
             case ACTION_SUB_INFO:
+            case ACTION_SLOT_INDEX:
                 return "phone";
             default:
                 return "none";
@@ -215,6 +221,7 @@ public final class ImeiLogic {
             case "getLine1NumberForDisplay":
             case "getActiveSubscriptionInfo":
             case "getPhoneNumber":
+            case "getSlotIndex":
                 return ARG_SUB;
             case "getPrimaryImei":
             case "getDeviceId":
@@ -488,6 +495,52 @@ public final class ImeiLogic {
             }
         }
         return v;
+    }
+
+    /**
+     * beta.148: Settings reads the number via
+     * TelephonyManager.createForSubscriptionId(synthSubId)
+     * .getLine1Number() -> ITelephony.getLine1NumberForDisplay.
+     * The synthesized subId is not a real subscription, so the
+     * phone service answers with an exception parcel (invalid
+     * subId) instead of an empty string; beta.147 passed exception
+     * replies through untouched and About kept "Unknown" while
+     * SIM status already showed the synthesized carrier. Fill a
+     * phone-number exception reply with the custom number only
+     * while our synthesized subscription is the active one (an
+     * empty original active list was observed); a real SIM's
+     * exception (permission etc.) passes through untouched.
+     */
+    public static boolean shouldFillPhoneException(
+            boolean synthesizedActive, String phone) {
+        return synthesizedActive && isValidPhoneNumber(phone);
+    }
+
+    /** Why a phone exception reply was / was not filled (log). */
+    public static String phoneExceptionReason(
+            boolean synthesizedActive, String phone) {
+        if (!synthesizedActive) {
+            return "pass-through-exception-real-subscription";
+        }
+        if (!isValidPhoneNumber(phone)) {
+            return "pass-through-exception-no-valid-phone";
+        }
+        return "exception-fill-synthesized";
+    }
+
+    /**
+     * beta.148: getSlotIndex(synthSubId) on the real service
+     * returns -1 (no such subscription), which makes callers
+     * treat the synthesized subscription as invalid. Answer
+     * slot 0 only for our own subId, only when the original
+     * reply is -1, and only with a valid custom number (the
+     * same condition under which the subscription is
+     * synthesized at all). A real subId 1 already returns 0.
+     */
+    public static boolean shouldFillSlotIndex(
+            int subId, int originalSlot, String phone) {
+        return subId == SYNTH_SUB_ID && originalSlot < 0
+                && isValidPhoneNumber(phone);
     }
 
     /** Mask an identifier for logs: keep only the last 4 characters. */
