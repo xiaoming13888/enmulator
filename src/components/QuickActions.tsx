@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 interface Props {
   device_id: string;
@@ -91,7 +92,16 @@ export default function QuickActions({
 
   const handleInstallPlayStore = async () => {
     mark('play_store', 'loading');
-    setPlayResult('正在安装 Play 商店：检查手机 → 下载 Google 官方 Play 镜像（约 1.7 GB，首次下载，之后用缓存）→ 校验哈希 → 推送到手机并以 Root 写入系统分区。可能需要几分钟，请勿关闭 LaiyuPhone 或停止手机…');
+    // Live stage progress from the backend (beta.150): each stage
+    // （检查/下载/校验/解压/推送/写入） is shown as it runs, and a
+    // failure names its stage with the raw error instead of a
+    // blank message.
+    const stages: string[] = ['正在安装 Play 商店，请勿关闭 LaiyuPhone 或停止手机…'];
+    setPlayResult(stages.join('\n'));
+    const unlisten = await listen<string>('play-store-progress', (event) => {
+      stages.push(event.payload);
+      setPlayResult(stages.join('\n'));
+    }).catch(() => null);
     try {
       const result = await invoke<string>('install_play_store', { id: device_id });
       setPlayResult(result);
@@ -99,6 +109,8 @@ export default function QuickActions({
     } catch (e: any) {
       setPlayResult(`安装失败：${e?.message ?? String(e)}`);
       mark('play_store', 'error');
+    } finally {
+      if (unlisten) unlisten();
     }
   };
 

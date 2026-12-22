@@ -3,15 +3,84 @@ use crate::paths;
 use std::path::PathBuf;
 
 pub fn shell(sdk_path: &PathBuf, serial: &str, cmd: &str) -> Result<String, String> {
+    let (ok, combined) = shell_full(sdk_path, serial, cmd)?;
+    if ok {
+        Ok(combined)
+    } else {
+        Err(combined)
+    }
+}
+
+/// Run a guest shell command and return (exit_ok, stdout+stderr).
+///
+/// beta.150: the old shell() returned only stderr on failure, but
+/// guest scripts print their FAIL reason to stdout and exit 1, so
+/// the reason was discarded and the user saw a blank failure.
+/// Callers that run scripts must use this and surface `combined`.
+pub fn shell_full(
+    sdk_path: &PathBuf,
+    serial: &str,
+    cmd: &str,
+) -> Result<(bool, String), String> {
     let adb = sdk::get_adb_path(sdk_path);
     let output = sdk::new_command(&adb)
         .args(["-s", serial, "shell", cmd])
         .output()
         .map_err(|e| format!("ADB error: {}", e))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    Ok((output.status.success(), combined))
+}
+
+/// `adb remount`: set up the overlayfs writable-system overlay.
+/// Must run host-side after `adb root`; running a guest `remount`
+/// from a Magisk su shell mounts the overlay only inside su's mount
+/// namespace (or fails silently), so writes never reach the system
+/// the phone boots. Returns (exit_ok, combined output) — the output
+/// matters: first run may only disable verity and ask for a reboot.
+pub fn adb_remount(sdk_path: &PathBuf, serial: &str) -> Result<(bool, String), String> {
+    let adb = sdk::get_adb_path(sdk_path);
+    let output = sdk::new_command(&adb)
+        .args(["-s", serial, "remount"])
+        .output()
+        .map_err(|e| format!("ADB error: {}", e))?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output.status.success(), combined))
+}
+
+/// `adb unroot`: restore adbd to the shell user (best effort).
+pub fn adb_unroot(sdk_path: &PathBuf, serial: &str) {
+    let adb = sdk::get_adb_path(sdk_path);
+    let _ = sdk::new_command(&adb)
+        .args(["-s", serial, "unroot"])
+        .output();
+}
+
+/// Poll until the guest shell answers again (adbd restarts on
+/// root/unroot). True when it answered within the budget.
+pub fn wait_ready(sdk_path: &PathBuf, serial: &str, timeout_secs: u64) -> bool {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if let Ok(out) = shell(sdk_path, serial, "echo laiyu-ready") {
+            if out.contains("laiyu-ready") {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -202,6 +271,19 @@ pub fn su_shell(sdk_path: &PathBuf, serial: &str, cmd: &str) -> Result<String, S
     shell(sdk_path, serial, &format!("su -c '{}'", escaped))
 }
 
+/// Run a command as root via Magisk `su -mm` (mount-master: the
+/// global mount namespace init uses). Plain `su -c` may run in a
+/// private mount namespace where overlay mounts and system writes
+/// are invisible to the booted system. Returns (exit_ok, combined).
+pub fn su_shell_mm(
+    sdk_path: &PathBuf,
+    serial: &str,
+    cmd: &str,
+) -> Result<(bool, String), String> {
+    let escaped = cmd.replace('\'', "'\\''");
+    shell_full(sdk_path, serial, &format!("su -mm -c '{}'", escaped))
+}
+
 pub fn install_apk(sdk_path: &PathBuf, serial: &str, apk_path: &str) -> Result<String, String> {
     let adb = sdk::get_adb_path(sdk_path);
     let output = sdk::new_command(&adb)
@@ -224,7 +306,14 @@ pub fn push(sdk_path: &PathBuf, serial: &str, local: &str, remote: &str) -> Resu
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
+        // adb push reports some failures on stdout; keep both.
+        Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .trim()
+        .to_string())
     }
 }
 

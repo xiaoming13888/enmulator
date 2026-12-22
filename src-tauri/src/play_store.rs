@@ -17,8 +17,15 @@
 //! boot. Nothing Google-proprietary is bundled or redistributed by
 //! Laiyu: on click, the official image zip is downloaded from
 //! Google's dl.google.com, hash-checked against the pin below, and
-//! only `system.img` is extracted and pushed to the phone, where a
-//! root script re-verifies every file hash before copying.
+//! only the product/system_ext partition slices are extracted from
+//! `system.img` and pushed one at a time (guest peak ~1.3 GB, not
+//! the whole 2.1 GB image), where a root script re-verifies every
+//! file hash before copying. beta.150: the host runs
+//! `adb root` + `adb remount` first (guest `remount` from a Magisk
+//! su shell never set up the boot-visible overlay), every stage
+//! failure names its stage with the raw error tail, the download
+//! resumes and honours the Windows system proxy, and host/guest
+//! disk space is preflighted.
 //!
 //! Pinned to android-35 x86_64 (the Delta_Station image). Other
 //! Android versions / ABIs are refused with the reason shown; no
@@ -134,9 +141,214 @@ pub fn decide(
     PlayDecision::Install
 }
 
-/// Guest install script (run as root). Verifies every file hash
-/// inside system.img before copying anything; fail = nothing copied
-/// for that file and a FAIL line naming the reason.
+/// One partition slice of system.img, extracted host-side and
+/// pushed on its own so the guest never holds the whole image.
+pub struct Slice {
+    pub part: &'static str,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Slices in file order (system_ext sits before product).
+pub const SLICES: [Slice; 2] = [
+    Slice { part: "system_ext", offset: SYSTEM_EXT_OFFSET, size: SYSTEM_EXT_SIZE },
+    Slice { part: "product", offset: PRODUCT_OFFSET, size: PRODUCT_SIZE },
+];
+
+/// Guest free space required on /data: the largest slice plus
+/// headroom for the copied files and overlay bookkeeping.
+pub const GUEST_FREE_NEEDED: u64 = PRODUCT_SIZE + 300 * 1024 * 1024;
+
+/// Stage-tagged error shown to the user: which stage failed is
+/// never left to guesswork (beta.149 failures arrived blank).
+pub fn stage_err(stage: &str, msg: &str) -> String {
+    format!("【阶段：{}】{}", stage, msg.trim())
+}
+
+/// Last `n` non-empty lines of a command output, for error tails.
+pub fn tail_lines(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+    let from = lines.len().saturating_sub(n);
+    lines[from..].join("\n")
+}
+
+/// Parse available bytes from `df -k /data` output (toybox df).
+/// Handles the wrapped-filesystem-name form (5 fields).
+pub fn parse_df_avail_bytes(df_output: &str) -> Option<u64> {
+    let line = df_output.lines().rev().find(|l| !l.trim().is_empty())?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let avail_kb: u64 = match fields.len() {
+        n if n >= 6 => fields[3].parse().ok()?,
+        5 => fields[2].parse().ok()?,
+        _ => return None,
+    };
+    Some(avail_kb * 1024)
+}
+
+/// True when `adb remount` only disabled verity and the phone must
+/// reboot before the overlay can be set up.
+pub fn remount_needs_reboot(output: &str) -> bool {
+    let o = output.to_lowercase();
+    o.contains("reboot")
+        && (o.contains("verity") || o.contains("take effect") || o.contains("now reboot"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownloadPlan {
+    Fresh,
+    ResumeFrom(u64),
+    /// Leftover is larger than the pinned size: discard it.
+    DiscardOversize,
+}
+
+pub fn download_plan(part_size: u64, total: u64) -> DownloadPlan {
+    if part_size == 0 {
+        DownloadPlan::Fresh
+    } else if part_size < total {
+        DownloadPlan::ResumeFrom(part_size)
+    } else {
+        DownloadPlan::DiscardOversize
+    }
+}
+
+/// Parse the Windows system proxy from `reg query
+/// HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+/// output. curl ignores the WinINET proxy, so on a machine whose
+/// only route out is the system proxy the download used to hang or
+/// fail with no hint. Returns an http:// proxy URL for curl.
+pub fn parse_reg_proxy(output: &str) -> Option<String> {
+    let mut enabled = false;
+    let mut server: Option<String> = None;
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 3 && fields[0] == "ProxyEnable" {
+            enabled = fields[2] != "0x0" && fields[2] != "0";
+        }
+        if fields.len() >= 3 && fields[0] == "ProxyServer" {
+            server = Some(fields[2..].join(" "));
+        }
+    }
+    if !enabled {
+        return None;
+    }
+    let server = server?;
+    // Per-protocol form: http=host:port;https=host:port;ftp=...
+    let picked = if server.contains('=') {
+        let mut https = None;
+        let mut http = None;
+        for entry in server.split(';') {
+            if let Some(v) = entry.strip_prefix("https=") {
+                https = Some(v.to_string());
+            } else if let Some(v) = entry.strip_prefix("http=") {
+                http = Some(v.to_string());
+            }
+        }
+        https.or(http)?
+    } else {
+        server
+    };
+    let picked = picked.trim().to_string();
+    if picked.is_empty() {
+        return None;
+    }
+    if picked.contains("://") {
+        Some(picked)
+    } else {
+        Some(format!("http://{}", picked))
+    }
+}
+
+/// EROFS superblock magic (0xE0F5E1E2, little-endian) sits at
+/// offset 1024 of each partition slice; checking it host-side
+/// catches a changed image layout before anything is pushed.
+pub fn erofs_magic_ok(slice_head: &[u8]) -> bool {
+    slice_head.len() >= 1028 && slice_head[1024..1028] == [0xE2, 0xE1, 0xF5, 0xE0]
+}
+
+/// Stream `reader` (the zip's system.img entry) once, writing only
+/// the slice byte ranges to the matching writers. Slices must be
+/// sorted by offset and non-overlapping. Returns bytes read.
+pub fn extract_slices<R: Read>(
+    reader: &mut R,
+    slices: &[Slice],
+    writers: &mut [&mut dyn std::io::Write],
+) -> Result<u64, String> {
+    let mut pos: u64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let chunk_start = pos;
+        let chunk_end = pos + n as u64;
+        for (i, slice) in slices.iter().enumerate() {
+            let s0 = slice.offset;
+            let s1 = slice.offset + slice.size;
+            let lo = chunk_start.max(s0);
+            let hi = chunk_end.min(s1);
+            if lo < hi {
+                let a = (lo - chunk_start) as usize;
+                let b = (hi - chunk_start) as usize;
+                writers[i]
+                    .write_all(&buf[a..b])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        pos = chunk_end;
+    }
+    Ok(pos)
+}
+
+/// Free bytes on the volume holding `path`, when the OS will say.
+/// Windows is the shipping target; elsewhere `df -k` answers.
+pub fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_avail: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Some(free);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("df")
+            .args(["-k", &path.to_string_lossy()])
+            .output()
+            .ok()?;
+        parse_df_avail_bytes(&String::from_utf8_lossy(&out.stdout))
+    }
+}
+
+/// Guest install script (run as root, one partition per call:
+/// `install-system_ext`, `install-product`, `status`). The host
+/// has already run adb root + adb remount; the script verifies
+/// every file hash inside the pushed slice before copying, and
+/// every failure prints `FAIL[stage]: reason` on stdout (the host
+/// now captures stdout on failure too — beta.149 lost it).
 pub fn guest_script() -> String {
     let mut files = String::new();
     for (path, hash) in PLAY_FILES.iter() {
@@ -148,44 +360,67 @@ pub fn guest_script() -> String {
 # google_apis_playstore android-35 x86_64 r09 image, hash-verified
 # in-guest before copying into the writable-system overlay.
 W={guest}
-IMG=$W/system.img
 FILES="
 {files}"
 STUB=product/app/LicenseChecker
-die() {{ echo "FAIL: $*"; exit 1; }}
+die() {{ echo "FAIL[$1]: $2"; exit 1; }}
+stage() {{ echo "STAGE: $*"; }}
 writable() {{
-  remount >/dev/null 2>&1
+  stage "检查系统分区可写"
+  remount 2>&1 | tail -3
   for p in product system_ext; do
-    touch /$p/.laiyu-w 2>/dev/null && rm /$p/.laiyu-w || die "/$p 不可写（需要 Magisk Root 或 adb root + 可写系统）"
+    if ! touch /$p/.laiyu-w 2>/dev/null; then
+      mount | grep -E " /$p "
+      die "写入" "/$p 不可写（adb remount 未生效：请重启手机后再点一次安装；仍失败请把这条完整发给开发者）"
+    fi
+    rm -f /$p/.laiyu-w
   done
 }}
-mount_img() {{
-  [ -f "$IMG" ] || die "$IMG 不存在（system.img 未推送）"
-  mkdir -p $W/product $W/system_ext
-  lp=$(losetup -f -s -r -o {po} -S {ps} "$IMG") && mount -t erofs -o ro "$lp" $W/product || die "无法挂载 system.img 的 product 分区（镜像版本不对？）"
-  le=$(losetup -f -s -r -o {eo} -S {es} "$IMG") && mount -t erofs -o ro "$le" $W/system_ext || {{ umount $W/product; die "无法挂载 system.img 的 system_ext 分区"; }}
-}}
-umount_img() {{ umount $W/product 2>/dev/null; umount $W/system_ext 2>/dev/null; }}
-install() {{
+install_part() {{
+  part=$1
+  img=$W/$part.img
+  mnt=$W/mnt-$part
+  [ -f "$img" ] || die "推送" "$img 不存在（$part 分区镜像未推送）"
   writable
-  mount_img
-  echo "$FILES" | while read -r f sum; do
+  stage "挂载 $part 分区镜像"
+  mkdir -p "$mnt" || die "写入" "无法创建挂载点 $mnt"
+  lp=$(losetup -f -s -r "$img" 2>&1) || die "写入" "losetup $part 失败：$lp"
+  if ! mount -t erofs -o ro "$lp" "$mnt" 2>&1; then
+    losetup -d "$lp" 2>/dev/null
+    die "写入" "mount erofs $part 失败（见上方输出）"
+  fi
+  echo "$FILES" | grep "^$part/" > $W/files-$part.txt
+  stage "校验 $part 文件哈希"
+  while read -r f sum; do
     [ -n "$f" ] || continue
-    got=$(sha256sum "$W/$f" 2>/dev/null | cut -d' ' -f1)
-    [ "$got" = "$sum" ] || {{ umount_img; die "/$f 哈希不匹配（got ${{got:-nothing}}），未复制任何文件"; }}
-  done || exit 1
-  echo "$FILES" | while read -r f sum; do
+    got=$(sha256sum "$mnt/${{f#$part/}}" 2>/dev/null | cut -d' ' -f1)
+    if [ "$got" != "$sum" ]; then
+      umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null
+      die "校验" "/$f 哈希不匹配（got ${{got:-nothing}}），未复制 $part 的任何文件"
+    fi
+  done < $W/files-$part.txt
+  stage "写入 $part 文件到系统分区"
+  while read -r f sum; do
     [ -n "$f" ] || continue
     d=/${{f%/*}}
-    if [ ! -d "$d" ]; then mkdir -p "$d" && chmod 755 "$d" && chcon u:object_r:system_file:s0 "$d" || exit 1; fi
-    cp "$W/$f" "/$f.new" && chown root:root "/$f.new" && chmod 644 "/$f.new" && chcon u:object_r:system_file:s0 "/$f.new" && mv "/$f.new" "/$f" || exit 1
+    if [ ! -d "$d" ]; then
+      mkdir -p "$d" && chmod 755 "$d" && chcon u:object_r:system_file:s0 "$d" \
+        || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "创建目录 $d 失败"; }}
+    fi
+    cp "$mnt/${{f#$part/}}" "/$f.new" && chown root:root "/$f.new" && chmod 644 "/$f.new" \
+      && chcon u:object_r:system_file:s0 "/$f.new" && mv "/$f.new" "/$f" \
+      || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "复制 /$f 失败"; }}
     echo "copied /$f"
-  done || {{ umount_img; die "复制失败"; }}
-  umount_img
-  rm -rf /$STUB && echo "hid /$STUB"
-  pm enable com.android.vending >/dev/null 2>&1
+  done < $W/files-$part.txt
+  umount "$mnt" 2>/dev/null
+  losetup -d "$lp" 2>/dev/null
+  rm -f "$img"
+  if [ "$part" = "product" ]; then
+    rm -rf /$STUB && echo "hid /$STUB"
+    pm enable com.android.vending >/dev/null 2>&1
+  fi
   sync
-  echo "OK: installed"
+  echo "OK: installed $part"
 }}
 status() {{
   echo "$FILES" | while read -r f sum; do
@@ -197,17 +432,14 @@ status() {{
   echo "com.android.vending: $(pm path com.android.vending | head -1)"
 }}
 case "$1" in
-  install) install ;;
+  install-system_ext) install_part system_ext ;;
+  install-product) install_part product ;;
   status) status ;;
-  *) echo "usage: sh $0 install|status"; exit 2 ;;
+  *) echo "usage: sh $0 install-system_ext|install-product|status"; exit 2 ;;
 esac
 "#,
         guest = GUEST_DIR,
         files = files,
-        po = PRODUCT_OFFSET,
-        ps = PRODUCT_SIZE,
-        eo = SYSTEM_EXT_OFFSET,
-        es = SYSTEM_EXT_SIZE,
     )
 }
 
@@ -463,9 +695,85 @@ mod tests {
             assert_eq!(hash.len(), 64, "pin for {} not sha256", path);
         }
         assert!(s.contains("LicenseChecker"));
-        assert!(s.contains(&PRODUCT_OFFSET.to_string()));
-        assert!(s.contains(&SYSTEM_EXT_OFFSET.to_string()));
+        // beta.150: slices are mounted whole; no losetup offset/size
+        // semantics left to get wrong, and failures name their stage.
+        assert!(s.contains("install-system_ext"));
+        assert!(s.contains("install-product"));
+        assert!(s.contains("FAIL["));
+        assert!(!s.contains("-S "), "guest script must not use losetup -S");
         assert_ne!(PRODUCT_OFFSET, 0);
         assert_ne!(SYSTEM_EXT_OFFSET, 0);
+        assert!(SLICES[0].offset + SLICES[0].size <= SLICES[1].offset);
+    }
+    #[test]
+    fn df_avail_parsing() {
+        let normal = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-47 6291456 4000000 2291456 64% /data\n";
+        assert_eq!(parse_df_avail_bytes(normal), Some(2291456 * 1024));
+        let wrapped = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/by-name/userdata\n 6291456 4000000 2291456 64% /data\n";
+        assert_eq!(parse_df_avail_bytes(wrapped), Some(2291456 * 1024));
+        assert_eq!(parse_df_avail_bytes(""), None);
+        assert_eq!(parse_df_avail_bytes("garbage"), None);
+    }
+
+    #[test]
+    fn remount_reboot_detection() {
+        assert!(remount_needs_reboot(
+            "Disabling verity for /dev/block/dm-0\nNow reboot your device for settings to take effect"
+        ));
+        assert!(!remount_needs_reboot("remount succeeded"));
+        assert!(!remount_needs_reboot(""));
+    }
+
+    #[test]
+    fn download_plan_matrix() {
+        assert_eq!(download_plan(0, 100), DownloadPlan::Fresh);
+        assert_eq!(download_plan(40, 100), DownloadPlan::ResumeFrom(40));
+        assert_eq!(download_plan(100, 100), DownloadPlan::DiscardOversize);
+        assert_eq!(download_plan(140, 100), DownloadPlan::DiscardOversize);
+    }
+
+    #[test]
+    fn reg_proxy_parsing() {
+        let on = "HKEY_CURRENT_USER\\...\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7890\n";
+        assert_eq!(parse_reg_proxy(on).as_deref(), Some("http://127.0.0.1:7890"));
+        let per_proto = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:8080;https=127.0.0.1:8443\n";
+        assert_eq!(parse_reg_proxy(per_proto).as_deref(), Some("http://127.0.0.1:8443"));
+        let off = "    ProxyEnable    REG_DWORD    0x0\n    ProxyServer    REG_SZ    127.0.0.1:7890\n";
+        assert_eq!(parse_reg_proxy(off), None);
+        assert_eq!(parse_reg_proxy(""), None);
+    }
+
+    #[test]
+    fn erofs_magic_check() {
+        let mut head = vec![0u8; 2048];
+        assert!(!erofs_magic_ok(&head));
+        head[1024..1028].copy_from_slice(&[0xE2, 0xE1, 0xF5, 0xE0]);
+        assert!(erofs_magic_ok(&head));
+        assert!(!erofs_magic_ok(&head[..100]));
+    }
+
+    #[test]
+    fn extract_slices_streams_ranges() {
+        // Synthetic image: byte i = (i % 251) as u8, 100_000 bytes.
+        let img: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let slices = [
+            Slice { part: "a", offset: 1_000, size: 5_000 },
+            Slice { part: "b", offset: 60_000, size: 40_000 },
+        ];
+        let mut out_a: Vec<u8> = Vec::new();
+        let mut out_b: Vec<u8> = Vec::new();
+        let mut writers: Vec<&mut dyn std::io::Write> = vec![&mut out_a, &mut out_b];
+        let mut reader = std::io::Cursor::new(img.clone());
+        let read = extract_slices(&mut reader, &slices, &mut writers).unwrap();
+        assert_eq!(read, 100_000);
+        assert_eq!(out_a, img[1_000..6_000]);
+        assert_eq!(out_b, img[60_000..100_000]);
+    }
+
+    #[test]
+    fn stage_err_and_tail() {
+        assert_eq!(stage_err("下载", " boom \n"), "【阶段：下载】boom");
+        assert_eq!(tail_lines("a\n\nb\nc\n", 2), "b\nc");
+        assert_eq!(tail_lines("", 3), "");
     }
 }
