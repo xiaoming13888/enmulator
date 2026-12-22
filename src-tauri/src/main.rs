@@ -3099,9 +3099,32 @@ fn install_imei_module(
 /// phone and runs the hash-verifying guest script as root. See
 /// play_store.rs for why a plain adb install cannot work.
 #[tauri::command]
-fn install_play_store(
-    config: tauri::State<Arc<Mutex<Config>>>,
-    store: tauri::State<Arc<DeviceStore>>,
+async fn install_play_store(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    // Run the minutes-long download/hash/push off the main thread:
+    // as a synchronous command it froze the window and looked like
+    // a crash. A panic inside becomes a shown error, not a crash.
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        install_play_store_blocking(&config, &store, id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!(
+            "安装 Play 商店时内部错误（已拦截，未崩溃）：{}。请重试，仍失败请把这条发给开发者。",
+            e
+        )),
+    }
+}
+
+fn install_play_store_blocking(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
     id: String,
 ) -> Result<String, String> {
     let dev = store.get(&id).ok_or("未找到这台手机")?;

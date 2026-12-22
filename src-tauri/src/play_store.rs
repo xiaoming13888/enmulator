@@ -222,7 +222,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 pub fn sha256_file_hex(path: &PathBuf) -> Result<String, String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
-    let mut buf = [0u8; 1 << 20];
+    // Heap buffer: a 1 MiB stack array overflows the Windows main
+    // thread stack (1 MiB default) and crashed LaiyuPhone on click.
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -434,6 +436,20 @@ mod tests {
         }
         assert_eq!(
             h.finish_hex(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn sha256_file_streams_large_file() {
+        // Regression: hashing the 1.7 GB zip used a 1 MiB stack
+        // buffer and crashed on Windows. File path must stream.
+        let path = std::env::temp_dir().join("laiyu-playstore-sha-test.bin");
+        std::fs::write(&path, vec![b'a'; 1_000_000]).unwrap();
+        let got = sha256_file_hex(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            got,
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
