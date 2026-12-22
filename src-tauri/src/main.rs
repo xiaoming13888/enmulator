@@ -13,6 +13,7 @@ mod set_proxy;
 mod bypass;
 mod paths;
 mod imei_module;
+mod play_store;
 mod magisk_root;
 
 use config::Config;
@@ -3089,6 +3090,169 @@ fn install_imei_module(
     imei_module::install(&sdk_path, &serial)
 }
 
+// ── Play Store one-click install (beta.147) ──
+
+/// Install the Play Store into a running google_apis phone, or open
+/// it when already present. Downloads Google's official
+/// google_apis_playstore android-35 x86_64 image zip on click
+/// (hash-pinned, cached), extracts system.img, pushes it to the
+/// phone and runs the hash-verifying guest script as root. See
+/// play_store.rs for why a plain adb install cannot work.
+#[tauri::command]
+fn install_play_store(
+    config: tauri::State<Arc<Mutex<Config>>>,
+    store: tauri::State<Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let dev = store.get(&id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再安装 Play 商店".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    let shell = |cmd: &str| adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
+    let vending = play_store::classify_vending(&shell("pm path com.android.vending"));
+    let abi = shell("getprop ro.product.cpu.abi");
+    let sdk = shell("getprop ro.build.version.sdk");
+    let gms_present = shell("pm path com.google.android.gms").contains("package:");
+    match play_store::decide(&vending, &abi, &sdk, gms_present) {
+        play_store::PlayDecision::OpenExisting => {
+            let _ = shell("monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
+            return Ok("Play 商店已安装，已为你打开。".into());
+        }
+        play_store::PlayDecision::UnsupportedAbi => {
+            return Err(format!(
+                "这台手机的架构是 {}，一键安装 Play 商店目前只支持 x86_64（不宣称支持 ARM）。",
+                abi.trim()
+            ));
+        }
+        play_store::PlayDecision::UnsupportedSdk => {
+            return Err(format!(
+                "这台手机是 Android API {}，一键安装 Play 商店目前只支持 Android 15（API 35）的 google_apis 镜像。",
+                sdk.trim()
+            ));
+        }
+        play_store::PlayDecision::NoPlayServices => {
+            return Err(
+                "这台手机没有 Google Play 服务，不是 google_apis 镜像，无法一键安装 Play 商店。请用 google_apis（或 google_apis_playstore）镜像建手机。".into(),
+            );
+        }
+        play_store::PlayDecision::Install => {}
+    }
+
+    // Download (or reuse) the pinned official image zip.
+    let cache = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("laiyu-playstore");
+    std::fs::create_dir_all(&cache).map_err(|e| format!("创建缓存目录失败：{}", e))?;
+    let zip_path = cache.join(play_store::IMAGE_ZIP_NAME);
+    let zip_ok = zip_path.exists()
+        && std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0)
+            == play_store::IMAGE_ZIP_SIZE
+        && play_store::sha256_file_hex(&zip_path)
+            .map(|h| h == play_store::IMAGE_ZIP_SHA256)
+            .unwrap_or(false);
+    if !zip_ok {
+        let part = cache.join(format!("{}.part", play_store::IMAGE_ZIP_NAME));
+        let _ = std::fs::remove_file(&part);
+        let out = sdk::new_command(std::path::Path::new("curl"))
+            .args([
+                "-L", "--fail", "--retry", "3",
+                "-o", &part.to_string_lossy(),
+                play_store::IMAGE_ZIP_URL,
+            ])
+            .output()
+            .map_err(|e| format!("下载 Play 镜像失败（需要 curl）：{}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "下载 Google 官方 Play 镜像失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let hash = play_store::sha256_file_hex(&part)?;
+        if size != play_store::IMAGE_ZIP_SIZE || hash != play_store::IMAGE_ZIP_SHA256 {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!(
+                "Play 镜像校验失败（大小 {}，SHA-256 {}），已删除下载文件，未对手机做任何修改。",
+                size, hash
+            ));
+        }
+        std::fs::rename(&part, &zip_path)
+            .map_err(|e| format!("保存 Play 镜像失败：{}", e))?;
+    }
+
+    // Extract x86_64/system.img from the zip.
+    let img_path = cache.join("system.img");
+    {
+        let file = std::fs::File::open(&zip_path)
+            .map_err(|e| format!("打开 Play 镜像 zip 失败：{}", e))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("读取 Play 镜像 zip 失败：{}", e))?;
+        let mut entry = archive
+            .by_name("x86_64/system.img")
+            .map_err(|e| format!("Play 镜像 zip 里没有 x86_64/system.img：{}", e))?;
+        let mut out = std::fs::File::create(&img_path)
+            .map_err(|e| format!("创建 system.img 失败：{}", e))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("解压 system.img 失败：{}", e))?;
+    }
+
+    // Push script + system.img, run as root (Magisk su preferred;
+    // adb root fallback on google_apis), verify, clean up guest img.
+    let script_path = cache.join("playstore.sh");
+    std::fs::write(&script_path, play_store::guest_script())
+        .map_err(|e| format!("写安装脚本失败：{}", e))?;
+    let _ = shell(&format!("mkdir -p {}", play_store::GUEST_DIR));
+    adb_bridge::push(
+        &sdk_path, &serial,
+        &script_path.to_string_lossy(),
+        &format!("{}/playstore.sh", play_store::GUEST_DIR),
+    )
+    .map_err(|e| format!("推送安装脚本失败：{}", e))?;
+    adb_bridge::push(
+        &sdk_path, &serial,
+        &img_path.to_string_lossy(),
+        &format!("{}/system.img", play_store::GUEST_DIR),
+    )
+    .map_err(|e| format!("推送 system.img 失败（手机数据盘空间不足？）：{}", e))?;
+
+    let run_root = |arg: &str| -> String {
+        let cmd = format!("sh {}/playstore.sh {}", play_store::GUEST_DIR, arg);
+        if adb_bridge::has_magisk(&sdk_path, &serial) {
+            if let Ok(out) = adb_bridge::su_shell(&sdk_path, &serial, &cmd) {
+                if out.contains("OK:") || out.contains("FAIL:") || out.contains("play ") {
+                    return out;
+                }
+            }
+        }
+        let _ = adb_bridge::adb_root(&sdk_path, &serial);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        adb_bridge::shell(&sdk_path, &serial, &cmd).unwrap_or_default()
+    };
+    let install_out = run_root("install");
+    let status_out = run_root("status");
+    let _ = shell(&format!("rm -f {}/system.img", play_store::GUEST_DIR));
+    if !install_out.contains("OK: installed") {
+        return Err(format!(
+            "Play 商店安装失败：\n{}\n状态：\n{}",
+            install_out.trim(),
+            status_out.trim()
+        ));
+    }
+    let play_lines = status_out.matches("play    /").count();
+    if play_lines != 5 || !status_out.contains("hidden  /product/app/LicenseChecker") {
+        return Err(format!(
+            "Play 商店文件已复制但状态校验不完整（play 文件 {}/5）：\n{}",
+            play_lines,
+            status_out.trim()
+        ));
+    }
+    Ok("Play 商店已安装（5 个文件哈希校验通过）。请点顶部「重启」冷启动手机，重启后在应用列表打开 Play 商店登录。注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。".into())
+}
+
 // ── Screenshot ──
 
 #[tauri::command]
@@ -3501,6 +3665,7 @@ fn main() {
             hide_root,
             imei_module_status,
             install_imei_module,
+            install_play_store,
             take_screenshot,
             bypass_detection,
             install_cert,

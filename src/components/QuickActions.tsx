@@ -30,6 +30,7 @@ export default function QuickActions({
   const [gpsLat, setGpsLat] = useState('41.0082');
   const [gpsLon, setGpsLon] = useState('28.9784');
   const [magiskResult, setMagiskResult] = useState<string | null>(null);
+  const [playResult, setPlayResult] = useState<string | null>(null);
 
   const mark = (key: string, s: ActionState, msg = '') => {
     setStates((prev) => ({ ...prev, [key]: s }));
@@ -85,6 +86,19 @@ export default function QuickActions({
     } catch (e: any) {
       setMagiskResult(`Error: ${e?.message ?? String(e)}`);
       mark('magisk', 'error');
+    }
+  };
+
+  const handleInstallPlayStore = async () => {
+    mark('play_store', 'loading');
+    setPlayResult('正在安装 Play 商店：检查手机 → 下载 Google 官方 Play 镜像（约 1.7 GB，首次下载，之后用缓存）→ 校验哈希 → 推送到手机并以 Root 写入系统分区。可能需要几分钟，请勿关闭 LaiyuPhone 或停止手机…');
+    try {
+      const result = await invoke<string>('install_play_store', { id: device_id });
+      setPlayResult(result);
+      mark('play_store', 'done');
+    } catch (e: any) {
+      setPlayResult(`安装失败：${e?.message ?? String(e)}`);
+      mark('play_store', 'error');
     }
   };
 
@@ -199,6 +213,17 @@ export default function QuickActions({
           <span className="qa-btn-icon">📦</span> 安装 Magisk 应用
         </button>
 
+        {/* Install / open Play Store (beta.147) */}
+        <button
+          className={btnClass('play_store')}
+          onClick={handleInstallPlayStore}
+          disabled={states['play_store'] === 'loading'}
+          title="一键安装 Play 商店到这台运行中的手机（Android 15 x86_64 google_apis 镜像）：首次点击下载 Google 官方 Play 镜像约 1.7 GB 并校验哈希，把商店写入系统分区，重启手机后生效；已安装时点击直接打开。需要 Magisk Root 或 adb root。手机未经 Play Protect 认证，登录可能需注册 GSF ID。"
+        >
+          <span className="qa-btn-icon">🛍️</span>
+          {states['play_store'] === 'loading' ? '安装 Play 商店中…' : '安装 Play 商店'}
+        </button>
+
         {/* Hide Root (Magisk DenyList) */}
         <button
           className={btnClass('hide_root')}
@@ -256,6 +281,21 @@ export default function QuickActions({
             </pre>
             <div className="modal-actions">
               <button className="btn-primary" onClick={() => setMagiskResult(null)}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Play Store result modal */}
+      {playResult && (
+        <div className="modal-overlay" onClick={() => setPlayResult(null)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480 }}>
+            <h2>Play 商店</h2>
+            <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 16 }}>
+              {playResult}
+            </pre>
+            <div className="modal-actions">
+              <button className="btn-primary" onClick={() => setPlayResult(null)}>OK</button>
             </div>
           </div>
         </div>
