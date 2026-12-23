@@ -193,6 +193,82 @@ pub fn remount_needs_reboot(output: &str) -> bool {
         && (o.contains("verity") || o.contains("take effect") || o.contains("now reboot"))
 }
 
+/// Progress stage names for the automatic restarts (beta.151:
+/// the user said 那你需要自动重启呀 — one click must restart the
+/// phone itself instead of telling the user to restart and
+/// re-click).
+pub const STAGE_AUTO_RESTART: &str = "自动重启中";
+pub const STAGE_WAIT_BOOT: &str = "等待开机";
+pub const STAGE_RESUME: &str = "继续安装";
+
+/// How long to wait for sys.boot_completed=1 after an automatic
+/// restart before giving up with a stage-tagged error.
+pub const BOOT_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestartDecision {
+    /// Restart the phone, wait for boot, resume the install.
+    AutoRestartResume,
+    /// Files written and verified: final restart so the store
+    /// icon appears, then re-check.
+    FinalRestart,
+    Done,
+}
+
+/// One-click install restart state machine. At most one
+/// verity-reboot auto-restart (a second verity demand after the
+/// restart means the overlay still cannot be set up — fail with
+/// the stage named instead of reboot-looping) and one final
+/// restart after the files verify.
+#[derive(Debug, Default)]
+pub struct AutoRestartPlan {
+    verity_restarts: u32,
+    final_restart_done: bool,
+}
+
+impl AutoRestartPlan {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `adb remount` only disabled verity and demands a reboot.
+    pub fn on_remount_needs_reboot(&mut self) -> Result<RestartDecision, String> {
+        if self.verity_restarts >= 1 {
+            return Err(stage_err(
+                "写入",
+                "自动重启后系统分区仍要求再次重启才能关闭校验（verity），可写系统未能生效，已停止以免反复重启。请把这条发给开发者。",
+            ));
+        }
+        self.verity_restarts += 1;
+        Ok(RestartDecision::AutoRestartResume)
+    }
+
+    /// All files written and status-verified.
+    pub fn on_install_verified(&mut self) -> RestartDecision {
+        if self.final_restart_done {
+            RestartDecision::Done
+        } else {
+            self.final_restart_done = true;
+            RestartDecision::FinalRestart
+        }
+    }
+
+    pub fn verity_restarts(&self) -> u32 {
+        self.verity_restarts
+    }
+}
+
+/// Stage-tagged boot-timeout error (never a hang, never blank).
+pub fn boot_timeout_err(timeout_secs: u64) -> String {
+    stage_err(
+        STAGE_WAIT_BOOT,
+        &format!(
+            "自动重启后等待手机开机超时（{} 秒，sys.boot_completed 未变为 1）。手机可能仍在开机或已卡住；镜像已缓存，等手机开机后再次点击「安装 Play 商店」会继续（不用重新下载）。",
+            timeout_secs
+        ),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum DownloadPlan {
     Fresh,
@@ -768,6 +844,45 @@ mod tests {
         assert_eq!(read, 100_000);
         assert_eq!(out_a, img[1_000..6_000]);
         assert_eq!(out_b, img[60_000..100_000]);
+    }
+
+    #[test]
+    fn auto_restart_state_machine_verity_resume_done() {
+        // beta.151: one click — verity reboot auto-restarts and
+        // resumes, verified install does one final restart.
+        let mut plan = AutoRestartPlan::new();
+        assert_eq!(
+            plan.on_remount_needs_reboot().unwrap(),
+            RestartDecision::AutoRestartResume
+        );
+        assert_eq!(plan.verity_restarts(), 1);
+        assert_eq!(plan.on_install_verified(), RestartDecision::FinalRestart);
+        assert_eq!(plan.on_install_verified(), RestartDecision::Done);
+    }
+
+    #[test]
+    fn auto_restart_second_verity_demand_fails_not_loops() {
+        let mut plan = AutoRestartPlan::new();
+        assert!(plan.on_remount_needs_reboot().is_ok());
+        let err = plan.on_remount_needs_reboot().unwrap_err();
+        assert!(err.starts_with("【阶段：写入】"), "got: {}", err);
+        assert!(err.contains("verity"));
+    }
+
+    #[test]
+    fn auto_restart_no_verity_still_final_restart_once() {
+        let mut plan = AutoRestartPlan::new();
+        assert_eq!(plan.on_install_verified(), RestartDecision::FinalRestart);
+        assert_eq!(plan.on_install_verified(), RestartDecision::Done);
+    }
+
+    #[test]
+    fn boot_timeout_is_stage_tagged() {
+        let err = boot_timeout_err(BOOT_TIMEOUT_SECS);
+        assert!(err.starts_with("【阶段：等待开机】"), "got: {}", err);
+        assert!(err.contains("300"));
+        assert_eq!(STAGE_AUTO_RESTART, "自动重启中");
+        assert_eq!(STAGE_RESUME, "继续安装");
     }
 
     #[test]

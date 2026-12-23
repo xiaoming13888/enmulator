@@ -96,7 +96,7 @@ export default function QuickActions({
     // （检查/下载/校验/解压/推送/写入） is shown as it runs, and a
     // failure names its stage with the raw error instead of a
     // blank message.
-    const stages: string[] = ['正在安装 Play 商店，请勿关闭 LaiyuPhone 或停止手机…'];
+    const stages: string[] = ['正在安装 Play 商店，手机可能会自动重启一到两次，请勿关闭 LaiyuPhone 或停止手机…'];
     setPlayResult(stages.join('\n'));
     const unlisten = await listen<string>('play-store-progress', (event) => {
       stages.push(event.payload);

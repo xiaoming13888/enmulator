@@ -54,6 +54,70 @@ fn wait_for_boot(adb: &std::path::Path, serial: &str) -> bool {
     false
 }
 
+/// Devices whose post-boot identity re-apply thread is still
+/// running. beta.151: Play install auto-restarts the phone and
+/// must not race that thread (it runs adb root / remount /
+/// resetprop itself); it waits for the flag to clear instead.
+fn boot_identity_applying() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+struct BootIdentityGuard(String);
+
+impl BootIdentityGuard {
+    fn begin(id: &str) -> Self {
+        boot_identity_applying()
+            .lock()
+            .unwrap()
+            .insert(id.to_string());
+        BootIdentityGuard(id.to_string())
+    }
+}
+
+impl Drop for BootIdentityGuard {
+    fn drop(&mut self) {
+        boot_identity_applying().lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Wait until no post-boot identity re-apply is running for `id`.
+/// True when clear (or never started), false on timeout.
+fn wait_boot_identity_done(id: &str, timeout_secs: u64) -> bool {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if !boot_identity_applying().lock().unwrap().contains(id) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Poll sys.boot_completed=1 with a hard timeout (beta.151
+/// Play auto-restart). False on timeout — caller names the stage.
+fn wait_boot_completed(sdk_path: &PathBuf, serial: &str, timeout_secs: u64) -> bool {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if let Ok(out) =
+            adb_bridge::shell(sdk_path, serial, "getprop sys.boot_completed")
+        {
+            if out.trim() == "1" {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 // ── SDK ──
 /// Host CPU architecture the app is running on ("x86_64" / "aarch64" / ...).
 /// The create wizard uses it to prefer — and offer — only system-image ABIs
@@ -330,6 +394,17 @@ fn start_device(
     id: String,
     headless: bool,
 ) -> Result<u16, String> {
+    start_device_inner(&config, &store, &emu_store, &proxy_store, id, headless)
+}
+
+fn start_device_inner(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    emu_store: &Arc<EmulatorStore>,
+    proxy_store: &Arc<ProxyStore>,
+    id: String,
+    headless: bool,
+) -> Result<u16, String> {
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
     let dev = store.get(&id).ok_or("Device not found")?;
 
@@ -368,8 +443,13 @@ fn start_device(
     {
         // Always: animation scales off after boot (beta.132 perf).
         // Persist in guest settings; re-applied each start.
+        // beta.151: flag the whole post-boot apply so Play
+        // install's auto-restart resume waits instead of racing
+        // this thread's adb root/remount/resetprop.
+        let boot_guard = BootIdentityGuard::begin(&id);
         let sdk = sdk_path.clone();
         std::thread::spawn(move || {
+            let _boot_guard = boot_guard;
             let serial = format!("emulator-{}", port);
             let adb = sdk::get_adb_path(&sdk);
             wait_for_boot(&adb, &serial);
@@ -439,11 +519,20 @@ fn stop_device(
     emu_store: tauri::State<Arc<EmulatorStore>>,
     id: String,
 ) -> Result<(), String> {
+    stop_device_inner(&config, &store, &emu_store, &id)
+}
+
+fn stop_device_inner(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    emu_store: &Arc<EmulatorStore>,
+    id: &str,
+) -> Result<(), String> {
     let sdk_path = PathBuf::from(config.lock().unwrap().sdk_path.as_ref().ok_or("SDK not configured")?);
-    let dev = store.get(&id).ok_or("Device not found")?;
+    let dev = store.get(id).ok_or("Device not found")?;
     emu_store.stop(&sdk_path, &dev.avd_name, dev.port);
-    set_proxy::stop_forwarder(&id);
-    store.update_status(&id, "stopped");
+    set_proxy::stop_forwarder(id);
+    store.update_status(id, "stopped");
     Ok(())
 }
 
@@ -459,17 +548,25 @@ fn restart_device(
     id: String,
     headless: bool,
 ) -> Result<u16, String> {
-    // stop_device is a no-op success when already stopped.
-    let _ = stop_device(
-        tauri::State::clone(&config),
-        tauri::State::clone(&store),
-        tauri::State::clone(&emu_store),
-        id.clone(),
-    );
+    restart_device_inner(&config, &store, &emu_store, &proxy_store, id, headless)
+}
+
+/// Stop then cold start; shared by the per-phone 重启 button and
+/// Play install's automatic restart (beta.151).
+fn restart_device_inner(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    emu_store: &Arc<EmulatorStore>,
+    proxy_store: &Arc<ProxyStore>,
+    id: String,
+    headless: bool,
+) -> Result<u16, String> {
+    // stop is a no-op success when already stopped.
+    let _ = stop_device_inner(config, store, emu_store, &id);
     // Give the emulator process/adb a moment to release the port and
     // locks before relaunch (pre-start checks also clear stale locks).
     std::thread::sleep(std::time::Duration::from_secs(3));
-    start_device(config, store, emu_store, proxy_store, id, headless)
+    start_device_inner(config, store, emu_store, proxy_store, id, headless)
 }
 
 #[tauri::command]
@@ -3137,6 +3234,8 @@ async fn install_play_store(
     app: tauri::AppHandle,
     config: tauri::State<'_, Arc<Mutex<Config>>>,
     store: tauri::State<'_, Arc<DeviceStore>>,
+    emu_store: tauri::State<'_, Arc<EmulatorStore>>,
+    proxy_store: tauri::State<'_, Arc<ProxyStore>>,
     id: String,
 ) -> Result<String, String> {
     // Run the minutes-long download/hash/push off the main thread:
@@ -3144,8 +3243,10 @@ async fn install_play_store(
     // a crash. A panic inside becomes a shown error, not a crash.
     let config = config.inner().clone();
     let store = store.inner().clone();
+    let emu_store = emu_store.inner().clone();
+    let proxy_store = proxy_store.inner().clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        install_play_store_blocking(&app, &config, &store, id)
+        install_play_store_blocking(&app, &config, &store, &emu_store, &proxy_store, id)
     })
     .await
     {
@@ -3157,10 +3258,66 @@ async fn install_play_store(
     }
 }
 
+/// Automatic phone restart for Play install (beta.151): same
+/// stop+cold-start as the per-phone 重启 button, then wait for
+/// boot_completed and for the post-boot identity re-apply to
+/// finish (it runs adb root/remount itself — resuming into it
+/// would race). Returns the new serial (port may change).
+/// Every failure names its stage; nothing hangs.
+fn auto_restart_phone(
+    progress: &dyn Fn(&str, &str),
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    emu_store: &Arc<EmulatorStore>,
+    proxy_store: &Arc<ProxyStore>,
+    id: &str,
+    sdk_path: &PathBuf,
+) -> Result<String, String> {
+    let headless = config.lock().unwrap().default_headless;
+    let port = restart_device_inner(
+        config,
+        store,
+        emu_store,
+        proxy_store,
+        id.to_string(),
+        headless,
+    )
+    .map_err(|e| {
+        play_store::stage_err(
+            play_store::STAGE_AUTO_RESTART,
+            &format!(
+                "自动重启手机失败：{}。镜像已缓存，手动启动手机后再次点击「安装 Play 商店」会继续（不用重新下载）。",
+                e
+            ),
+        )
+    })?;
+    let serial = format!("emulator-{}", port);
+    progress(
+        play_store::STAGE_WAIT_BOOT,
+        "等待手机开机完成（最长 5 分钟）…",
+    );
+    if !wait_boot_completed(sdk_path, &serial, play_store::BOOT_TIMEOUT_SECS) {
+        return Err(play_store::boot_timeout_err(play_store::BOOT_TIMEOUT_SECS));
+    }
+    progress(
+        play_store::STAGE_WAIT_BOOT,
+        "手机已开机，等待身份自动恢复完成…",
+    );
+    if !wait_boot_identity_done(id, 180) {
+        return Err(play_store::stage_err(
+            play_store::STAGE_WAIT_BOOT,
+            "手机已开机，但身份自动恢复超过 3 分钟未完成，已停止以免冲突。镜像已缓存，稍后再次点击「安装 Play 商店」会继续（不用重新下载）。",
+        ));
+    }
+    Ok(serial)
+}
+
 fn install_play_store_blocking(
     app: &tauri::AppHandle,
     config: &Arc<Mutex<Config>>,
     store: &Arc<DeviceStore>,
+    emu_store: &Arc<EmulatorStore>,
+    proxy_store: &Arc<ProxyStore>,
     id: String,
 ) -> Result<String, String> {
     use tauri::Emitter;
@@ -3180,8 +3337,11 @@ fn install_play_store_blocking(
     let sdk_path = PathBuf::from(
         config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
     );
-    let serial = format!("emulator-{}", dev.port);
-    let shell = |cmd: &str| adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
+    // Serial can change across the automatic restarts below.
+    let mut serial = format!("emulator-{}", dev.port);
+    let shell = |serial: &str, cmd: &str| {
+        adb_bridge::shell(&sdk_path, serial, cmd).unwrap_or_default()
+    };
 
     // ── Stage: 检查 ──
     progress("检查", "确认手机镜像与空间…");
@@ -3196,13 +3356,22 @@ fn install_play_store_blocking(
             adb_bridge::devices(&sdk_path).trim()
         )));
     }
-    let vending = play_store::classify_vending(&shell("pm path com.android.vending"));
-    let abi = shell("getprop ro.product.cpu.abi");
-    let sdk = shell("getprop ro.build.version.sdk");
-    let gms_present = shell("pm path com.google.android.gms").contains("package:");
+    // If the phone just started, its post-boot identity re-apply
+    // (adb root/remount/resetprop) must finish before we touch
+    // adb root/remount ourselves.
+    if !wait_boot_identity_done(&id, 180) {
+        return Err(play_store::stage_err(
+            play_store::STAGE_WAIT_BOOT,
+            "手机身份自动恢复超过 3 分钟未完成，已停止以免冲突。稍后再次点击「安装 Play 商店」即可。",
+        ));
+    }
+    let vending = play_store::classify_vending(&shell(&serial, "pm path com.android.vending"));
+    let abi = shell(&serial, "getprop ro.product.cpu.abi");
+    let sdk = shell(&serial, "getprop ro.build.version.sdk");
+    let gms_present = shell(&serial, "pm path com.google.android.gms").contains("package:");
     match play_store::decide(&vending, &abi, &sdk, gms_present) {
         play_store::PlayDecision::OpenExisting => {
-            let _ = shell("monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
+            let _ = shell(&serial, "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
             return Ok("Play 商店已安装，已为你打开。".into());
         }
         play_store::PlayDecision::UnsupportedAbi => {
@@ -3225,7 +3394,7 @@ fn install_play_store_blocking(
     }
     // Guest /data must hold the largest slice plus headroom; check
     // before downloading 1.7 GB, not after a failed push.
-    let df_out = shell("df -k /data");
+    let df_out = shell(&serial, "df -k /data");
     if let Some(free) = play_store::parse_df_avail_bytes(&df_out) {
         if free < play_store::GUEST_FREE_NEEDED {
             return Err(play_store::stage_err("检查", &format!(
@@ -3418,42 +3587,64 @@ fn install_play_store_blocking(
     let script_path = cache.join("playstore.sh");
     std::fs::write(&script_path, play_store::guest_script())
         .map_err(|e| play_store::stage_err("推送", &format!("写安装脚本失败：{}", e)))?;
-    let _ = shell(&format!("mkdir -p {}", play_store::GUEST_DIR));
-    adb_bridge::push(
-        &sdk_path, &serial,
-        &script_path.to_string_lossy(),
-        &format!("{}/playstore.sh", play_store::GUEST_DIR),
-    )
-    .map_err(|e| play_store::stage_err("推送", &format!("推送安装脚本失败：{}", e)))?;
 
-    let mut root_log = String::new();
-    let mut adbd_root = false;
-    match adb_bridge::adb_root(&sdk_path, &serial) {
-        Ok(_) => {
-            if adb_bridge::wait_ready(&sdk_path, &serial, 15) {
-                adbd_root = shell("id").contains("uid=0");
-                root_log.push_str(&format!("adb root: adbd uid0={}\n", adbd_root));
-            } else {
-                root_log.push_str("adb root: adbd 未在 15 秒内恢复\n");
-            }
-        }
-        Err(e) => root_log.push_str(&format!("adb root 被拒：{}\n", e)),
-    }
-    if adbd_root {
-        match adb_bridge::adb_remount(&sdk_path, &serial) {
-            Ok((ok, out)) => {
-                root_log.push_str(&format!("adb remount (ok={}): {}\n", ok, out.trim()));
-                if play_store::remount_needs_reboot(&out) {
-                    adb_bridge::adb_unroot(&sdk_path, &serial);
-                    return Err(play_store::stage_err("写入",
-                        "已关闭系统分区校验（verity），需要重启手机让可写系统生效。请点顶部「重启」，重启后再点一次「安装 Play 商店」（镜像已缓存，第二次很快）。"));
+    // beta.151: when remount only disables verity and demands a
+    // reboot, restart the phone automatically, wait for boot,
+    // and resume here with the cached image — one click total,
+    // no manual restart/re-click. At most one verity restart
+    // (AutoRestartPlan), then a stage-tagged failure.
+    let mut plan = play_store::AutoRestartPlan::new();
+    let (adbd_root, has_magisk, root_log) = loop {
+        let _ = shell(&serial, &format!("mkdir -p {}", play_store::GUEST_DIR));
+        adb_bridge::push(
+            &sdk_path, &serial,
+            &script_path.to_string_lossy(),
+            &format!("{}/playstore.sh", play_store::GUEST_DIR),
+        )
+        .map_err(|e| play_store::stage_err("推送", &format!("推送安装脚本失败：{}", e)))?;
+
+        let mut root_log = String::new();
+        let mut adbd_root = false;
+        match adb_bridge::adb_root(&sdk_path, &serial) {
+            Ok(_) => {
+                if adb_bridge::wait_ready(&sdk_path, &serial, 15) {
+                    adbd_root = shell(&serial, "id").contains("uid=0");
+                    root_log.push_str(&format!("adb root: adbd uid0={}\n", adbd_root));
+                } else {
+                    root_log.push_str("adb root: adbd 未在 15 秒内恢复\n");
                 }
             }
-            Err(e) => root_log.push_str(&format!("adb remount 失败：{}\n", e)),
+            Err(e) => root_log.push_str(&format!("adb root 被拒：{}\n", e)),
         }
-    }
-    let has_magisk = adb_bridge::has_magisk(&sdk_path, &serial);
-    root_log.push_str(&format!("Magisk: {}\n", has_magisk));
+        let mut needs_reboot = false;
+        if adbd_root {
+            match adb_bridge::adb_remount(&sdk_path, &serial) {
+                Ok((ok, out)) => {
+                    root_log.push_str(&format!("adb remount (ok={}): {}\n", ok, out.trim()));
+                    needs_reboot = play_store::remount_needs_reboot(&out);
+                }
+                Err(e) => root_log.push_str(&format!("adb remount 失败：{}\n", e)),
+            }
+        }
+        if needs_reboot {
+            plan.on_remount_needs_reboot()?;
+            progress(
+                play_store::STAGE_AUTO_RESTART,
+                "已关闭系统分区校验（verity），自动重启手机让可写系统生效…",
+            );
+            serial = auto_restart_phone(
+                &progress, config, store, emu_store, proxy_store, &id, &sdk_path,
+            )?;
+            progress(
+                play_store::STAGE_RESUME,
+                "手机已开机，继续安装 Play 商店（镜像已缓存，不用重新下载）…",
+            );
+            continue;
+        }
+        let has_magisk = adb_bridge::has_magisk(&sdk_path, &serial);
+        root_log.push_str(&format!("Magisk: {}\n", has_magisk));
+        break (adbd_root, has_magisk, root_log);
+    };
 
     // Run the guest script as root, keeping every attempt's output:
     // adbd-root shell first (same namespace adb remount set up),
@@ -3502,7 +3693,7 @@ fn install_play_store_blocking(
         if let Err(e) = adb_bridge::push(
             &sdk_path, &serial, &path.to_string_lossy(), &guest_img,
         ) {
-            let _ = shell(&format!("rm -f {}", guest_img));
+            let _ = shell(&serial, &format!("rm -f {}", guest_img));
             if adbd_root {
                 adb_bridge::adb_unroot(&sdk_path, &serial);
             }
@@ -3515,7 +3706,7 @@ fn install_play_store_blocking(
         progress("写入", &format!("校验哈希并写入 {} 文件…", slice.part));
         let (ok, out) = run_root(&format!("install-{}", slice.part));
         install_log.push_str(&format!("--- {} ---\n{}\n", slice.part, out.trim()));
-        let _ = shell(&format!("rm -f {}", guest_img));
+        let _ = shell(&serial, &format!("rm -f {}", guest_img));
         if !ok || !out.contains(&format!("OK: installed {}", slice.part)) {
             if adbd_root {
                 adb_bridge::adb_unroot(&sdk_path, &serial);
@@ -3539,13 +3730,35 @@ fn install_play_store_blocking(
     let play_lines = status_out.matches("play    /").count();
     if play_lines != 5 || !status_out.contains("hidden  /product/app/LicenseChecker") {
         return Err(play_store::stage_err("校验", &format!(
-            "文件已写入但状态校验不完整（play 文件 {}/5）。请重启手机后打开应用列表确认 Play 商店是否出现，并把这条发给开发者：\n{}\n写入输出：\n{}",
+            "文件已写入但状态校验不完整（play 文件 {}/5），已停止自动重启。请把这条发给开发者：\n{}\n写入输出：\n{}",
             play_lines,
             status_out.trim(),
             play_store::tail_lines(&install_log, 20)
         )));
     }
-    Ok("Play 商店已安装（5 个文件哈希校验通过）。请点顶部「重启」冷启动手机，重启后在应用列表打开 Play 商店登录。注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。".into())
+    // beta.151: final automatic restart so the store icon
+    // appears, then re-check from the surface the user sees.
+    if plan.on_install_verified() == play_store::RestartDecision::FinalRestart {
+        progress(
+            play_store::STAGE_AUTO_RESTART,
+            "文件已写入，自动重启手机让 Play 商店图标出现…",
+        );
+        serial = auto_restart_phone(
+            &progress, config, store, emu_store, proxy_store, &id, &sdk_path,
+        )?;
+    }
+    progress("校验", "重启后复查 Play 商店…");
+    let pm_after = shell(&serial, "pm path com.android.vending");
+    if play_store::classify_vending(&pm_after) == play_store::VendingState::Installed {
+        let _ = shell(&serial, "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
+        Ok("Play 商店已安装（5 个文件哈希校验通过），手机已自动重启，图标应已出现在应用列表，已为你打开。注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。".into())
+    } else {
+        Err(play_store::stage_err("校验", &format!(
+            "文件已写入并自动重启，但重启后仍未检测到 Play 商店（pm path 输出：{}）。请把这条发给开发者。写入输出：\n{}",
+            pm_after.trim(),
+            play_store::tail_lines(&install_log, 20)
+        )))
+    }
 }
 
 /// Windows system proxy (WinINET) as a curl --proxy URL, when set.
