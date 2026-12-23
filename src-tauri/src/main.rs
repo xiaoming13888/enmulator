@@ -3401,13 +3401,19 @@ fn install_play_store_blocking(
         }
         play_store::PlayDecision::Install => {}
     }
+    // beta.152: the systemless module route needs Magisk (the
+    // writable-system overlay route is dead on this image).
+    if !fingerprint::has_magisk_retry(&sdk_path, &serial) {
+        return Err(play_store::stage_err("检查",
+            "这台手机还没有 Root（Magisk），无法安装 Play 商店。请先点「Root」完成 Magisk Root，再点「安装 Play 商店」。"));
+    }
     // Guest /data must hold the largest slice plus headroom; check
     // before downloading 1.7 GB, not after a failed push.
     let df_out = shell(&serial, "df -k /data");
     if let Some(free) = play_store::parse_df_avail_bytes(&df_out) {
         if free < play_store::GUEST_FREE_NEEDED {
             return Err(play_store::stage_err("检查", &format!(
-                "手机数据盘可用空间不足：可用 {:.2} GB，需要至少 {:.2} GB（临时存放分区镜像）。请清理手机应用数据或用更大容量重建手机后再试。df 输出：\n{}",
+                "手机数据盘可用空间不足：可用 {:.2} GB，需要至少 {:.2} GB（临时存放分区镜像与 Play 模块）。请清理手机应用数据或用更大容量重建手机后再试。df 输出：\n{}",
                 free as f64 / 1e9,
                 play_store::GUEST_FREE_NEEDED as f64 / 1e9,
                 df_out.trim()
@@ -3589,133 +3595,45 @@ fn install_play_store_blocking(
         }
     }
 
-    // ── Stage: 写入 setup — host adb root + adb remount ──
-    // The overlay must be set up host-side in init's mount
-    // namespace; a guest `remount` from Magisk su does not do that.
-    progress("写入", "开启可写系统（adb root + adb remount）…");
+    // ── Stages: 推送 + 写入 (beta.152 Magisk systemless module) ──
+    // The five delta files are assembled into a Magisk module and
+    // direct-installed into /data/adb/modules/laiyu_playstore
+    // (IMEI-module pattern). No verity/remount/overlay: that route
+    // failed on the real device (overlay No space left, verity
+    // enforcing, partitions Permission denied).
+    progress("写入", "组装 Play 模块（Magisk systemless，不动系统分区）…");
     let script_path = cache.join("playstore.sh");
     std::fs::write(&script_path, play_store::guest_script())
         .map_err(|e| play_store::stage_err("推送", &format!("写安装脚本失败：{}", e)))?;
+    let _ = shell(&serial, &format!("mkdir -p {}", play_store::GUEST_DIR));
+    adb_bridge::push(
+        &sdk_path, &serial,
+        &script_path.to_string_lossy(),
+        &format!("{}/playstore.sh", play_store::GUEST_DIR),
+    )
+    .map_err(|e| play_store::stage_err("推送", &format!("推送安装脚本失败：{}", e)))?;
 
-    // beta.151: when remount only disables verity and demands a
-    // reboot, guest-reboot automatically (cold restart loses
-    // verity-off — see auto_restart_phone), wait for boot, and
-    // resume here with the cached image — one click total. At
-    // most one verity restart (AutoRestartPlan); a second demand
-    // surfaces raw remount/verity diagnostics instead of looping.
-    let mut plan = play_store::AutoRestartPlan::new();
-    let (adbd_root, has_magisk, root_log) = loop {
-        let _ = shell(&serial, &format!("mkdir -p {}", play_store::GUEST_DIR));
-        adb_bridge::push(
-            &sdk_path, &serial,
-            &script_path.to_string_lossy(),
-            &format!("{}/playstore.sh", play_store::GUEST_DIR),
-        )
-        .map_err(|e| play_store::stage_err("推送", &format!("推送安装脚本失败：{}", e)))?;
-
-        let mut root_log = String::new();
-        let mut adbd_root = false;
-        match adb_bridge::adb_root(&sdk_path, &serial) {
-            Ok(_) => {
-                if adb_bridge::wait_ready(&sdk_path, &serial, 15) {
-                    adbd_root = shell(&serial, "id").contains("uid=0");
-                    root_log.push_str(&format!("adb root: adbd uid0={}\n", adbd_root));
-                } else {
-                    root_log.push_str("adb root: adbd 未在 15 秒内恢复\n");
-                }
-            }
-            Err(e) => root_log.push_str(&format!("adb root 被拒：{}\n", e)),
-        }
-        let has_magisk = fingerprint::has_magisk_retry(&sdk_path, &serial);
-        root_log.push_str(&format!("Magisk: {}\n", has_magisk));
-        let mut remount_out = String::new();
-        if adbd_root {
-            match adb_bridge::adb_remount(&sdk_path, &serial) {
-                Ok((ok, out)) => {
-                    root_log.push_str(&format!("adb remount (ok={}): {}\n", ok, out.trim()));
-                    remount_out = out;
-                }
-                Err(e) => root_log.push_str(&format!("adb remount 失败：{}\n", e)),
-            }
-        }
-        // beta.151: decide from ACTUAL writability, not output
-        // text alone — after the guest reboot the overlay can be
-        // mounted while remount output repeats the verity demand
-        // (the manual-restart loop the user hit). Probe as root:
-        // adbd-root shell, else Magisk su.
-        let probe_out = if adbd_root {
-            shell(&serial, play_store::WRITABLE_PROBE_CMD)
-        } else if has_magisk {
-            adb_bridge::su_shell(&sdk_path, &serial, play_store::WRITABLE_PROBE_CMD)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let writable = play_store::writable_probe_ok(&probe_out);
-        root_log.push_str(&format!("writable probe: {}\n", probe_out.trim()));
-        if play_store::classify_remount(&remount_out, writable)
-            == play_store::RemountOutcome::NeedsGuestReboot
-        {
-            // Second demand -> raw diagnostics, never the same
-            // restart instruction again.
-            let loop_err = play_store::verity_loop_err(
-                &remount_out,
-                &shell(&serial, "getprop ro.boot.veritymode"),
-                &shell(&serial, "getprop ro.boot.vbmeta.device_state"),
-                &shell(&serial, "mount | grep overlay"),
-            );
-            plan.on_remount_needs_reboot(loop_err)?;
-            progress(
-                play_store::STAGE_AUTO_RESTART,
-                "已关闭系统分区校验（verity），自动重启手机让可写系统生效…",
-            );
-            auto_restart_phone(&progress, store, &id, &sdk_path, &serial)?;
-            progress(
-                play_store::STAGE_RESUME,
-                "手机已开机，继续安装 Play 商店（镜像已缓存，不用重新下载）…",
-            );
-            continue;
-        }
-        break (adbd_root, has_magisk, root_log);
-    };
-
-    // Run the guest script as root, keeping every attempt's output:
-    // adbd-root shell first (same namespace adb remount set up),
-    // Magisk su -mm (global mount namespace) as fallback. Nothing
-    // is discarded — beta.149's fallback hid the original error.
+    // Run the guest script via Magisk su, keeping full output:
+    // failures name their stage with the raw tail (never blank).
     let run_root = |arg: &str| -> (bool, String) {
         let cmd = format!("sh {}/playstore.sh {}", play_store::GUEST_DIR, arg);
-        let mut log = String::new();
-        if adbd_root {
-            match adb_bridge::shell_full(&sdk_path, &serial, &cmd) {
-                Ok((ok, out)) => {
-                    if out.contains("OK:") || out.contains("play    /") {
-                        return (ok, out);
-                    }
-                    log.push_str(&format!("[adb root 执行]\n{}\n", out.trim()));
-                }
-                Err(e) => log.push_str(&format!("[adb root 执行失败] {}\n", e)),
+        match adb_bridge::su_shell(&sdk_path, &serial, &cmd) {
+            Ok(out) => {
+                let ok = out.contains("OK:") || out.contains("play    ");
+                (ok, out)
             }
+            Err(e) => (false, format!("[Magisk su 执行失败] {}", e)),
         }
-        if has_magisk {
-            match adb_bridge::su_shell_mm(&sdk_path, &serial, &cmd) {
-                Ok((ok, out)) => {
-                    if out.contains("OK:") || out.contains("play    /") {
-                        return (ok, out);
-                    }
-                    log.push_str(&format!("[Magisk su -mm 执行]\n{}\n", out.trim()));
-                }
-                Err(e) => log.push_str(&format!("[Magisk su -mm 执行失败] {}\n", e)),
-            }
-        }
-        if !adbd_root && !has_magisk {
-            log.push_str("没有可用的 Root：adb root 被拒且未检测到 Magisk。\n");
-        }
-        (false, log)
     };
-
-    // ── Stages: 推送 + 写入, one partition at a time ──
     let mut install_log = String::new();
+    let (ok, out) = run_root("prepare");
+    install_log.push_str(&format!("--- prepare ---\n{}\n", out.trim()));
+    if !ok {
+        return Err(play_store::stage_err("写入", &format!(
+            "准备 Play 模块目录失败：\n{}",
+            play_store::tail_lines(&install_log, 20)
+        )));
+    }
     for (slice, path) in play_store::SLICES.iter().zip(slice_paths.iter()) {
         progress("推送", &format!(
             "推送 {} 分区（{:.2} GB）到手机…",
@@ -3727,65 +3645,74 @@ fn install_play_store_blocking(
             &sdk_path, &serial, &path.to_string_lossy(), &guest_img,
         ) {
             let _ = shell(&serial, &format!("rm -f {}", guest_img));
-            if adbd_root {
-                adb_bridge::adb_unroot(&sdk_path, &serial);
-            }
             return Err(play_store::stage_err("推送", &format!(
                 "推送 {} 分区失败（手机数据盘空间不足？）：\n{}",
                 slice.part,
                 play_store::tail_lines(&e, 5)
             )));
         }
-        progress("写入", &format!("校验哈希并写入 {} 文件…", slice.part));
+        progress("写入", &format!("校验哈希并复制 {} 文件进 Play 模块…", slice.part));
         let (ok, out) = run_root(&format!("install-{}", slice.part));
         install_log.push_str(&format!("--- {} ---\n{}\n", slice.part, out.trim()));
         let _ = shell(&serial, &format!("rm -f {}", guest_img));
         if !ok || !out.contains(&format!("OK: installed {}", slice.part)) {
-            if adbd_root {
-                adb_bridge::adb_unroot(&sdk_path, &serial);
-            }
             return Err(play_store::stage_err("写入", &format!(
-                "{} 分区写入失败。Root 状态：\n{}\n执行输出：\n{}",
+                "{} 文件复制进 Play 模块失败：\n{}",
                 slice.part,
-                root_log.trim(),
                 play_store::tail_lines(&install_log, 30)
             )));
         }
     }
 
-    // ── Stage: 校验结果 ──
-    progress("校验", "复查 5 个文件与占位应用…");
-    let (_ok, status_out) = run_root("status");
-    if adbd_root {
-        adb_bridge::adb_unroot(&sdk_path, &serial);
-        let _ = adb_bridge::wait_ready(&sdk_path, &serial, 10);
+    // ── Stage: 装入模块 + 校验 ──
+    progress("写入", "装入 Magisk 模块目录并落盘（sync）…");
+    let (ok, out) = run_root("finalize");
+    install_log.push_str(&format!("--- finalize ---\n{}\n", out.trim()));
+    if !ok || !out.contains("OK: module installed") {
+        return Err(play_store::stage_err("写入", &format!(
+            "Play 模块装入 {} 失败：\n{}",
+            play_store::MODULE_DIR,
+            play_store::tail_lines(&install_log, 30)
+        )));
     }
-    let play_lines = status_out.matches("play    /").count();
+    progress("校验", "复查模块内 5 个文件与占位应用…");
+    let (_ok, status_out) = run_root("status");
+    let play_lines = status_out.matches("play    system/").count();
     if play_lines != 5 || !status_out.contains("hidden  /product/app/LicenseChecker") {
         return Err(play_store::stage_err("校验", &format!(
-            "文件已写入但状态校验不完整（play 文件 {}/5），已停止自动重启。请把这条发给开发者：\n{}\n写入输出：\n{}",
+            "Play 模块已装入但状态校验不完整（play 文件 {}/5），已停止自动重启。请把这条发给开发者：\n{}\n写入输出：\n{}",
             play_lines,
             status_out.trim(),
             play_store::tail_lines(&install_log, 20)
         )));
     }
-    // beta.151: final automatic restart so the store icon
-    // appears, then re-check from the surface the user sees.
-    if plan.on_install_verified() == play_store::RestartDecision::FinalRestart {
-        progress(
-            play_store::STAGE_AUTO_RESTART,
-            "文件已写入，自动重启手机让 Play 商店图标出现…",
-        );
-        auto_restart_phone(&progress, store, &id, &sdk_path, &serial)?;
-    }
+    // One automatic guest reboot so Magisk magic-mounts the module
+    // and the store icon appears; identity is re-applied inside.
+    progress(
+        play_store::STAGE_AUTO_RESTART,
+        "Play 模块已装入，自动重启手机让 Play 商店生效…",
+    );
+    auto_restart_phone(&progress, store, &id, &sdk_path, &serial)?;
     progress("校验", "重启后复查 Play 商店…");
     let pm_after = shell(&serial, "pm path com.android.vending");
     if play_store::classify_vending(&pm_after) == play_store::VendingState::Installed {
+        let version = shell(
+            &serial,
+            "dumpsys package com.android.vending | grep -m1 versionName",
+        );
+        let _ = shell(&serial, "pm enable com.android.vending");
         let _ = shell(&serial, "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
-        Ok("Play 商店已安装（5 个文件哈希校验通过），手机已自动重启，图标应已出现在应用列表，已为你打开。注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。".into())
+        Ok(format!(
+            "Play 商店已安装（Magisk 模块，5 个文件哈希校验通过{}），手机已自动重启，图标应已出现在应用列表，已为你打开。注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。",
+            if version.trim().is_empty() {
+                String::new()
+            } else {
+                format!("，{}", version.trim())
+            }
+        ))
     } else {
         Err(play_store::stage_err("校验", &format!(
-            "文件已写入并自动重启，但重启后仍未检测到 Play 商店（pm path 输出：{}）。请把这条发给开发者。写入输出：\n{}",
+            "Play 模块已装入并自动重启，但重启后仍未检测到 Play 商店（pm path 输出：{}）。请把这条发给开发者。写入输出：\n{}",
             pm_after.trim(),
             play_store::tail_lines(&install_log, 20)
         )))

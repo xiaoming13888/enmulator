@@ -18,14 +18,19 @@
 //! Laiyu: on click, the official image zip is downloaded from
 //! Google's dl.google.com, hash-checked against the pin below, and
 //! only the product/system_ext partition slices are extracted from
-//! `system.img` and pushed one at a time (guest peak ~1.3 GB, not
-//! the whole 2.1 GB image), where a root script re-verifies every
-//! file hash before copying. beta.150: the host runs
-//! `adb root` + `adb remount` first (guest `remount` from a Magisk
-//! su shell never set up the boot-visible overlay), every stage
-//! failure names its stage with the raw error tail, the download
-//! resumes and honours the Windows system proxy, and host/guest
-//! disk space is preflighted.
+//! `system.img` and pushed one at a time, where a root script
+//! re-verifies every file hash before copying. beta.152: the five
+//! files are packaged as a Magisk systemless module
+//! (`system/product/...` + `system/system_ext/...`, `.replace`
+//! hides the LicenseChecker stub) direct-installed into
+//! `/data/adb/modules/laiyu_playstore` like the IMEI module, then
+//! one automatic guest reboot. The beta.147-151 writable-system
+//! overlay route is dead on this image (real device 2026-12-23:
+//! `adb remount` overlay `No space left on device`, verity stayed
+//! enforcing, partitions Permission denied), so no verity/remount/
+//! overlay is touched at all. Every stage failure names its stage
+//! with the raw error tail, the download resumes and honours the
+//! Windows system proxy, and host/guest disk space is preflighted.
 //!
 //! Pinned to android-35 x86_64 (the Delta_Station image). Other
 //! Android versions / ABIs are refused with the reason shown; no
@@ -155,9 +160,37 @@ pub const SLICES: [Slice; 2] = [
     Slice { part: "product", offset: PRODUCT_OFFSET, size: PRODUCT_SIZE },
 ];
 
-/// Guest free space required on /data: the largest slice plus
-/// headroom for the copied files and overlay bookkeeping.
-pub const GUEST_FREE_NEEDED: u64 = PRODUCT_SIZE + 300 * 1024 * 1024;
+/// Total size of the five delta files in the r09 Play image
+/// (measured 2026-12-23 from the extracted image; hashes above).
+pub const PLAY_FILES_TOTAL: u64 = 325_078_736;
+
+/// Guest free space required on /data: the largest slice pushed
+/// plus the module it is copied into, plus headroom. The slice is
+/// deleted right after its files are copied, so peak is one slice
+/// + the ~0.33 GB module, never both slices + module.
+pub const GUEST_FREE_NEEDED: u64 =
+    PRODUCT_SIZE + PLAY_FILES_TOTAL + 200 * 1024 * 1024;
+
+/// Magisk module identity (beta.152 systemless route).
+pub const MODULE_ID: &str = "laiyu_playstore";
+pub const MODULE_DIR: &str = "/data/adb/modules/laiyu_playstore";
+pub const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_playstore";
+pub const MODULE_VERSION_CODE: u32 = 1;
+
+/// module.prop for the Play module.
+pub fn module_prop() -> String {
+    format!(
+        "id={}\nname=Laiyu Play Store\nversion=1.0\nversionCode={}\nauthor=Laiyu\ndescription=Play Store five-file delta from Google official google_apis_playstore android-35 x86_64 r09 image (systemless, beta.152)\n",
+        MODULE_ID, MODULE_VERSION_CODE
+    )
+}
+
+/// Module-relative path for a guest path: Magisk maps
+/// `system/product/...` to `/product/...` and
+/// `system/system_ext/...` to `/system_ext/...`.
+pub fn module_rel_path(guest_path: &str) -> String {
+    format!("system/{}", guest_path)
+}
 
 /// Stage-tagged error shown to the user: which stage failed is
 /// never left to guesswork (beta.149 failures arrived blank).
@@ -185,138 +218,25 @@ pub fn parse_df_avail_bytes(df_output: &str) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// True when `adb remount` only disabled verity and the phone must
-/// reboot before the overlay can be set up.
-pub fn remount_needs_reboot(output: &str) -> bool {
-    let o = output.to_lowercase();
-    o.contains("reboot")
-        && (o.contains("verity") || o.contains("take effect") || o.contains("now reboot"))
-}
-
-/// Guest probe (run as root) for whether the remount overlay is
-/// actually writable on both target partitions.
-pub const WRITABLE_PROBE_CMD: &str =
-    "test -w /product/priv-app && test -w /system_ext/priv-app && echo LAIYU_WRITABLE || echo LAIYU_READONLY";
-
-pub fn writable_probe_ok(output: &str) -> bool {
-    output.contains("LAIYU_WRITABLE") && !output.contains("LAIYU_READONLY")
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RemountOutcome {
-    /// Overlay actually writable — proceed, whatever the remount
-    /// output said about verity/reboot (beta.151 loop: the output
-    /// can repeat the disable-verity demand while the overlay
-    /// from the guest reboot is already mounted).
-    Writable,
-    /// Not writable and remount demands a reboot for verity.
-    NeedsGuestReboot,
-    /// Not writable, no reboot demand: let the guest script's
-    /// own writable check name the failure (Magisk su -mm may
-    /// still write where adb remount could not).
-    NotWritable,
-}
-
-/// Decide from ACTUAL writability first, output text second.
-pub fn classify_remount(output: &str, writable: bool) -> RemountOutcome {
-    if writable {
-        RemountOutcome::Writable
-    } else if remount_needs_reboot(output) {
-        RemountOutcome::NeedsGuestReboot
-    } else {
-        RemountOutcome::NotWritable
-    }
-}
-
-/// Raw diagnostics for the second-verity-demand failure: never
-/// repeat the same "restart then re-click" message (beta.151).
-pub fn verity_loop_err(remount_output: &str, veritymode: &str, vbmeta_state: &str, overlay_mounts: &str) -> String {
-    stage_err(
-        "写入",
-        &format!(
-            "自动重启（guest reboot）后系统分区仍要求再次关闭校验（verity）且不可写，已停止以免反复重启。adb remount 原始输出：\n{}\nro.boot.veritymode={}\nro.boot.vbmeta.device_state={}\noverlay 挂载：\n{}\n请把这条完整发给开发者。",
-            tail_lines(remount_output, 10),
-            if veritymode.trim().is_empty() { "<空>" } else { veritymode.trim() },
-            if vbmeta_state.trim().is_empty() { "<空>" } else { vbmeta_state.trim() },
-            if overlay_mounts.trim().is_empty() { "<无>" } else { overlay_mounts.trim() },
-        ),
-    )
-}
-
-/// Progress stage names for the automatic restarts (beta.151:
+/// Progress stage names for the automatic restart (beta.151:
 /// the user said 那你需要自动重启呀 — one click must restart the
 /// phone itself instead of telling the user to restart and
-/// re-click).
+/// re-click; beta.152 keeps exactly one guest reboot, after the
+/// module is in place, so Magisk magic-mounts it at boot).
 pub const STAGE_AUTO_RESTART: &str = "自动重启中";
 pub const STAGE_WAIT_BOOT: &str = "等待开机";
 pub const STAGE_RESUME: &str = "继续安装";
 
-/// How long to wait for sys.boot_completed=1 after an automatic
+/// How long to wait for sys.boot_completed=1 after the automatic
 /// restart before giving up with a stage-tagged error.
 pub const BOOT_TIMEOUT_SECS: u64 = 300;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RestartDecision {
-    /// Restart the phone, wait for boot, resume the install.
-    AutoRestartResume,
-    /// Files written and verified: final restart so the store
-    /// icon appears, then re-check.
-    FinalRestart,
-    Done,
-}
-
-/// One-click install restart state machine. At most one
-/// verity-reboot auto-restart (a second verity demand after the
-/// restart means the overlay still cannot be set up — fail with
-/// the stage named instead of reboot-looping) and one final
-/// restart after the files verify.
-#[derive(Debug, Default)]
-pub struct AutoRestartPlan {
-    verity_restarts: u32,
-    final_restart_done: bool,
-}
-
-impl AutoRestartPlan {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `adb remount` only disabled verity and demands a reboot.
-    /// `loop_err` is the prebuilt raw-diagnostics error shown if
-    /// this is already the second demand (never loop, never
-    /// repeat the same restart instruction).
-    pub fn on_remount_needs_reboot(
-        &mut self,
-        loop_err: String,
-    ) -> Result<RestartDecision, String> {
-        if self.verity_restarts >= 1 {
-            return Err(loop_err);
-        }
-        self.verity_restarts += 1;
-        Ok(RestartDecision::AutoRestartResume)
-    }
-
-    /// All files written and status-verified.
-    pub fn on_install_verified(&mut self) -> RestartDecision {
-        if self.final_restart_done {
-            RestartDecision::Done
-        } else {
-            self.final_restart_done = true;
-            RestartDecision::FinalRestart
-        }
-    }
-
-    pub fn verity_restarts(&self) -> u32 {
-        self.verity_restarts
-    }
-}
 
 /// Stage-tagged boot-timeout error (never a hang, never blank).
 pub fn boot_timeout_err(timeout_secs: u64) -> String {
     stage_err(
         STAGE_WAIT_BOOT,
         &format!(
-            "自动重启后等待手机开机超时（{} 秒，sys.boot_completed 未变为 1）。手机可能仍在开机或已卡住；镜像已缓存，等手机开机后再次点击「安装 Play 商店」会继续（不用重新下载）。",
+            "自动重启后等待手机开机超时（{} 秒，sys.boot_completed 未变为 1）。手机可能仍在开机或已卡住；Play 模块已装入，等手机开机后再次点击「安装 Play 商店」会直接打开（不用重新下载）。",
             timeout_secs
         ),
     )
@@ -472,12 +392,17 @@ pub fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
     }
 }
 
-/// Guest install script (run as root, one partition per call:
-/// `install-system_ext`, `install-product`, `status`). The host
-/// has already run adb root + adb remount; the script verifies
-/// every file hash inside the pushed slice before copying, and
-/// every failure prints `FAIL[stage]: reason` on stdout (the host
-/// now captures stdout on failure too — beta.149 lost it).
+/// Guest install script (run via Magisk su, one step per call:
+/// `prepare`, `install-system_ext`, `install-product`,
+/// `finalize`, `status`). beta.152 systemless route: the five
+/// hash-verified delta files are assembled into a Magisk module
+/// staging dir under GUEST_DIR, then `finalize` direct-installs
+/// it into /data/adb/modules/<id> (same pattern as the IMEI
+/// module — never modules_update staging, which an abrupt
+/// power-off can lose), fixes ownership/permissions/SELinux
+/// context, and syncs. No verity, remount, or overlay is touched:
+/// that route is dead on this image (beta.151 real-device
+/// failure). Every failure prints `FAIL[stage]: reason`.
 pub fn guest_script() -> String {
     let mut files = String::new();
     for (path, hash) in PLAY_FILES.iter() {
@@ -485,32 +410,34 @@ pub fn guest_script() -> String {
     }
     format!(
         r#"#!/system/bin/sh
-# Laiyu Play Store install: five files from Google's official
-# google_apis_playstore android-35 x86_64 r09 image, hash-verified
-# in-guest before copying into the writable-system overlay.
+# Laiyu Play Store install (beta.152): five files from Google's
+# official google_apis_playstore android-35 x86_64 r09 image,
+# hash-verified in-guest, packaged as a Magisk systemless module.
 W={guest}
+MOD=$W/module
 FILES="
 {files}"
 STUB=product/app/LicenseChecker
 die() {{ echo "FAIL[$1]: $2"; exit 1; }}
 stage() {{ echo "STAGE: $*"; }}
-writable() {{
-  stage "检查系统分区可写"
-  remount 2>&1 | tail -3
-  for p in product system_ext; do
-    if ! touch /$p/.laiyu-w 2>/dev/null; then
-      mount | grep -E " /$p "
-      die "写入" "/$p 不可写（adb remount 未生效：请重启手机后再点一次安装；仍失败请把这条完整发给开发者）"
-    fi
-    rm -f /$p/.laiyu-w
-  done
+prepare() {{
+  stage "准备 Play 模块目录"
+  rm -rf "$MOD" || die "写入" "无法清理旧模块暂存目录 $MOD"
+  mkdir -p "$MOD/system/$STUB" || die "写入" "无法创建模块目录 $MOD"
+  # .replace hides the google_apis LicenseChecker stub (same
+  # package name com.android.vending, test-signed) at boot.
+  touch "$MOD/system/$STUB/.replace" || die "写入" "无法写入 .replace 隐藏占位应用"
+  cat > "$MOD/module.prop" <<'PROP'
+{prop}PROP
+  grep -q "^id={mod_id}$" "$MOD/module.prop" || die "写入" "module.prop 写入不完整"
+  echo "OK: prepared module staging"
 }}
 install_part() {{
   part=$1
   img=$W/$part.img
   mnt=$W/mnt-$part
+  [ -d "$MOD" ] || die "写入" "模块暂存目录不存在（prepare 未执行）"
   [ -f "$img" ] || die "推送" "$img 不存在（$part 分区镜像未推送）"
-  writable
   stage "挂载 $part 分区镜像"
   mkdir -p "$mnt" || die "写入" "无法创建挂载点 $mnt"
   lp=$(losetup -f -s -r "$img" 2>&1) || die "写入" "losetup $part 失败：$lp"
@@ -528,47 +455,71 @@ install_part() {{
       die "校验" "/$f 哈希不匹配（got ${{got:-nothing}}），未复制 $part 的任何文件"
     fi
   done < $W/files-$part.txt
-  stage "写入 $part 文件到系统分区"
+  stage "复制 $part 文件进 Play 模块"
   while read -r f sum; do
     [ -n "$f" ] || continue
-    d=/${{f%/*}}
-    if [ ! -d "$d" ]; then
-      mkdir -p "$d" && chmod 755 "$d" && chcon u:object_r:system_file:s0 "$d" \
-        || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "创建目录 $d 失败"; }}
-    fi
-    cp "$mnt/${{f#$part/}}" "/$f.new" && chown root:root "/$f.new" && chmod 644 "/$f.new" \
-      && chcon u:object_r:system_file:s0 "/$f.new" && mv "/$f.new" "/$f" \
-      || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "复制 /$f 失败"; }}
-    echo "copied /$f"
+    d="$MOD/system/${{f%/*}}"
+    mkdir -p "$d" || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "创建模块目录 $d 失败（手机数据盘空间不足？）"; }}
+    cp "$mnt/${{f#$part/}}" "$MOD/system/$f" \
+      || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "复制 $f 进模块失败（手机数据盘空间不足？）"; }}
+    echo "copied system/$f"
   done < $W/files-$part.txt
   umount "$mnt" 2>/dev/null
   losetup -d "$lp" 2>/dev/null
   rm -f "$img"
-  if [ "$part" = "product" ]; then
-    rm -rf /$STUB && echo "hid /$STUB"
-    pm enable com.android.vending >/dev/null 2>&1
-  fi
   sync
   echo "OK: installed $part"
+}}
+finalize() {{
+  stage "校验模块内 5 个文件哈希"
+  echo "$FILES" | while read -r f sum; do
+    [ -n "$f" ] || continue
+    got=$(sha256sum "$MOD/system/$f" 2>/dev/null | cut -d' ' -f1)
+    if [ "$got" != "$sum" ]; then
+      echo "FAIL[校验]: 模块内 system/$f 哈希不匹配（got ${{got:-nothing}}），未装入 modules/"
+      exit 1
+    fi
+    echo "play    system/$f"
+  done || exit 1
+  [ -f "$MOD/system/$STUB/.replace" ] || die "校验" "模块缺少隐藏占位应用的 .replace，未装入 modules/"
+  [ -f "$MOD/module.prop" ] || die "校验" "模块缺少 module.prop，未装入 modules/"
+  stage "装入 Magisk 模块目录（直装 modules/，不走暂存）"
+  chown -R 0:0 "$MOD" || die "写入" "模块 chown 失败"
+  find "$MOD" -type d -exec chmod 0755 {{}} + || die "写入" "模块目录 chmod 失败"
+  find "$MOD" -type f -exec chmod 0644 {{}} + || die "写入" "模块文件 chmod 失败"
+  chcon -R u:object_r:system_file:s0 "$MOD" 2>/dev/null || true
+  rm -rf {mod_dir} {mod_update_dir} || die "写入" "无法清理旧 Play 模块"
+  mkdir -p /data/adb/modules || die "写入" "无法创建 /data/adb/modules"
+  mv "$MOD" {mod_dir} || die "写入" "模块移入 {mod_dir} 失败"
+  rm -f {mod_dir}/disable {mod_dir}/remove {mod_dir}/update
+  sync; sync /data 2>/dev/null || true; sync
+  echo "OK: module installed at {mod_dir}"
+  ls -a {mod_dir}
 }}
 status() {{
   echo "$FILES" | while read -r f sum; do
     [ -n "$f" ] || continue
-    got=$(sha256sum "/$f" 2>/dev/null | cut -d' ' -f1)
-    if [ "$got" = "$sum" ]; then echo "play    /$f"; elif [ -n "$got" ]; then echo "image   /$f"; else echo "absent  /$f"; fi
+    got=$(sha256sum "{mod_dir}/system/$f" 2>/dev/null | cut -d' ' -f1)
+    if [ "$got" = "$sum" ]; then echo "play    system/$f"; elif [ -n "$got" ]; then echo "image   system/$f"; else echo "absent  system/$f"; fi
   done
-  if [ -e /$STUB ]; then echo "present /$STUB"; else echo "hidden  /$STUB"; fi
+  if [ -f "{mod_dir}/system/$STUB/.replace" ]; then echo "hidden  /$STUB"; else echo "present /$STUB"; fi
   echo "com.android.vending: $(pm path com.android.vending | head -1)"
 }}
 case "$1" in
+  prepare) prepare ;;
   install-system_ext) install_part system_ext ;;
   install-product) install_part product ;;
+  finalize) finalize ;;
   status) status ;;
-  *) echo "usage: sh $0 install-system_ext|install-product|status"; exit 2 ;;
+  *) echo "usage: sh $0 prepare|install-system_ext|install-product|finalize|status"; exit 2 ;;
 esac
 "#,
         guest = GUEST_DIR,
         files = files,
+        prop = module_prop(),
+        mod_id = MODULE_ID,
+        mod_dir = MODULE_DIR,
+        mod_update_dir = MODULE_UPDATE_DIR,
     )
 }
 
@@ -824,8 +775,6 @@ mod tests {
             assert_eq!(hash.len(), 64, "pin for {} not sha256", path);
         }
         assert!(s.contains("LicenseChecker"));
-        // beta.150: slices are mounted whole; no losetup offset/size
-        // semantics left to get wrong, and failures name their stage.
         assert!(s.contains("install-system_ext"));
         assert!(s.contains("install-product"));
         assert!(s.contains("FAIL["));
@@ -834,6 +783,51 @@ mod tests {
         assert_ne!(SYSTEM_EXT_OFFSET, 0);
         assert!(SLICES[0].offset + SLICES[0].size <= SLICES[1].offset);
     }
+
+    #[test]
+    fn module_layout_maps_partitions_and_hides_stub() {
+        // beta.152: Magisk systemless layout. system/product ->
+        // /product, system/system_ext -> /system_ext; the stub is
+        // hidden with .replace; direct install into modules/,
+        // never modules_update staging; no verity/remount/overlay.
+        assert_eq!(
+            module_rel_path("product/priv-app/Phonesky/Phonesky.apk"),
+            "system/product/priv-app/Phonesky/Phonesky.apk"
+        );
+        assert_eq!(
+            module_rel_path(
+                "system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk"
+            ),
+            "system/system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk"
+        );
+        for (path, _) in PLAY_FILES.iter() {
+            assert!(module_rel_path(path).starts_with("system/"));
+        }
+        let prop = module_prop();
+        assert!(prop.contains(&format!("id={}", MODULE_ID)));
+        assert!(prop.contains(&format!("versionCode={}", MODULE_VERSION_CODE)));
+        let s = guest_script();
+        assert!(s.contains(".replace"), "stub must be hidden via .replace");
+        assert!(s.contains(MODULE_DIR), "script must direct-install to modules/");
+        assert!(s.contains("prepare"));
+        assert!(s.contains("finalize"));
+        assert!(s.contains("chcon -R u:object_r:system_file:s0"));
+        assert!(s.contains("sync"));
+        // The dead beta.147-151 route must not come back.
+        assert!(!s.contains("remount"), "no remount in module route");
+        assert!(!s.contains("veritymode"), "no verity handling in module route");
+        assert!(!s.contains("overlay"), "no overlay in module route");
+        assert!(!s.contains("touch /$p"), "no writable-partition probe");
+    }
+
+    #[test]
+    fn guest_space_preflight_covers_slice_plus_module() {
+        // Peak guest usage: product slice + assembled module.
+        assert!(GUEST_FREE_NEEDED >= PRODUCT_SIZE + PLAY_FILES_TOTAL);
+        assert!(PLAY_FILES_TOTAL > 300 * 1024 * 1024);
+        assert!(PLAY_FILES_TOTAL < 400 * 1024 * 1024);
+    }
+
     #[test]
     fn df_avail_parsing() {
         let normal = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-47 6291456 4000000 2291456 64% /data\n";
@@ -842,15 +836,6 @@ mod tests {
         assert_eq!(parse_df_avail_bytes(wrapped), Some(2291456 * 1024));
         assert_eq!(parse_df_avail_bytes(""), None);
         assert_eq!(parse_df_avail_bytes("garbage"), None);
-    }
-
-    #[test]
-    fn remount_reboot_detection() {
-        assert!(remount_needs_reboot(
-            "Disabling verity for /dev/block/dm-0\nNow reboot your device for settings to take effect"
-        ));
-        assert!(!remount_needs_reboot("remount succeeded"));
-        assert!(!remount_needs_reboot(""));
     }
 
     #[test]
@@ -900,66 +885,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_restart_state_machine_verity_resume_done() {
-        // beta.151: one click — verity reboot auto-restarts and
-        // resumes, verified install does one final restart.
-        let mut plan = AutoRestartPlan::new();
-        assert_eq!(
-            plan.on_remount_needs_reboot("loop".into()).unwrap(),
-            RestartDecision::AutoRestartResume
-        );
-        assert_eq!(plan.verity_restarts(), 1);
-        assert_eq!(plan.on_install_verified(), RestartDecision::FinalRestart);
-        assert_eq!(plan.on_install_verified(), RestartDecision::Done);
-    }
-
-    #[test]
-    fn auto_restart_second_verity_demand_fails_not_loops() {
-        let mut plan = AutoRestartPlan::new();
-        assert!(plan.on_remount_needs_reboot("loop".into()).is_ok());
-        let diag = verity_loop_err(
-            "Disabling verity for /dev/block/dm-0\nNow reboot your device for settings to take effect",
-            "enforcing",
-            "locked",
-            "",
-        );
-        let err = plan.on_remount_needs_reboot(diag).unwrap_err();
-        assert!(err.starts_with("【阶段：写入】"), "got: {}", err);
-        assert!(err.contains("verity"));
-        // Raw diagnostics, not the same restart instruction.
-        assert!(err.contains("Disabling verity for /dev/block/dm-0"));
-        assert!(err.contains("ro.boot.veritymode=enforcing"));
-        assert!(err.contains("ro.boot.vbmeta.device_state=locked"));
-        assert!(!err.contains("请点顶部"));
-    }
-
-    #[test]
-    fn classify_remount_writable_wins_over_verity_text() {
-        // beta.151 loop: output repeats the disable-verity demand
-        // but the overlay is already writable after guest reboot.
-        let out = "Disabling verity for /dev/block/dm-0\nNow reboot your device for settings to take effect";
-        assert_eq!(classify_remount(out, true), RemountOutcome::Writable);
-        assert_eq!(classify_remount(out, false), RemountOutcome::NeedsGuestReboot);
-        assert_eq!(classify_remount("remount succeeded", true), RemountOutcome::Writable);
-        assert_eq!(classify_remount("remount failed", false), RemountOutcome::NotWritable);
-        assert!(writable_probe_ok("LAIYU_WRITABLE\n"));
-        assert!(!writable_probe_ok("LAIYU_READONLY\n"));
-        assert!(!writable_probe_ok(""));
-    }
-
-    #[test]
-    fn auto_restart_no_verity_still_final_restart_once() {
-        let mut plan = AutoRestartPlan::new();
-        assert_eq!(plan.on_install_verified(), RestartDecision::FinalRestart);
-        assert_eq!(plan.on_install_verified(), RestartDecision::Done);
-    }
-
-    #[test]
     fn boot_timeout_is_stage_tagged() {
         let err = boot_timeout_err(BOOT_TIMEOUT_SECS);
         assert!(err.starts_with("【阶段：等待开机】"), "got: {}", err);
         assert!(err.contains("300"));
         assert_eq!(STAGE_AUTO_RESTART, "自动重启中");
+        assert!(err.contains("Play 模块已装入"));
         assert_eq!(STAGE_RESUME, "继续安装");
     }
 
