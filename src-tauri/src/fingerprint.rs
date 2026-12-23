@@ -139,8 +139,7 @@ pub fn boot_props(profile: &FingerprintProfile) -> Vec<(String, String)> {
     // the partition props (ro.product.product.model is
     // sdk_gphone64_x86_64 on google_apis), and apps read them
     // directly. beta.150: without these, About phone kept showing
-    // sdk_gphone64_x86_64 for a Pixel 9 profile. Vendor/odm are
-    // left alone (HAL matching reads them).
+    // sdk_gphone64_x86_64 for a Pixel 9 profile.
     for part in ["system", "product", "system_ext"] {
         push(&format!("ro.product.{}.brand", part), &profile.brand);
         push(&format!("ro.product.{}.model", part), &profile.model);
@@ -149,6 +148,17 @@ pub fn boot_props(profile: &FingerprintProfile) -> Vec<(String, String)> {
             &profile.manufacturer,
         );
         push(&format!("ro.product.{}.device", part), &profile.device);
+    }
+    // beta.151: vendor/odm model/brand/manufacturer only. Some
+    // surfaces read those partition variants directly, but
+    // .device/.name stay untouched — HAL matching reads them.
+    for part in ["vendor", "odm"] {
+        push(&format!("ro.product.{}.brand", part), &profile.brand);
+        push(&format!("ro.product.{}.model", part), &profile.model);
+        push(
+            &format!("ro.product.{}.manufacturer", part),
+            &profile.manufacturer,
+        );
     }
     push("ro.build.fingerprint", &profile.fingerprint);
     push("ro.build.product", &profile.device);
@@ -304,7 +314,7 @@ pub fn root_mode(adb_root_ok: bool, has_magisk: bool) -> RootMode {
 /// so the model survives restart without re-applying identity.
 /// Generated from the profile — never hardcoded to one phone.
 pub fn identity_module_files(profile: &FingerprintProfile) -> (String, String) {
-    let module_prop = "id=laiyu_identity\nname=Laiyu Identity\nversion=1\nversionCode=1\nauthor=Laiyu\ndescription=Profile ro.* identity props (model/brand/device) applied at boot\n".to_string();
+    let module_prop = "id=laiyu_identity\nname=Laiyu Identity\nversion=2\nversionCode=2\nauthor=Laiyu\ndescription=Profile ro.* identity props (model/brand/device) applied at boot\n".to_string();
     let mut system_prop = String::new();
     for (k, v) in boot_props(profile) {
         system_prop.push_str(&format!("{}={}\n", k, v));
@@ -340,6 +350,151 @@ fn install_identity_module(
     }
 }
 
+/// Which profile a manual identity apply should take its model
+/// from: the profile selected in the UI wins, else the profile
+/// already attached to the device. Empty names count as absent.
+/// beta.151: the UI never sent the selection and the backend had
+/// no model handling, so clicking 应用身份 applied IMEI/phone/SIM
+/// but never the model.
+pub fn resolve_profile_name(
+    requested: Option<&str>,
+    attached: Option<&str>,
+) -> Option<String> {
+    for candidate in [requested, attached] {
+        if let Some(name) = candidate {
+            let name = name.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// has_magisk with retry. `adb root` restarts adbd; a single
+/// has_magisk probe right after can miss Magisk while adbd is
+/// still coming back, which silently emptied the ro.* identity
+/// attempts. Wait for the shell, then probe up to 5 times.
+pub fn has_magisk_retry(sdk_path: &PathBuf, serial: &str) -> bool {
+    let _ = adb_bridge::wait_ready(sdk_path, serial, 10);
+    for attempt in 0..5 {
+        if adb_bridge::has_magisk(sdk_path, serial) {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    false
+}
+
+/// Fix a stale sdk_gphone device name (plain settings write, no
+/// root needed). Returns the note fragment, empty when unchanged.
+fn fix_device_name(sdk_path: &PathBuf, serial: &str, profile: &FingerprintProfile) -> String {
+    if profile.model.is_empty() {
+        return String::new();
+    }
+    let current = adb_bridge::shell(sdk_path, serial, "settings get global device_name")
+        .unwrap_or_default();
+    let current = current.trim();
+    if current.is_empty() || current == "null" || current.contains("sdk_gphone") {
+        let escaped = profile.model.replace('\'', "'\\''");
+        let _ = adb_bridge::shell(
+            sdk_path,
+            serial,
+            &format!("settings put global device_name '{}'", escaped),
+        );
+        return format!("; device name set to {}", profile.model);
+    }
+    String::new()
+}
+
+fn model_readback(sdk_path: &PathBuf, serial: &str, key: &str) -> String {
+    adb_bridge::shell(sdk_path, serial, &format!("getprop {}", key))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Apply the profile's ro.* model identity: resetprop every
+/// boot_prop, install/refresh the laiyu_identity Magisk module
+/// (system.prop is loaded at post-fs-data, before system_server
+/// and Settings, so the model survives restart), fix a stale
+/// sdk_gphone device name, force-stop Settings so About phone
+/// re-reads Build.MODEL, and read the model props back.
+/// Returns (applied, total, note); failures are named in the
+/// note, never swallowed.
+fn apply_model_identity_counted(
+    sdk_path: &PathBuf,
+    serial: &str,
+    profile: &FingerprintProfile,
+    magisk_known: Option<bool>,
+) -> (usize, usize, String) {
+    let expected = profile.model.clone();
+    if expected.is_empty() {
+        return (0, 0, "; Model 未更改：所选资料没有型号".to_string());
+    }
+    if !magisk_known.unwrap_or_else(|| has_magisk_retry(sdk_path, serial)) {
+        let readback = model_readback(sdk_path, serial, "ro.product.model");
+        return (
+            0,
+            0,
+            format!(
+                "; Model 未更改：重试后仍未检测到 Magisk，ro.* 型号无法修改（期望 {}，ro.product.model 回读 {}）{}",
+                expected,
+                if readback.is_empty() { "<空>" } else { &readback },
+                fix_device_name(sdk_path, serial, profile)
+            ),
+        );
+    }
+    let props = boot_props(profile);
+    let total = props.len();
+    let mut applied = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for (prop, value) in &props {
+        match adb_bridge::magisk_resetprop(sdk_path, serial, prop, value) {
+            Ok(()) => applied += 1,
+            Err(e) => failed.push(format!("{}: {}", prop, e)),
+        }
+    }
+    let mut note = format!("; 型号身份已写入 {}/{} 项", applied, total);
+    match install_identity_module(sdk_path, serial, profile) {
+        Ok(()) => note.push_str("; model identity module installed (survives restart)"),
+        Err(e) => note.push_str(&format!("; identity module failed: {}", e)),
+    }
+    note.push_str(&fix_device_name(sdk_path, serial, profile));
+    // Force-stop Settings so About phone re-reads Build.MODEL
+    // instead of a cached value. Best-effort.
+    let _ = adb_bridge::shell(sdk_path, serial, "am force-stop com.android.settings");
+    // Read back what Settings will show; never claim success
+    // from the write alone.
+    let model = model_readback(sdk_path, serial, "ro.product.model");
+    let product_model = model_readback(sdk_path, serial, "ro.product.product.model");
+    note.push_str(&format!(
+        "; Model 回读 ro.product.model={}，ro.product.product.model={}（期望 {}）",
+        if model.is_empty() { "<空>" } else { &model },
+        if product_model.is_empty() { "<空>" } else { &product_model },
+        expected
+    ));
+    if model != expected {
+        note.push_str("（resetprop 未生效，请把这一行截图发回）");
+    }
+    if !failed.is_empty() {
+        note.push_str(&format!("; 型号属性失败: {}", failed.join("; ")));
+    }
+    (applied, total, note)
+}
+
+/// Model-identity apply for callers that only need the note
+/// (manual 应用身份). See apply_model_identity_counted.
+pub fn apply_model_identity(
+    sdk_path: &PathBuf,
+    serial: &str,
+    profile: &FingerprintProfile,
+) -> String {
+    apply_model_identity_counted(sdk_path, serial, profile, None).2
+}
+
 /// Apply mutable identity properties to a running device (requires root).
 /// ro.product.* properties are immutable (from system image) — NOT applied.
 /// Returns a per-field summary: which props applied and which failed.
@@ -360,7 +515,9 @@ pub fn apply_to_device(
         }
         Err(_) => false,
     };
-    let has_magisk = adb_bridge::has_magisk(sdk_path, serial);
+    // beta.151: retry — adbd restart timing after adb root made a
+    // single probe miss Magisk and silently skip the model.
+    let has_magisk = has_magisk_retry(sdk_path, serial);
     let mode = root_mode(adb_root_ok, has_magisk);
     // Mutable props: proven adb-root setprop path when available.
     let use_magisk = mode == RootMode::MagiskOnly;
@@ -392,16 +549,6 @@ pub fn apply_to_device(
     push("Operator country", "gsm.operator.iso-country", &profile.sim_country);
     push("SIM serial", "gsm.sim.serial", &profile.sim_serial);
 
-    // Full ro.* identity — derived from the fingerprint via boot_props().
-    // Immutable on stock images; Magisk resetprop overrides them in
-    // memory. Applied whenever Magisk is present, even when adb
-    // root also works (beta.150 model fix — see root_mode).
-    let identity_attempts: Vec<(String, String)> = if has_magisk {
-        boot_props(profile)
-    } else {
-        Vec::new()
-    };
-
     let mut applied = 0usize;
     let mut failed: Vec<String> = Vec::new();
     for (label, prop, value) in &attempts {
@@ -415,58 +562,13 @@ pub fn apply_to_device(
             Err(e) => failed.push(format!("{}: {}", label, e)),
         }
     }
-    for (prop, value) in &identity_attempts {
-        match adb_bridge::magisk_resetprop(sdk_path, serial, prop, value) {
-            Ok(()) => applied += 1,
-            Err(e) => failed.push(format!("Identity {}: {}", prop, e)),
-        }
-    }
-    // Persist ro.* identity across restart via a generated Magisk
-    // module (system.prop), and fix a stale emulator device name.
-    let mut identity_note = String::new();
-    if has_magisk && !profile.model.is_empty() {
-        match install_identity_module(sdk_path, serial, profile) {
-            Ok(()) => identity_note.push_str("; model identity module installed (survives restart)"),
-            Err(e) => identity_note.push_str(&format!("; identity module failed: {}", e)),
-        }
-    }
-    if !profile.model.is_empty() {
-        let current = adb_bridge::shell(
-            sdk_path,
-            serial,
-            "settings get global device_name",
-        )
-        .unwrap_or_default();
-        let current = current.trim();
-        if current.is_empty() || current == "null" || current.contains("sdk_gphone") {
-            let escaped = profile.model.replace('\'', "'\\''");
-            let _ = adb_bridge::shell(
-                sdk_path,
-                serial,
-                &format!("settings put global device_name '{}'", escaped),
-            );
-            identity_note.push_str(&format!("; device name set to {}", profile.model));
-        }
-    }
-    // Read back the model Settings will show; never claim success
-    // from the write alone.
-    let model_readback = adb_bridge::shell(sdk_path, serial, "getprop ro.product.model")
-        .unwrap_or_default();
-    let model_readback = model_readback.trim().to_string();
-    if !profile.model.is_empty() {
-        identity_note.push_str(&format!("; Model readback: {}", model_readback));
-        if model_readback != profile.model {
-            identity_note.push_str(&format!(
-                " (expected {}; {})",
-                profile.model,
-                if has_magisk {
-                    "resetprop did not stick — please report this line"
-                } else {
-                    "no Magisk, ro.* model cannot be changed at runtime"
-                }
-            ));
-        }
-    }
+    // Full ro.* model identity via resetprop + identity module +
+    // readback (beta.150/151 — see apply_model_identity_counted).
+    // Applied whenever Magisk is present, even when adb root also
+    // works; without Magisk the note says the model cannot change.
+    let (model_applied, _model_total, identity_note) =
+        apply_model_identity_counted(sdk_path, serial, profile, Some(has_magisk));
+    applied += model_applied;
 
     // Persist the identity into /system/build.prop so it survives reboot (best-effort).
     let persist_note = match persist_identity(sdk_path, serial, profile) {
@@ -609,7 +711,39 @@ mod tests {
             assert_eq!(get(&format!("ro.product.{}.device", part)), Some("tokay"));
             assert_eq!(get(&format!("ro.product.{}.name", part)), Some("tokay"));
         }
+        // beta.151: vendor/odm carry model/brand/manufacturer
+        // only — .device/.name stay for HAL matching.
+        for part in ["vendor", "odm"] {
+            assert_eq!(get(&format!("ro.product.{}.model", part)), Some("Pixel 9"));
+            assert_eq!(get(&format!("ro.product.{}.brand", part)), Some("google"));
+            assert_eq!(
+                get(&format!("ro.product.{}.manufacturer", part)),
+                Some("Google")
+            );
+            assert_eq!(get(&format!("ro.product.{}.device", part)), None);
+            assert_eq!(get(&format!("ro.product.{}.name", part)), None);
+        }
         assert!(props.iter().all(|(_, v)| !v.is_empty()));
+    }
+
+    #[test]
+    fn resolve_profile_name_prefers_selection_then_attached() {
+        // beta.151 regression: manual 应用身份 must take the model
+        // from the UI-selected profile, else the attached one.
+        assert_eq!(
+            resolve_profile_name(Some("Pixel 9"), Some("Other")),
+            Some("Pixel 9".to_string())
+        );
+        assert_eq!(
+            resolve_profile_name(None, Some("Pixel 9")),
+            Some("Pixel 9".to_string())
+        );
+        assert_eq!(
+            resolve_profile_name(Some(""), Some("Pixel 9")),
+            Some("Pixel 9".to_string())
+        );
+        assert_eq!(resolve_profile_name(None, None), None);
+        assert_eq!(resolve_profile_name(Some("  "), Some("")), None);
     }
 
     #[test]
@@ -627,8 +761,13 @@ mod tests {
     fn identity_module_files_carry_model() {
         let (module_prop, system_prop) = identity_module_files(&pixel9_profile());
         assert!(module_prop.contains("id=laiyu_identity"));
+        assert!(module_prop.contains("versionCode=2\n"));
         assert!(system_prop.contains("ro.product.model=Pixel 9\n"));
         assert!(system_prop.contains("ro.product.product.model=Pixel 9\n"));
+        assert!(system_prop.contains("ro.product.vendor.model=Pixel 9\n"));
+        assert!(system_prop.contains("ro.product.odm.model=Pixel 9\n"));
+        assert!(!system_prop.contains("ro.product.vendor.device="));
+        assert!(!system_prop.contains("ro.product.odm.device="));
         assert!(!system_prop.contains("sdk_gphone"));
     }
 }

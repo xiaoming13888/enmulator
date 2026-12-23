@@ -450,6 +450,15 @@ impl DeviceStore {
         }
         self.save_to_disk();
     }
+
+    /// beta.151: remember which fingerprint profile the identity
+    /// came from so boot auto-apply re-applies the model too.
+    pub fn set_fingerprint_profile(&self, id: &str, profile: Option<String>) {
+        if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
+            dev.fingerprint_profile = profile;
+        }
+        self.save_to_disk();
+    }
 }
 
 #[cfg(test)]

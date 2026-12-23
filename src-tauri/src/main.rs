@@ -975,6 +975,7 @@ fn apply_profile(
         sim_country: opt(&profile.sim_country),
         sim_serial: opt(&profile.sim_serial),
     });
+    store.set_fingerprint_profile(&device_id, Some(profile.name.clone()));
     Ok(result)
 }
 
@@ -991,6 +992,7 @@ fn set_device_identity(
     sim_operator_name: Option<String>,
     sim_country: Option<String>,
     sim_serial: Option<String>,
+    profile_name: Option<String>,
 ) -> Result<String, String> {
     for v in [&imei, &imei2] {
         if let Some(v) = v {
@@ -1014,12 +1016,15 @@ fn set_device_identity(
         Ok(restarted) => {
             if restarted {
                 std::thread::sleep(std::time::Duration::from_millis(800));
+                // adbd restart timing: wait for the shell instead
+                // of probing into a half-restarted adbd.
+                let _ = adb_bridge::wait_ready(&sdk_path, &serial, 10);
             }
             true
         }
         Err(_) => false,
     };
-    let use_magisk = !adb_root_ok && adb_bridge::has_magisk(&sdk_path, &serial);
+    let use_magisk = !adb_root_ok && fingerprint::has_magisk_retry(&sdk_path, &serial);
     if !adb_root_ok && !use_magisk {
         return Err(format!(
             "无法设置设备身份：此镜像不支持 adb root（Play Store 镜像会拒绝），且未检测到 Magisk。\n{}",
@@ -1080,6 +1085,29 @@ fn set_device_identity(
         sim_serial: sim_serial.clone(),
     });
 
+    // beta.151: apply the model identity too. The UI now sends
+    // the selected profile; fall back to the attached profile.
+    // Before this, 应用身份 never touched ro.product.model, so
+    // About phone kept sdk_gphone64_x86_64 while IMEI/phone/SIM
+    // applied fine. Persist the profile so boot auto-apply and
+    // restart keep the model.
+    let model_note = match fingerprint::resolve_profile_name(
+        profile_name.as_deref(),
+        dev.fingerprint_profile.as_deref(),
+    ) {
+        None => "; Model 未更改：未选择机型资料（在上方选择 Pixel 9 等资料后再点「应用身份」）".to_string(),
+        Some(name) => {
+            let profiles = fingerprint::list_profiles(&paths::profiles_dir());
+            match profiles.into_iter().find(|p| p.name == name) {
+                Some(profile) => {
+                    store.set_fingerprint_profile(&device_id, Some(profile.name.clone()));
+                    fingerprint::apply_model_identity(&sdk_path, &serial, &profile)
+                }
+                None => format!("; Model 未更改：机型资料「{}」不存在，请重新选择资料", name),
+            }
+        }
+    };
+
     // Restart the radio (vendor.ril-daemon on Android 15) so the
     // telephony stack re-queries the modem instead of keeping a cached
     // Unknown IMEI. Failures are reported, not swallowed.
@@ -1136,6 +1164,7 @@ fn set_device_identity(
             msg.push_str("；未能回读系统 IMEI，请到设置→关于手机确认（若仍 Unknown，请重启手机后再看）");
         }
     }
+    msg.push_str(&model_note);
     msg.push_str(&format!("；{}", identity_file_note));
     Ok(msg)
 }

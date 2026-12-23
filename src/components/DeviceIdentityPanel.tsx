@@ -207,6 +207,10 @@ export default function DeviceIdentityPanel({ device_id, device_status, current_
         simOperatorName: simOperatorName || null,
         simCountry: simCountry || null,
         simSerial: simSerial || null,
+        // beta.151: without the selected profile the backend had no
+        // model to apply, so About phone kept sdk_gphone64_x86_64
+        // even though IMEI/phone/SIM applied fine.
+        profileName: selectedProfileName || null,
       });
       setApplyState('done');
       setApplyMsg(result || '身份已应用');
