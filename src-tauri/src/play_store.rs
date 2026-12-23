@@ -193,6 +193,56 @@ pub fn remount_needs_reboot(output: &str) -> bool {
         && (o.contains("verity") || o.contains("take effect") || o.contains("now reboot"))
 }
 
+/// Guest probe (run as root) for whether the remount overlay is
+/// actually writable on both target partitions.
+pub const WRITABLE_PROBE_CMD: &str =
+    "test -w /product/priv-app && test -w /system_ext/priv-app && echo LAIYU_WRITABLE || echo LAIYU_READONLY";
+
+pub fn writable_probe_ok(output: &str) -> bool {
+    output.contains("LAIYU_WRITABLE") && !output.contains("LAIYU_READONLY")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemountOutcome {
+    /// Overlay actually writable — proceed, whatever the remount
+    /// output said about verity/reboot (beta.151 loop: the output
+    /// can repeat the disable-verity demand while the overlay
+    /// from the guest reboot is already mounted).
+    Writable,
+    /// Not writable and remount demands a reboot for verity.
+    NeedsGuestReboot,
+    /// Not writable, no reboot demand: let the guest script's
+    /// own writable check name the failure (Magisk su -mm may
+    /// still write where adb remount could not).
+    NotWritable,
+}
+
+/// Decide from ACTUAL writability first, output text second.
+pub fn classify_remount(output: &str, writable: bool) -> RemountOutcome {
+    if writable {
+        RemountOutcome::Writable
+    } else if remount_needs_reboot(output) {
+        RemountOutcome::NeedsGuestReboot
+    } else {
+        RemountOutcome::NotWritable
+    }
+}
+
+/// Raw diagnostics for the second-verity-demand failure: never
+/// repeat the same "restart then re-click" message (beta.151).
+pub fn verity_loop_err(remount_output: &str, veritymode: &str, vbmeta_state: &str, overlay_mounts: &str) -> String {
+    stage_err(
+        "写入",
+        &format!(
+            "自动重启（guest reboot）后系统分区仍要求再次关闭校验（verity）且不可写，已停止以免反复重启。adb remount 原始输出：\n{}\nro.boot.veritymode={}\nro.boot.vbmeta.device_state={}\noverlay 挂载：\n{}\n请把这条完整发给开发者。",
+            tail_lines(remount_output, 10),
+            if veritymode.trim().is_empty() { "<空>" } else { veritymode.trim() },
+            if vbmeta_state.trim().is_empty() { "<空>" } else { vbmeta_state.trim() },
+            if overlay_mounts.trim().is_empty() { "<无>" } else { overlay_mounts.trim() },
+        ),
+    )
+}
+
 /// Progress stage names for the automatic restarts (beta.151:
 /// the user said 那你需要自动重启呀 — one click must restart the
 /// phone itself instead of telling the user to restart and
@@ -232,12 +282,15 @@ impl AutoRestartPlan {
     }
 
     /// `adb remount` only disabled verity and demands a reboot.
-    pub fn on_remount_needs_reboot(&mut self) -> Result<RestartDecision, String> {
+    /// `loop_err` is the prebuilt raw-diagnostics error shown if
+    /// this is already the second demand (never loop, never
+    /// repeat the same restart instruction).
+    pub fn on_remount_needs_reboot(
+        &mut self,
+        loop_err: String,
+    ) -> Result<RestartDecision, String> {
         if self.verity_restarts >= 1 {
-            return Err(stage_err(
-                "写入",
-                "自动重启后系统分区仍要求再次重启才能关闭校验（verity），可写系统未能生效，已停止以免反复重启。请把这条发给开发者。",
-            ));
+            return Err(loop_err);
         }
         self.verity_restarts += 1;
         Ok(RestartDecision::AutoRestartResume)
@@ -852,7 +905,7 @@ mod tests {
         // resumes, verified install does one final restart.
         let mut plan = AutoRestartPlan::new();
         assert_eq!(
-            plan.on_remount_needs_reboot().unwrap(),
+            plan.on_remount_needs_reboot("loop".into()).unwrap(),
             RestartDecision::AutoRestartResume
         );
         assert_eq!(plan.verity_restarts(), 1);
@@ -863,10 +916,35 @@ mod tests {
     #[test]
     fn auto_restart_second_verity_demand_fails_not_loops() {
         let mut plan = AutoRestartPlan::new();
-        assert!(plan.on_remount_needs_reboot().is_ok());
-        let err = plan.on_remount_needs_reboot().unwrap_err();
+        assert!(plan.on_remount_needs_reboot("loop".into()).is_ok());
+        let diag = verity_loop_err(
+            "Disabling verity for /dev/block/dm-0\nNow reboot your device for settings to take effect",
+            "enforcing",
+            "locked",
+            "",
+        );
+        let err = plan.on_remount_needs_reboot(diag).unwrap_err();
         assert!(err.starts_with("【阶段：写入】"), "got: {}", err);
         assert!(err.contains("verity"));
+        // Raw diagnostics, not the same restart instruction.
+        assert!(err.contains("Disabling verity for /dev/block/dm-0"));
+        assert!(err.contains("ro.boot.veritymode=enforcing"));
+        assert!(err.contains("ro.boot.vbmeta.device_state=locked"));
+        assert!(!err.contains("请点顶部"));
+    }
+
+    #[test]
+    fn classify_remount_writable_wins_over_verity_text() {
+        // beta.151 loop: output repeats the disable-verity demand
+        // but the overlay is already writable after guest reboot.
+        let out = "Disabling verity for /dev/block/dm-0\nNow reboot your device for settings to take effect";
+        assert_eq!(classify_remount(out, true), RemountOutcome::Writable);
+        assert_eq!(classify_remount(out, false), RemountOutcome::NeedsGuestReboot);
+        assert_eq!(classify_remount("remount succeeded", true), RemountOutcome::Writable);
+        assert_eq!(classify_remount("remount failed", false), RemountOutcome::NotWritable);
+        assert!(writable_probe_ok("LAIYU_WRITABLE\n"));
+        assert!(!writable_probe_ok("LAIYU_READONLY\n"));
+        assert!(!writable_probe_ok(""));
     }
 
     #[test]

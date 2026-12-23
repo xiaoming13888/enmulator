@@ -118,6 +118,60 @@ fn wait_boot_completed(sdk_path: &PathBuf, serial: &str, timeout_secs: u64) -> b
     }
 }
 
+/// Re-apply identity after a boot: profile path (model resetprop
+/// + identity module + mutable props) or manual identity props,
+/// plus identity.txt for the IMEI module companion. Shared by
+/// the cold-start boot thread and Play install's guest-reboot
+/// auto-restart (beta.151: a guest reboot does not run the boot
+/// thread, and gsm.* props do not survive it on their own).
+fn reapply_identity_after_boot(
+    sdk: &PathBuf,
+    serial: &str,
+    profile: Option<&FingerprintProfile>,
+    identity: Option<&crate::device::DeviceIdentity>,
+) {
+    if let Some(fp) = profile {
+        let _ = fingerprint::apply_to_device(sdk, serial, fp);
+        let _ = imei_module::write_identity_file(
+            sdk,
+            serial,
+            Some(&fp.imei),
+            Some(&fp.imei2),
+            Some(&fp.meid),
+            Some(&fp.phone_number),
+            Some(&fp.sim_operator_name),
+            Some(&fp.sim_serial),
+        );
+    } else if let Some(identity) = identity {
+        let use_magisk = adb_bridge::has_magisk(sdk, serial);
+        if !use_magisk {
+            let _ = adb_bridge::adb_root(sdk, serial);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = adb_bridge::wait_ready(sdk, serial, 10);
+        }
+        for (key, value) in identity.to_props() {
+            if use_magisk {
+                let _ = adb_bridge::magisk_resetprop(sdk, serial, &key, &value);
+            } else {
+                let _ = adb_bridge::setprop(sdk, serial, &key, &value);
+            }
+        }
+        let _ = imei_module::write_identity_file(
+            sdk,
+            serial,
+            identity.imei.as_deref(),
+            identity.imei2.as_deref(),
+            identity.meid.as_deref(),
+            identity.phone_number.as_deref(),
+            identity.sim_operator_name.as_deref(),
+            identity.sim_serial.as_deref(),
+        );
+        if let Err(e) = adb_bridge::restart_radio(sdk, serial, use_magisk) {
+            eprintln!("identity re-apply: radio restart failed: {}", e);
+        }
+    }
+}
+
 // ── SDK ──
 /// Host CPU architecture the app is running on ("x86_64" / "aarch64" / ...).
 /// The create wizard uses it to prefer — and offer — only system-image ABIs
@@ -456,50 +510,7 @@ fn start_device_inner(
             for cmd in emulator::animation_off_commands() {
                 let _ = adb_bridge::shell(&sdk, &serial, cmd);
             }
-            if let Some(fp) = profile {
-                let _ = fingerprint::apply_to_device(&sdk, &serial, &fp);
-                // beta.144: identity.txt for the IMEI module companion.
-                let _ = imei_module::write_identity_file(
-                    &sdk,
-                    &serial,
-                    Some(&fp.imei),
-                    Some(&fp.imei2),
-                    Some(&fp.meid),
-                    Some(&fp.phone_number),
-                    Some(&fp.sim_operator_name),
-                    Some(&fp.sim_serial),
-                );
-            } else if let Some(identity) = identity {
-                // Manual identity without a fingerprint profile: re-apply
-                // the properties and restart radio so telephony
-                // re-queries the modem (avoids cached Unknown IMEI).
-                let use_magisk = adb_bridge::has_magisk(&sdk, &serial);
-                if !use_magisk {
-                    let _ = adb_bridge::adb_root(&sdk, &serial);
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-                }
-                for (key, value) in identity.to_props() {
-                    if use_magisk {
-                        let _ = adb_bridge::magisk_resetprop(&sdk, &serial, &key, &value);
-                    } else {
-                        let _ = adb_bridge::setprop(&sdk, &serial, &key, &value);
-                    }
-                }
-                // beta.144: identity.txt for the IMEI module companion.
-                let _ = imei_module::write_identity_file(
-                    &sdk,
-                    &serial,
-                    identity.imei.as_deref(),
-                    identity.imei2.as_deref(),
-                    identity.meid.as_deref(),
-                    identity.phone_number.as_deref(),
-                    identity.sim_operator_name.as_deref(),
-                    identity.sim_serial.as_deref(),
-                );
-                if let Err(e) = adb_bridge::restart_radio(&sdk, &serial, use_magisk) {
-                    eprintln!("identity re-apply: radio restart failed: {}", e);
-                }
-            }
+            reapply_identity_after_boot(&sdk, &serial, profile.as_ref(), identity.as_ref());
             if proxy_cfg.is_some() {
                 match apply_proxy_live(&sdk, &serial, None) {
                     Ok(_) => eprintln!("proxy: launch-arg proxy active, guest global cleared"),
@@ -3234,8 +3245,6 @@ async fn install_play_store(
     app: tauri::AppHandle,
     config: tauri::State<'_, Arc<Mutex<Config>>>,
     store: tauri::State<'_, Arc<DeviceStore>>,
-    emu_store: tauri::State<'_, Arc<EmulatorStore>>,
-    proxy_store: tauri::State<'_, Arc<ProxyStore>>,
     id: String,
 ) -> Result<String, String> {
     // Run the minutes-long download/hash/push off the main thread:
@@ -3243,10 +3252,8 @@ async fn install_play_store(
     // a crash. A panic inside becomes a shown error, not a crash.
     let config = config.inner().clone();
     let store = store.inner().clone();
-    let emu_store = emu_store.inner().clone();
-    let proxy_store = proxy_store.inner().clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        install_play_store_blocking(&app, &config, &store, &emu_store, &proxy_store, id)
+        install_play_store_blocking(&app, &config, &store, id)
     })
     .await
     {
@@ -3258,66 +3265,68 @@ async fn install_play_store(
     }
 }
 
-/// Automatic phone restart for Play install (beta.151): same
-/// stop+cold-start as the per-phone 重启 button, then wait for
-/// boot_completed and for the post-boot identity re-apply to
-/// finish (it runs adb root/remount itself — resuming into it
-/// would race). Returns the new serial (port may change).
+/// Automatic phone restart for Play install (beta.151): GUEST
+/// reboot (`adb reboot`), deliberately NOT the per-phone cold
+/// restart. Evidence 2026-12-23: after a manual cold restart the
+/// verity demand repeated verbatim — disable-verity state lives
+/// in the writable-system/vbmeta copy the emulator holds for
+/// this session and a cold stop/start discards it, while a
+/// guest reboot keeps the same emulator process (serial, port,
+/// launch proxy, patched ramdisk all unchanged) so verity-off
+/// and the remount overlay survive. Then wait boot_completed
+/// and re-apply identity (the cold-start boot thread does not
+/// run for a guest reboot; gsm.* props do not survive it).
 /// Every failure names its stage; nothing hangs.
 fn auto_restart_phone(
     progress: &dyn Fn(&str, &str),
-    config: &Arc<Mutex<Config>>,
     store: &Arc<DeviceStore>,
-    emu_store: &Arc<EmulatorStore>,
-    proxy_store: &Arc<ProxyStore>,
     id: &str,
     sdk_path: &PathBuf,
-) -> Result<String, String> {
-    let headless = config.lock().unwrap().default_headless;
-    let port = restart_device_inner(
-        config,
-        store,
-        emu_store,
-        proxy_store,
-        id.to_string(),
-        headless,
-    )
-    .map_err(|e| {
+    serial: &str,
+) -> Result<(), String> {
+    adb_bridge::adb_reboot(sdk_path, serial).map_err(|e| {
         play_store::stage_err(
             play_store::STAGE_AUTO_RESTART,
             &format!(
-                "自动重启手机失败：{}。镜像已缓存，手动启动手机后再次点击「安装 Play 商店」会继续（不用重新下载）。",
-                e
+                "自动重启手机失败（adb reboot）：{}。镜像已缓存，稍后再次点击「安装 Play 商店」会继续（不用重新下载）。",
+                play_store::tail_lines(&e, 5)
             ),
         )
     })?;
-    let serial = format!("emulator-{}", port);
     progress(
         play_store::STAGE_WAIT_BOOT,
         "等待手机开机完成（最长 5 分钟）…",
     );
-    if !wait_boot_completed(sdk_path, &serial, play_store::BOOT_TIMEOUT_SECS) {
+    // Give adbd a moment to drop before polling, so a stale
+    // boot_completed=1 from before the reboot cannot pass.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    if !wait_boot_completed(sdk_path, serial, play_store::BOOT_TIMEOUT_SECS) {
         return Err(play_store::boot_timeout_err(play_store::BOOT_TIMEOUT_SECS));
     }
     progress(
         play_store::STAGE_WAIT_BOOT,
-        "手机已开机，等待身份自动恢复完成…",
+        "手机已开机，恢复身份（型号/IMEI/号码/SIM）…",
     );
-    if !wait_boot_identity_done(id, 180) {
-        return Err(play_store::stage_err(
-            play_store::STAGE_WAIT_BOOT,
-            "手机已开机，但身份自动恢复超过 3 分钟未完成，已停止以免冲突。镜像已缓存，稍后再次点击「安装 Play 商店」会继续（不用重新下载）。",
-        ));
+    if let Some(dev) = store.get(id) {
+        let profile = dev.fingerprint_profile.as_ref().and_then(|name| {
+            fingerprint::list_profiles(&paths::profiles_dir())
+                .into_iter()
+                .find(|p| &p.name == name)
+        });
+        reapply_identity_after_boot(
+            sdk_path,
+            serial,
+            profile.as_ref(),
+            dev.identity.as_ref(),
+        );
     }
-    Ok(serial)
+    Ok(())
 }
 
 fn install_play_store_blocking(
     app: &tauri::AppHandle,
     config: &Arc<Mutex<Config>>,
     store: &Arc<DeviceStore>,
-    emu_store: &Arc<EmulatorStore>,
-    proxy_store: &Arc<ProxyStore>,
     id: String,
 ) -> Result<String, String> {
     use tauri::Emitter;
@@ -3337,8 +3346,8 @@ fn install_play_store_blocking(
     let sdk_path = PathBuf::from(
         config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
     );
-    // Serial can change across the automatic restarts below.
-    let mut serial = format!("emulator-{}", dev.port);
+    // Guest-reboot auto-restart keeps the same serial.
+    let serial = format!("emulator-{}", dev.port);
     let shell = |serial: &str, cmd: &str| {
         adb_bridge::shell(&sdk_path, serial, cmd).unwrap_or_default()
     };
@@ -3589,10 +3598,11 @@ fn install_play_store_blocking(
         .map_err(|e| play_store::stage_err("推送", &format!("写安装脚本失败：{}", e)))?;
 
     // beta.151: when remount only disables verity and demands a
-    // reboot, restart the phone automatically, wait for boot,
-    // and resume here with the cached image — one click total,
-    // no manual restart/re-click. At most one verity restart
-    // (AutoRestartPlan), then a stage-tagged failure.
+    // reboot, guest-reboot automatically (cold restart loses
+    // verity-off — see auto_restart_phone), wait for boot, and
+    // resume here with the cached image — one click total. At
+    // most one verity restart (AutoRestartPlan); a second demand
+    // surfaces raw remount/verity diagnostics instead of looping.
     let mut plan = play_store::AutoRestartPlan::new();
     let (adbd_root, has_magisk, root_log) = loop {
         let _ = shell(&serial, &format!("mkdir -p {}", play_store::GUEST_DIR));
@@ -3616,33 +3626,56 @@ fn install_play_store_blocking(
             }
             Err(e) => root_log.push_str(&format!("adb root 被拒：{}\n", e)),
         }
-        let mut needs_reboot = false;
+        let has_magisk = fingerprint::has_magisk_retry(&sdk_path, &serial);
+        root_log.push_str(&format!("Magisk: {}\n", has_magisk));
+        let mut remount_out = String::new();
         if adbd_root {
             match adb_bridge::adb_remount(&sdk_path, &serial) {
                 Ok((ok, out)) => {
                     root_log.push_str(&format!("adb remount (ok={}): {}\n", ok, out.trim()));
-                    needs_reboot = play_store::remount_needs_reboot(&out);
+                    remount_out = out;
                 }
                 Err(e) => root_log.push_str(&format!("adb remount 失败：{}\n", e)),
             }
         }
-        if needs_reboot {
-            plan.on_remount_needs_reboot()?;
+        // beta.151: decide from ACTUAL writability, not output
+        // text alone — after the guest reboot the overlay can be
+        // mounted while remount output repeats the verity demand
+        // (the manual-restart loop the user hit). Probe as root:
+        // adbd-root shell, else Magisk su.
+        let probe_out = if adbd_root {
+            shell(&serial, play_store::WRITABLE_PROBE_CMD)
+        } else if has_magisk {
+            adb_bridge::su_shell(&sdk_path, &serial, play_store::WRITABLE_PROBE_CMD)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let writable = play_store::writable_probe_ok(&probe_out);
+        root_log.push_str(&format!("writable probe: {}\n", probe_out.trim()));
+        if play_store::classify_remount(&remount_out, writable)
+            == play_store::RemountOutcome::NeedsGuestReboot
+        {
+            // Second demand -> raw diagnostics, never the same
+            // restart instruction again.
+            let loop_err = play_store::verity_loop_err(
+                &remount_out,
+                &shell(&serial, "getprop ro.boot.veritymode"),
+                &shell(&serial, "getprop ro.boot.vbmeta.device_state"),
+                &shell(&serial, "mount | grep overlay"),
+            );
+            plan.on_remount_needs_reboot(loop_err)?;
             progress(
                 play_store::STAGE_AUTO_RESTART,
                 "已关闭系统分区校验（verity），自动重启手机让可写系统生效…",
             );
-            serial = auto_restart_phone(
-                &progress, config, store, emu_store, proxy_store, &id, &sdk_path,
-            )?;
+            auto_restart_phone(&progress, store, &id, &sdk_path, &serial)?;
             progress(
                 play_store::STAGE_RESUME,
                 "手机已开机，继续安装 Play 商店（镜像已缓存，不用重新下载）…",
             );
             continue;
         }
-        let has_magisk = adb_bridge::has_magisk(&sdk_path, &serial);
-        root_log.push_str(&format!("Magisk: {}\n", has_magisk));
         break (adbd_root, has_magisk, root_log);
     };
 
@@ -3743,9 +3776,7 @@ fn install_play_store_blocking(
             play_store::STAGE_AUTO_RESTART,
             "文件已写入，自动重启手机让 Play 商店图标出现…",
         );
-        serial = auto_restart_phone(
-            &progress, config, store, emu_store, proxy_store, &id, &sdk_path,
-        )?;
+        auto_restart_phone(&progress, store, &id, &sdk_path, &serial)?;
     }
     progress("校验", "重启后复查 Play 商店…");
     let pm_after = shell(&serial, "pm path com.android.vending");

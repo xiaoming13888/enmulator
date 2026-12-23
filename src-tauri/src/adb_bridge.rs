@@ -66,6 +66,32 @@ pub fn adb_unroot(sdk_path: &PathBuf, serial: &str) {
         .output();
 }
 
+/// `adb reboot`: guest reboot inside the same emulator process.
+/// beta.151 verity loop root cause: disable-verity state lives
+/// in the writable-system/vbmeta copy the emulator holds for
+/// this session; a cold stop/start (per-phone 重启) discards it,
+/// so every cold boot demanded disable-verity + reboot again.
+/// A guest reboot keeps the same emulator process (and serial,
+/// port, proxy, patched ramdisk), so the verity-off state and
+/// the remount overlay survive into the next boot.
+pub fn adb_reboot(sdk_path: &PathBuf, serial: &str) -> Result<String, String> {
+    let adb = sdk::get_adb_path(sdk_path);
+    let output = sdk::new_command(&adb)
+        .args(["-s", serial, "reboot"])
+        .output()
+        .map_err(|e| format!("ADB error: {}", e))?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.success() {
+        Ok(combined)
+    } else {
+        Err(combined)
+    }
+}
+
 /// `adb devices` output, for connection-failure diagnostics.
 pub fn devices(sdk_path: &PathBuf) -> String {
     let adb = sdk::get_adb_path(sdk_path);

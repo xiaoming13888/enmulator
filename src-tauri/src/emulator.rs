@@ -826,6 +826,11 @@ mod tests {
         let joined = with.join(" ");
         assert!(joined.contains("-ramdisk /data/devices/phone1/ramdisk-magisk.img"), "{}", joined);
         assert!(joined.contains("-no-snapshot-load"), "cold boot: {}", joined);
+        assert!(joined.contains("-no-snapshot-save"), "no snapshot save: {}", joined);
+        // beta.151: adb remount overlay needs writable-system on
+        // every launch; verity-off itself only survives a guest
+        // reboot, not a cold restart (see adb_reboot).
+        assert!(joined.contains("-writable-system"), "writable system: {}", joined);
         let without = emulator_args("laiyu_phone1", 5554, true, None, None, &perf);
         assert!(joined.contains("-http-proxy http://127.0.0.1:18080"), "{}", joined);
         assert!(!without.iter().any(|a| a == "-http-proxy"));
