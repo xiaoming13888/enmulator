@@ -710,11 +710,15 @@ struct DeviceProxyState {
     /// deliberately empty, which beta.131 showed as the alarming
     /// and wrong 「手机当前值未读到」.
     device_value_note: String,
-    /// SOCKS5 forwarder state (beta.132).
+    /// Local forwarder state for all proxy kinds (beta.153).
     forwarder_running: bool,
     forwarder_port: Option<u16>,
     forwarder_last_error: Option<String>,
     forwarder_warning: Option<String>,
+    /// In-phone evidence: phone connections successfully
+    /// established through the forwarder + last target.
+    forwarder_success_count: u64,
+    forwarder_last_target: Option<String>,
     proxy_log_path: String,
 }
 
@@ -744,29 +748,22 @@ fn get_device_proxy(
     };
     let saved = proxy_store.get(&id);
     let device_dir = store.devices_dir.join(&dev.id);
-    let (fwd_running, fwd_port, fwd_error, _upstream) = set_proxy::forwarder_status(&id);
-    let launch_arg_proxy = saved
-        .as_ref()
-        .map(|c| c.enabled && (c.is_socks5() || c.has_auth()))
-        .unwrap_or(false);
+    let (fwd_running, fwd_port, fwd_error, _upstream, fwd_success, fwd_last_target) = set_proxy::forwarder_status(&id);
+    let launch_arg_proxy = saved.as_ref().map(|c| c.enabled).unwrap_or(false);
     let device_value_note = if !running {
         "手机未运行，启动后按已保存配置应用代理。".to_string()
     } else if launch_arg_proxy {
-        // Guest global is cleared on purpose; proxy rides the
-        // emulator -http-proxy launch argument (via the local
-        // forwarder for SOCKS5), so an empty guest value is
-        // expected, not a failure.
-        if saved.as_ref().map(|c| c.is_socks5()).unwrap_or(false) {
-            if fwd_running {
-                format!(
-                    "SOCKS5 经本地转发器（127.0.0.1:{}）在启动参数中应用，手机内全局代理值为空是正常的。",
-                    fwd_port.unwrap_or(0)
-                )
-            } else {
-                "SOCKS5 转发器没有运行：手机当前实际没有走代理。请停止再启动这台手机，或查看 proxy.log。".to_string()
-            }
+        // beta.153: all proxies ride the local forwarder via the
+        // emulator -http-proxy launch argument; guest global empty
+        // is expected, not a failure.
+        if fwd_running {
+            format!(
+                "代理经本地转发器（127.0.0.1:{}）应用，手机内全局代理值为空是正常的。转发器已成功承载 {} 条手机连接{}。",
+                fwd_port.unwrap_or(0), fwd_success,
+                fwd_last_target.as_ref().map(|t| format!("，最近目标 {}", t)).unwrap_or_default()
+            )
         } else {
-            "带账号的 HTTP 代理在启动参数中应用，手机内全局代理值为空是正常的。".to_string()
+            "本地转发器没有运行：手机当前实际没有走代理。请停止再启动这台手机，或查看 proxy.log。".to_string()
         }
     } else if device_value.is_some() {
         "手机当前全局代理值如上。".to_string()
@@ -776,10 +773,10 @@ fn get_device_proxy(
     let forwarder_warning = if running {
         // Surface (but do not re-trigger) a dead-forwarder state;
         // sync_device_statuses performs same-port recovery.
-        let cfg = saved.as_ref().filter(|c| c.enabled && c.is_socks5());
+        let cfg = saved.as_ref().filter(|c| c.enabled);
         match cfg {
             Some(_) if !fwd_running => Some(
-                "转发器未运行，运行中的手机实际没有走 SOCKS5 代理。请停止再启动这台手机。".to_string(),
+                "转发器未运行，运行中的手机实际没有走代理。请停止再启动这台手机。".to_string(),
             ),
             _ => None,
         }
@@ -792,6 +789,8 @@ fn get_device_proxy(
         forwarder_port: fwd_port,
         forwarder_last_error: fwd_error,
         forwarder_warning,
+        forwarder_success_count: fwd_success,
+        forwarder_last_target: fwd_last_target,
         proxy_log_path: device_dir.join(set_proxy::PROXY_LOG_NAME).to_string_lossy().to_string(),
         has_password: saved
             .as_ref()
@@ -848,13 +847,11 @@ fn set_device_proxy(
         password,
     };
     proxy_store.set(&id, cfg.clone());
-    let needs_restart = cfg.is_socks5() || cfg.has_auth();
     if dev.status != "running" || dev.port == 0 {
         return Ok(if enabled {
             format!(
-                "代理 {} 已保存（手机未运行）。启动手机时自动应用{}。",
-                cfg.display(),
-                if needs_restart { "（带账号/SOCKS5 通过启动参数应用）" } else { "" }
+                "代理 {} 已保存（手机未运行）。启动手机时经本地转发器自动应用。",
+                cfg.display()
             )
         } else {
             "代理已关闭并保存（手机未运行，下次启动不走代理）。".to_string()
@@ -864,23 +861,38 @@ fn set_device_proxy(
         config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?,
     );
     let serial = format!("emulator-{}", dev.port);
+    let device_dir = store.devices_dir.join(&dev.id);
     if !enabled {
-        // Clear the guest global now; a launch-arg proxy from this
-        // session fully disappears on restart.
         let _ = apply_proxy_live(&sdk_path, &serial, None);
         set_proxy::stop_forwarder(&id);
         return Ok(
-            "代理已关闭并保存。若本次运行启动时带了代理参数，停止再启动后完全移除。".to_string(),
+            "代理已关闭并保存，本地转发器已停止。当前这次运行的启动参数仍指向转发器，停止再启动后完全直连（重启前手机可能无网）。".to_string(),
         );
     }
-    if needs_restart {
-        return Ok(format!(
-            "代理 {} 已保存。带账号密码/SOCKS5 的代理通过启动参数应用，需重启手机后生效：请停止再启动这台手机（当前运行不受影响）。",
-            cfg.display()
-        ));
+    // beta.153: if the running phone already points at our local
+    // forwarder, restart it on the same port with the new config —
+    // live effect, no phone restart.
+    let (fwd_running, fwd_port, _, _, _, _) = set_proxy::forwarder_status(&id);
+    if fwd_running {
+        let port = fwd_port.unwrap_or(0);
+        return Ok(match set_proxy::ensure_forwarder_at(&id, &cfg, Some(&device_dir), port) {
+            Ok(p) => {
+                let _ = apply_proxy_live(&sdk_path, &serial, None);
+                format!(
+                    "代理 {} 已保存并立即生效：本地转发器已在原端口 {} 用新配置重启，运行中的手机无需重启。",
+                    cfg.display(), p
+                )
+            }
+            Err(e) => format!(
+                "代理 {} 已保存，但本地转发器重启失败（{}）。请停止再启动这台手机后生效。",
+                cfg.display(), e
+            ),
+        });
     }
-    // Plain HTTP without auth can apply live via the guest setting.
-    apply_proxy_live(&sdk_path, &serial, Some(&cfg))
+    Ok(format!(
+        "代理 {} 已保存。当前运行的手机启动时没有本地转发器（或转发器已停止），需停止再启动这台手机后经转发器生效。",
+        cfg.display()
+    ))
 }
 
 #[tauri::command]

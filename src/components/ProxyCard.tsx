@@ -25,6 +25,8 @@ interface DeviceProxyState {
   forwarder_port?: number | null;
   forwarder_last_error?: string | null;
   forwarder_warning?: string | null;
+  forwarder_success_count?: number;
+  forwarder_last_target?: string | null;
   proxy_log_path?: string;
   has_password: boolean;
   running: boolean;
@@ -44,8 +46,8 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   const [showPass, setShowPass] = useState(false);
   const [deviceValue, setDeviceValue] = useState<string | null>(null);
   const [deviceValueNote, setDeviceValueNote] = useState('');
-  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string }>({
-    running: false, port: null, lastError: null, warning: null, logPath: '',
+  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null }>({
+    running: false, port: null, lastError: null, warning: null, logPath: '', successCount: 0, lastTarget: null,
   });
   const [msg, setMsg] = useState('');
   const [msgState, setMsgState] = useState<ActionState>('idle');
@@ -83,6 +85,8 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
           lastError: st.forwarder_last_error ?? null,
           warning: st.forwarder_warning ?? null,
           logPath: st.proxy_log_path || '',
+          successCount: st.forwarder_success_count ?? 0,
+          lastTarget: st.forwarder_last_target ?? null,
         });
       })
       .catch(() => { /* keep defaults; toggle will surface errors */ });
@@ -122,6 +126,15 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       if (st) {
         setDeviceValue(st.device_value);
         setDeviceValueNote(st.device_value_note || '');
+        setForwarder({
+          running: Boolean(st.forwarder_running),
+          port: st.forwarder_port ?? null,
+          lastError: st.forwarder_last_error ?? null,
+          warning: st.forwarder_warning ?? null,
+          logPath: st.proxy_log_path || '',
+          successCount: st.forwarder_success_count ?? 0,
+          lastTarget: st.forwarder_last_target ?? null,
+        });
       }
     } catch (e: any) {
       setMsg(e?.message ?? String(e));
@@ -282,7 +295,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       </div>
       <div className="proxy-card-row">
         <span className="proxy-hint">
-          带账号密码或 SOCKS5 的代理在启动手机时应用，修改后需重启手机生效；清空用户名会同时清除已保存密码。
+          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；运行中改配置会重启转发器立即生效，转发器未运行时需重启手机。清空用户名会同时清除已保存密码。
         </span>
       </div>
       <div className="proxy-card-row">
@@ -297,12 +310,12 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         </span>
       </div>
 
-      {proxyKind === 'socks5' && (
+      {proxyEnabled && (
         <div className="proxy-card-row">
           <span className="proxy-hint">
             {forwarder.running
-              ? `SOCKS5 本地转发器运行中（127.0.0.1:${forwarder.port ?? '-'}）`
-              : 'SOCKS5 本地转发器未运行（启动手机时自动开启）'}
+              ? `本地转发器运行中（127.0.0.1:${forwarder.port ?? '-'}），已成功承载 ${forwarder.successCount} 条手机连接${forwarder.lastTarget ? `，最近目标 ${forwarder.lastTarget}` : ''}`
+              : '本地转发器未运行（启动手机时自动开启；运行中未运行请重启手机）'}
             {forwarder.lastError ? `；最近错误：${forwarder.lastError}` : ''}
             {forwarder.warning ? `；⚠️ ${forwarder.warning}` : ''}
             {forwarder.logPath ? `；日志：${forwarder.logPath}` : ''}
