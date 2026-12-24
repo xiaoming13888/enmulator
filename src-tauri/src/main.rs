@@ -612,20 +612,20 @@ fn sync_device_statuses(
     for device in store.list() {
         if let Some(port) = running.get(&device.avd_name) {
             store.sync_runtime_state(&device.id, true, *port);
-            // Running SOCKS5 phone whose forwarder died (LaiyuPhone
-            // restarted): recover on the same port + log warning.
+            // beta.154 watchdog (5s sync): a running phone whose
+            // forwarder died or still carries an old config gets
+            // it hot-restarted on the launch port; a disabled
+            // launch-arg phone gets a direct-mode forwarder.
             let device_dir = store.devices_dir.join(&device.id);
-            if let Some(warning) = set_proxy::recover_forwarder_if_dead(
-                &device.id,
-                proxy_store.get(&device.id).as_ref(),
-                &device_dir,
-            ) {
-                set_proxy::proxy_log(Some(&device_dir), &format!("[警告] {}", warning));
-            }
+            watchdog_proxy(&config, &device, &proxy_store, &device_dir, *port);
         } else if emu_store.has_live_process(&device.avd_name) {
             // Keep a newly launched emulator marked as running while Android is
             // still booting and ADB has not registered its serial yet.
             store.sync_runtime_state(&device.id, true, device.port);
+            // beta.154: watchdog here too — this branch previously
+            // never recovered a dead forwarder.
+            let device_dir = store.devices_dir.join(&device.id);
+            watchdog_proxy(&config, &device, &proxy_store, &device_dir, device.port);
         } else {
             store.sync_runtime_state(&device.id, false, 0);
             // Stopped phone: its forwarder must not linger.
@@ -653,6 +653,89 @@ fn install_apk(config: tauri::State<Arc<Mutex<Config>>>, store: tauri::State<Arc
 }
 
 // ── Proxy ──
+
+/// beta.154 hot-apply a proxy config to a RUNNING phone without a
+/// phone restart. Launch-arg phone: restart forwarder on the
+/// launch port + clear guest global. Phone launched without a
+/// proxy: start forwarder + point guest global at 10.0.2.2:<port>
+/// (read back). Returns a Chinese status.
+fn hot_apply_proxy(
+    sdk_path: &PathBuf,
+    serial: &str,
+    id: &str,
+    cfg: &ProxyConfig,
+    device_dir: &std::path::Path,
+) -> Result<String, String> {
+    let (port, mode) = set_proxy::hot_start_forwarder(id, cfg, Some(device_dir))?;
+    match mode {
+        "launch_port" | "last_port" => {
+            let _ = apply_proxy_live(sdk_path, serial, None);
+            Ok(format!(
+                "本地转发器已在原端口 {} 用新配置运行，运行中的手机无需重启、立即生效。",
+                port))
+        }
+        "already" => Ok(format!(
+            "本地转发器已在 127.0.0.1:{} 按当前配置运行。", port)),
+        _ => {
+            // Phone was launched without -http-proxy: route via
+            // guest global to the forwarder on the host.
+            let guest = ProxyConfig {
+                host: "10.0.2.2".into(), port, enabled: true,
+                kind: "http".into(), username: None, password: None,
+            };
+            match apply_proxy_live(sdk_path, serial, Some(&guest)) {
+                Ok(_) => Ok(format!(
+                    "本地转发器已自动启动（127.0.0.1:{}），并已把手机全局代理指向 10.0.2.2:{} 并回读确认，运行中的手机无需重启、立即生效（个别不读系统代理的应用重启手机后经启动参数走代理）。",
+                    port, port)),
+                Err(e) => Ok(format!(
+                    "本地转发器已自动启动（127.0.0.1:{}），但手机全局代理未能确认写入（{}）。请稍后再点一次启用，或停止再启动手机。",
+                    port, e)),
+            }
+        }
+    }
+}
+
+/// beta.154 watchdog tick for one running phone: restart a dead /
+/// stale-config forwarder, or keep a direct-mode forwarder for a
+/// disabled launch-arg phone. Healthy forwarders are untouched.
+fn watchdog_proxy(
+    config: &Arc<Mutex<Config>>,
+    device: &Device,
+    proxy_store: &Arc<ProxyStore>,
+    device_dir: &std::path::Path,
+    emu_port: u16,
+) {
+    let saved = proxy_store.get(&device.id);
+    match saved.as_ref().filter(|c| c.enabled) {
+        Some(cfg) => {
+            if !set_proxy::forwarder_needs_restart(&device.id, cfg) {
+                return;
+            }
+            let sdk_path = config.lock().unwrap().sdk_path.as_ref()
+                .map(|p| PathBuf::from(p.as_str()));
+            let msg = match sdk_path {
+                Some(sdk) => hot_apply_proxy(
+                    &sdk, &format!("emulator-{}", emu_port),
+                    &device.id, cfg, device_dir),
+                None => set_proxy::hot_start_forwarder(&device.id, cfg, Some(device_dir))
+                    .map(|(p, _)| format!("本地转发器已自动恢复（127.0.0.1:{}）", p)),
+            };
+            match msg {
+                Ok(m) => set_proxy::proxy_log(Some(device_dir),
+                    &format!("[看门狗] {}", m)),
+                Err(e) => set_proxy::proxy_log(Some(device_dir),
+                    &format!("[看门狗失败] {}", e)),
+            }
+        }
+        None => {
+            if let Some(warning) = set_proxy::recover_forwarder_if_dead(
+                &device.id, saved.as_ref(), device_dir,
+            ) {
+                set_proxy::proxy_log(Some(device_dir), &format!("[看门狗] {}", warning));
+            }
+        }
+    }
+}
 
 /// Apply (or clear) the proxy on a running device and read it back.
 /// Retries a few times: right after boot the settings provider may
@@ -719,6 +802,12 @@ struct DeviceProxyState {
     /// established through the forwarder + last target.
     forwarder_success_count: u64,
     forwarder_last_target: Option<String>,
+    /// beta.154 diagnostics: attempted / failed / last upstream
+    /// status + proxy.log tail (no credentials).
+    forwarder_attempted_count: u64,
+    forwarder_failed_count: u64,
+    forwarder_last_status: Option<String>,
+    proxy_log_tail: Vec<String>,
     proxy_log_path: String,
 }
 
@@ -748,7 +837,13 @@ fn get_device_proxy(
     };
     let saved = proxy_store.get(&id);
     let device_dir = store.devices_dir.join(&dev.id);
+    // beta.154: opening the card on a running phone auto-starts /
+    // hot-restarts the forwarder instead of only warning.
+    if running {
+        watchdog_proxy(&config, &dev, &proxy_store, &device_dir, dev.port);
+    }
     let (fwd_running, fwd_port, fwd_error, _upstream, fwd_success, fwd_last_target) = set_proxy::forwarder_status(&id);
+    let (fwd_attempted, fwd_failed, fwd_last_status) = set_proxy::forwarder_diag(&id);
     let launch_arg_proxy = saved.as_ref().map(|c| c.enabled).unwrap_or(false);
     let device_value_note = if !running {
         "手机未运行，启动后按已保存配置应用代理。".to_string()
@@ -763,7 +858,7 @@ fn get_device_proxy(
                 fwd_last_target.as_ref().map(|t| format!("，最近目标 {}", t)).unwrap_or_default()
             )
         } else {
-            "本地转发器没有运行：手机当前实际没有走代理。请停止再启动这台手机，或查看 proxy.log。".to_string()
+            "本地转发器没有运行：已尝试自动启动仍未成功，请看下方 proxy.log 最近记录。".to_string()
         }
     } else if device_value.is_some() {
         "手机当前全局代理值如上。".to_string()
@@ -776,7 +871,7 @@ fn get_device_proxy(
         let cfg = saved.as_ref().filter(|c| c.enabled);
         match cfg {
             Some(_) if !fwd_running => Some(
-                "转发器未运行，运行中的手机实际没有走代理。请停止再启动这台手机。".to_string(),
+                "转发器未运行且自动启动未成功，运行中的手机实际没有走代理。请看下方 proxy.log 最近记录。".to_string(),
             ),
             _ => None,
         }
@@ -791,6 +886,10 @@ fn get_device_proxy(
         forwarder_warning,
         forwarder_success_count: fwd_success,
         forwarder_last_target: fwd_last_target,
+        forwarder_attempted_count: fwd_attempted,
+        forwarder_failed_count: fwd_failed,
+        forwarder_last_status: fwd_last_status,
+        proxy_log_tail: set_proxy::proxy_log_tail(&device_dir, 8),
         proxy_log_path: device_dir.join(set_proxy::PROXY_LOG_NAME).to_string_lossy().to_string(),
         has_password: saved
             .as_ref()
@@ -864,35 +963,37 @@ fn set_device_proxy(
     let device_dir = store.devices_dir.join(&dev.id);
     if !enabled {
         let _ = apply_proxy_live(&sdk_path, &serial, None);
-        set_proxy::stop_forwarder(&id);
-        return Ok(
-            "代理已关闭并保存，本地转发器已停止。当前这次运行的启动参数仍指向转发器，停止再启动后完全直连（重启前手机可能无网）。".to_string(),
-        );
-    }
-    // beta.153: if the running phone already points at our local
-    // forwarder, restart it on the same port with the new config —
-    // live effect, no phone restart.
-    let (fwd_running, fwd_port, _, _, _, _) = set_proxy::forwarder_status(&id);
-    if fwd_running {
-        let port = fwd_port.unwrap_or(0);
-        return Ok(match set_proxy::ensure_forwarder_at(&id, &cfg, Some(&device_dir), port) {
-            Ok(p) => {
-                let _ = apply_proxy_live(&sdk_path, &serial, None);
-                format!(
-                    "代理 {} 已保存并立即生效：本地转发器已在原端口 {} 用新配置重启，运行中的手机无需重启。",
-                    cfg.display(), p
-                )
+        // beta.154: a launch-arg phone keeps a direct-mode
+        // forwarder on the launch port — closing the proxy to
+        // edit it no longer strands the phone offline, and
+        // re-enabling hot-restarts on the same port.
+        return Ok(match set_proxy::launch_proxy_port(&id, Some(&device_dir)) {
+            Some(Some(port)) => match set_proxy::ensure_forwarder_at(
+                &id, &ProxyConfig::direct(), Some(&device_dir), port) {
+                Ok(p) => format!(
+                    "代理已关闭并保存，本地转发器已在原端口 {} 切直连，运行中的手机已恢复直连上网、无需重启。改好配置再点启用即可热生效。",
+                    p),
+                Err(e) => {
+                    set_proxy::stop_forwarder(&id);
+                    format!("代理已关闭并保存，但直连转发器启动失败（{}）。请停止再启动这台手机。", e)
+                }
+            },
+            _ => {
+                set_proxy::stop_forwarder(&id);
+                "代理已关闭并保存，手机全局代理已清除，运行中的手机已恢复直连、无需重启。".to_string()
             }
-            Err(e) => format!(
-                "代理 {} 已保存，但本地转发器重启失败（{}）。请停止再启动这台手机后生效。",
-                cfg.display(), e
-            ),
         });
     }
-    Ok(format!(
-        "代理 {} 已保存。当前运行的手机启动时没有本地转发器（或转发器已停止），需停止再启动这台手机后经转发器生效。",
-        cfg.display()
-    ))
+    // beta.154: ALWAYS hot-apply while running — including the
+    // close -> edit -> re-enable flow, where beta.153 stopped the
+    // forwarder on close and then only told the user to restart
+    // the phone on re-enable.
+    Ok(match hot_apply_proxy(&sdk_path, &serial, &id, &cfg, &device_dir) {
+        Ok(m) => format!("代理 {} 已保存并立即生效：{}", cfg.display(), m),
+        Err(e) => format!(
+            "代理 {} 已保存，但本地转发器自动启动失败（{}）。请看 proxy.log，或停止再启动这台手机。",
+            cfg.display(), e),
+    })
 }
 
 #[tauri::command]
@@ -943,7 +1044,19 @@ fn test_device_proxy(
         username,
         password,
     };
-    let result = set_proxy::test_proxy(&cfg);
+    // beta.154: when the entered config is the saved enabled one
+    // and its forwarder is running, test THROUGH the forwarder
+    // simulating the phone's CONNECT; otherwise host-direct.
+    let saved_enabled = proxy_store.get(&id).filter(|c| c.enabled);
+    let through_forwarder = saved_enabled.as_ref().map(|c|
+        c.host.trim() == cfg.host.trim() && c.port == cfg.port
+        && c.kind == cfg.kind && c.username == cfg.username
+        && set_proxy::forwarder_status(&id).0).unwrap_or(false);
+    let result = if through_forwarder {
+        set_proxy::self_test_through_forwarder(&id)
+    } else {
+        set_proxy::test_proxy(&cfg)
+    };
     let device_dir = store.devices_dir.join(&dev.id);
     set_proxy::proxy_log(
         Some(&device_dir),

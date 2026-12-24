@@ -40,12 +40,24 @@ impl ProxyConfig {
     pub fn is_socks5(&self) -> bool {
         self.kind == "socks5"
     }
+    /// beta.154: internal direct (no upstream) mode. When a phone
+    /// launched with `-http-proxy 127.0.0.1:<port>` has its proxy
+    /// disabled while running, the forwarder stays up on the same
+    /// port in direct mode so the phone goes online immediately
+    /// instead of pointing at a dead port until restart.
+    pub fn is_direct(&self) -> bool {
+        self.kind == "direct"
+    }
+    pub fn direct() -> ProxyConfig {
+        ProxyConfig { host: String::new(), port: 0, enabled: true,
+            kind: "direct".into(), username: None, password: None }
+    }
     pub fn has_auth(&self) -> bool {
         self.username.as_deref().map(|u| !u.is_empty()).unwrap_or(false)
     }
     /// Display form: host:port plus username, password always masked.
     pub fn display(&self) -> String {
-        let kind = if self.is_socks5() { "SOCKS5" } else { "HTTP" };
+        let kind = if self.is_direct() { return "直连（无代理）".to_string(); } else if self.is_socks5() { "SOCKS5" } else { "HTTP" };
         match &self.username {
             Some(u) if !u.is_empty() => format!("{} {}:{}（账号 {}，密码 ••••）", kind, self.host, self.port, u),
             _ => format!("{} {}:{}", kind, self.host, self.port),
@@ -243,11 +255,19 @@ pub struct ForwarderStats {
     /// Phone connections successfully established via upstream.
     pub success_count: u64,
     pub last_target: Option<String>,
+    /// beta.154 diagnostics: every parsed phone request, failures,
+    /// and the last upstream outcome (status/code, no credentials).
+    pub attempted_count: u64,
+    pub failed_count: u64,
+    pub last_status: Option<String>,
 }
 
 struct Forwarder {
     port: u16,
     shutdown: Arc<AtomicBool>,
+    /// beta.154: false once the accept loop exits, so a dead
+    /// forwarder is never reported as running.
+    alive: Arc<AtomicBool>,
     /// Latest classified failure summary (Chinese), for the UI.
     last_error: Arc<Mutex<Option<String>>>,
     /// Upstream `host:port` this forwarder was started with.
@@ -276,6 +296,56 @@ pub fn proxy_log(device_dir: Option<&std::path::Path>, line: &str) {
     }
 }
 
+/// beta.154: which local forwarder port (if any) the running
+/// emulator was launched with. Hot-applying a proxy change while
+/// the phone runs depends on it: launched WITH `-http-proxy
+/// 127.0.0.1:<port>` -> restart the forwarder on that port;
+/// launched WITHOUT -> start a forwarder and point the guest
+/// global http_proxy at 10.0.2.2:<port> (setting the guest global
+/// on a launch-arg phone would double-proxy). Recorded in memory
+/// and in proxy.log so it survives a LaiyuPhone restart.
+fn launch_ports() -> &'static Mutex<HashMap<String, Option<u16>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Option<u16>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn note_launch_proxy(device_id: &str, port: Option<u16>, device_dir: Option<&std::path::Path>) {
+    launch_ports().lock().unwrap().insert(device_id.to_string(), port);
+    proxy_log(device_dir, &match port {
+        Some(p) => format!("[启动代理端口] {}", p),
+        None => "[启动代理端口] 无".to_string(),
+    });
+}
+
+/// Outer None = unknown (phone launched before beta.154 and
+/// LaiyuPhone restarted); Some(None) = launched without proxy;
+/// Some(Some(port)) = launched pointing at that forwarder port.
+pub fn launch_proxy_port(device_id: &str, device_dir: Option<&std::path::Path>) -> Option<Option<u16>> {
+    if let Some(v) = launch_ports().lock().unwrap().get(device_id) {
+        return Some(*v);
+    }
+    let dir = device_dir?;
+    let log = std::fs::read_to_string(dir.join(PROXY_LOG_NAME)).ok()?;
+    for line in log.lines().rev() {
+        if let Some(rest) = line.split("[启动代理端口] ").nth(1) {
+            let v = rest.trim();
+            return Some(if v == "无" { None } else { v.parse().ok() });
+        }
+    }
+    None
+}
+
+/// Last `n` proxy.log lines for the proxy card (beta.154: the
+/// card shows the real log tail instead of only a path).
+pub fn proxy_log_tail(device_dir: &std::path::Path, n: usize) -> Vec<String> {
+    let Ok(log) = std::fs::read_to_string(device_dir.join(PROXY_LOG_NAME)) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.iter().skip(lines.len().saturating_sub(n))
+        .map(|l| l.chars().take(300).collect()).collect()
+}
+
 /// The `-http-proxy` URL for a device launch: direct for HTTP
 /// proxies, local forwarder URL for SOCKS5 (starting/replacing the
 /// forwarder), None when disabled. `device_dir` receives proxy.log.
@@ -287,12 +357,19 @@ pub fn launch_proxy_url(
     // beta.153: every enabled proxy (HTTP auth/no-auth + SOCKS5)
     // goes through the local forwarder; the emulator only ever
     // sees http://127.0.0.1:<port> (no credentials in launch args).
-    let cfg = cfg.filter(|c| c.enabled)?;
+    let Some(cfg) = cfg.filter(|c| c.enabled) else {
+        note_launch_proxy(device_id, None, device_dir);
+        return None;
+    };
     match ensure_forwarder(device_id, cfg, device_dir) {
-        Ok(port) => Some(format!("http://127.0.0.1:{}", port)),
+        Ok(port) => {
+            note_launch_proxy(device_id, Some(port), device_dir);
+            Some(format!("http://127.0.0.1:{}", port))
+        }
         Err(e) => {
             proxy_log(device_dir, &format!("[转发器启动失败] {}", e));
             eprintln!("proxy forwarder failed to start: {}", e);
+            note_launch_proxy(device_id, None, device_dir);
             None
         }
     }
@@ -351,9 +428,11 @@ pub fn ensure_forwarder_at(
         .set_nonblocking(true)
         .map_err(|e| format!("本地代理转发器设置失败：{}", e))?;
     let shutdown = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(AtomicBool::new(true));
     let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let upstream = cfg.clone();
     let flag = shutdown.clone();
+    let alive_thread = alive.clone();
     let log_dir: Option<PathBuf> = device_dir.map(|d| d.to_path_buf());
     let err_slot = last_error.clone();
     let stats: Arc<Mutex<ForwarderStats>> = Arc::new(Mutex::new(ForwarderStats::default()));
@@ -363,7 +442,7 @@ pub fn ensure_forwarder_at(
         &format!(
             "[转发器启动] 本地 127.0.0.1:{} → {} 上游 {}:{}（账号{}）",
             port,
-            if cfg.is_socks5() { "SOCKS5" } else { "HTTP" },
+            if cfg.is_direct() { "直连" } else if cfg.is_socks5() { "SOCKS5" } else { "HTTP" },
             cfg.host.trim(),
             cfg.port,
             if cfg.has_auth() { "已设置" } else { "无" }
@@ -373,6 +452,13 @@ pub fn ensure_forwarder_at(
         while !flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    // beta.154: on Windows an accepted socket
+                    // inherits the listener's nonblocking mode;
+                    // the handler's first read then fails with
+                    // WouldBlock and the phone connection is reset
+                    // before any proxy request is read. Force
+                    // blocking mode on every accepted socket.
+                    let _ = stream.set_nonblocking(false);
                     let upstream = upstream.clone();
                     let log_dir = log_dir.clone();
                     let err_slot = err_slot.clone();
@@ -384,15 +470,21 @@ pub fn ensure_forwarder_at(
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                Err(_) => break,
+                Err(e) => {
+                    proxy_log(log_dir.as_deref(),
+                        &format!("[转发器停止] 接受连接失败：{}", e));
+                    break;
+                }
             }
         }
+        alive_thread.store(false, Ordering::Relaxed);
     });
     forwarders().lock().unwrap().insert(
         device_id.to_string(),
         Forwarder {
             port,
             shutdown,
+            alive,
             last_error,
             upstream: format!("{}:{}", cfg.host.trim(), cfg.port),
             fingerprint: cfg_fingerprint(cfg),
@@ -418,7 +510,7 @@ pub fn forwarder_status(
         Some(f) => {
             let st = f.stats.lock().unwrap();
             (
-                true,
+                f.alive.load(Ordering::Relaxed),
                 Some(f.port),
                 f.last_error.lock().unwrap().clone(),
                 Some(f.upstream.clone()),
@@ -430,6 +522,62 @@ pub fn forwarder_status(
     }
 }
 
+
+/// beta.154 diagnostics for the proxy card: (attempted, failed,
+/// last upstream status/code). No credentials.
+pub fn forwarder_diag(device_id: &str) -> (u64, u64, Option<String>) {
+    match forwarders().lock().unwrap().get(device_id) {
+        Some(f) => {
+            let st = f.stats.lock().unwrap();
+            (st.attempted_count, st.failed_count, st.last_status.clone())
+        }
+        None => (0, 0, None),
+    }
+}
+
+/// True when the running phone's forwarder is missing/dead or
+/// still carries an older config (watchdog + hot-apply guard, so
+/// the 5s status sync does not restart a healthy forwarder).
+pub fn forwarder_needs_restart(device_id: &str, cfg: &ProxyConfig) -> bool {
+    match forwarders().lock().unwrap().get(device_id) {
+        Some(f) => !f.alive.load(Ordering::Relaxed) || f.fingerprint != cfg_fingerprint(cfg),
+        None => true,
+    }
+}
+
+/// beta.154 hot start: make sure a forwarder for `cfg` is running
+/// for a phone that is already up, WITHOUT a phone restart.
+/// Reuses a healthy matching forwarder; restarts on the launch
+/// port when the emulator points at one; otherwise rebinds the
+/// last logged port, falling back to a fresh ephemeral port.
+/// Returns (port, mode) where mode is "already" | "launch_port" |
+/// "last_port" | "new_port". The caller decides guest routing:
+/// launch/last port = emulator launch arg already routes here
+/// (clear guest global); new port = point guest global at
+/// 10.0.2.2:<port>.
+pub fn hot_start_forwarder(
+    device_id: &str,
+    cfg: &ProxyConfig,
+    device_dir: Option<&std::path::Path>,
+) -> Result<(u16, &'static str), String> {
+    if !forwarder_needs_restart(device_id, cfg) {
+        let (_, port, _, _, _, _) = forwarder_status(device_id);
+        if let Some(p) = port {
+            return Ok((p, "already"));
+        }
+    }
+    if let Some(Some(p)) = launch_proxy_port(device_id, device_dir) {
+        return ensure_forwarder_at(device_id, cfg, device_dir, p).map(|p| (p, "launch_port"));
+    }
+    if launch_proxy_port(device_id, device_dir).is_none() {
+        if let Some(p) = device_dir.and_then(last_forwarder_port) {
+            if let Ok(p) = ensure_forwarder_at(device_id, cfg, device_dir, p) {
+                return Ok((p, "last_port"));
+            }
+        }
+    }
+    ensure_forwarder(device_id, cfg, device_dir).map(|p| (p, "new_port"))
+}
 
 /// Last forwarder local port recorded in proxy.log, for same-port
 /// recovery after a LaiyuPhone restart.
@@ -449,7 +597,22 @@ pub fn recover_forwarder_if_dead(
     cfg: Option<&ProxyConfig>,
     device_dir: &std::path::Path,
 ) -> Option<String> {
-    let cfg = cfg.filter(|c| c.enabled)?;
+    let Some(cfg) = cfg.filter(|c| c.enabled) else {
+        // beta.154: proxy disabled while a launch-arg phone runs:
+        // keep a direct-mode forwarder on the launch port so the
+        // phone is online (direct) instead of pointing at a dead
+        // port. Watchdog path for a forwarder that died.
+        if let Some(Some(port)) = launch_proxy_port(device_id, Some(device_dir)) {
+            let direct = ProxyConfig::direct();
+            if forwarder_needs_restart(device_id, &direct) {
+                if let Ok(p) = ensure_forwarder_at(device_id, &direct, Some(device_dir), port) {
+                    return Some(format!(
+                        "代理已关闭，本地转发器已在原端口 {} 以直连模式恢复，运行中的手机已恢复直连上网。", p));
+                }
+            }
+        }
+        return None;
+    };
     let (running, _, _, _, _, _) = forwarder_status(device_id);
     let want_upstream = format!("{}:{}", cfg.host.trim(), cfg.port);
     let fingerprint_ok = forwarders().lock().unwrap().get(device_id)
@@ -497,10 +660,12 @@ pub fn recover_forwarder_if_dead(
                 )
             }
         }),
-        None => Some(
-            "这台运行中手机配置了代理，但本地转发器没有运行（找不到旧端口记录）。请停止再启动这台手机，代理才会生效。"
-                .to_string(),
-        ),
+        None => Some(match hot_start_forwarder(device_id, cfg, Some(device_dir)) {
+            Ok((p, _)) => format!(
+                "这台运行中手机的代理转发器没有运行，已自动启动（127.0.0.1:{}），无需重启手机。", p),
+            Err(e) => format!(
+                "这台运行中手机的代理转发器没有运行，自动启动失败（{}）。请停止再启动这台手机。", e),
+        }),
     }
 }
 
@@ -811,40 +976,111 @@ pub fn http_connect_upstream(cfg: &ProxyConfig, host: &str, port: u16)
     let authority = if host.contains(':') && !host.starts_with('[') {
         format!("[{}]:{}", host, port)
     } else { format!("{}:{}", host, port) };
-    let req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\nProxy-Connection: keep-alive\r\n{auth}\r\n",
-        a = authority, auth = proxy_auth_header(cfg));
-    stream.write_all(req.as_bytes()).map_err(|e|
-        ProxyFailure::new("upstream_io", format!("向 HTTP 代理发送 CONNECT 失败：{}", e)))?;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") { break pos + 4; }
-        if buf.len() > 65536 {
-            return Err(ProxyFailure::new("protocol_mismatch", "HTTP 代理响应头过大".into()));
+    // beta.154: some upstreams challenge first (407) even when
+    // credentials were sent preemptively, and only accept the
+    // authenticated CONNECT as a retry on the SAME connection.
+    // Retry once with Proxy-Authorization after consuming the 407
+    // body; a second 407 (or a closed connection) is a real auth
+    // failure. LF-only response heads are accepted too.
+    let mut challenged = false;
+    loop {
+        let req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\nProxy-Connection: keep-alive\r\n{auth}\r\n",
+            a = authority, auth = proxy_auth_header(cfg));
+        if let Err(e) = stream.write_all(req.as_bytes()) {
+            if challenged {
+                return Err(ProxyFailure::new("auth_rejected",
+                    "HTTP 代理认证失败（407）：账号或密码不正确，或代理要求认证但未填写".into()));
+            }
+            return Err(ProxyFailure::new("upstream_io",
+                format!("向 HTTP 代理发送 CONNECT 失败：{}", e)));
         }
-        match stream.read(&mut chunk) {
-            Ok(0) => return Err(ProxyFailure::new("handshake",
-                "HTTP 代理无响应就断开了（该端口可能是 SOCKS5 代理，请改选 SOCKS5 类型）".into())),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) => return Err(ProxyFailure::new("handshake",
-                format!("读取 HTTP 代理响应失败：{}", e))),
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") { break pos + 4; }
+            if let Some(pos) = find_subslice(&buf, b"\n\n") { break pos + 2; }
+            if buf.len() > 65536 {
+                return Err(ProxyFailure::new("protocol_mismatch", "HTTP 代理响应头过大".into()));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return Err(if challenged {
+                    ProxyFailure::new("auth_rejected",
+                        "HTTP 代理认证失败（407）：账号或密码不正确，或代理要求认证但未填写".into())
+                } else {
+                    ProxyFailure::new("handshake",
+                        "HTTP 代理无响应就断开了（该端口可能是 SOCKS5 代理，请改选 SOCKS5 类型）".into())
+                }),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(if challenged {
+                    ProxyFailure::new("auth_rejected",
+                        "HTTP 代理认证失败（407）：账号或密码不正确，或代理要求认证但未填写".into())
+                } else {
+                    ProxyFailure::new("handshake",
+                        format!("读取 HTTP 代理响应失败：{}", e))
+                }),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let status: u32 = head.split_whitespace().nth(1)
+            .and_then(|x| x.parse().ok()).unwrap_or(0);
+        match status {
+            200..=299 => {
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.set_write_timeout(None);
+                return Ok((stream, buf[head_end..].to_vec()));
+            }
+            407 | 401 if cfg.has_auth() && !challenged
+                && !head.to_ascii_lowercase().contains("connection: close") => {
+                challenged = true;
+                // Consume the challenge body before reusing the
+                // connection, or its bytes corrupt the retry.
+                let content_length: usize = head.lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else { None }
+                    })
+                    .unwrap_or(0);
+                let mut remaining = content_length.saturating_sub(buf.len() - head_end);
+                while remaining > 0 {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => remaining = remaining.saturating_sub(n),
+                        Err(_) => break,
+                    }
+                }
+                continue;
+            }
+            407 | 401 => return Err(ProxyFailure::new("auth_rejected",
+                "HTTP 代理认证失败（407）：账号或密码不正确，或代理要求认证但未填写".into())),
+            0 => return Err(ProxyFailure::new("protocol_mismatch",
+                "上游不是 HTTP 代理（响应不是 HTTP 状态行，该端口可能是 SOCKS5 代理，请改选 SOCKS5 类型）".into())),
+            other => return Err(ProxyFailure::new("rep",
+                format!("HTTP 代理拒绝 CONNECT {}:{}（状态码 {}）", host, port, other))),
         }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-    let status: u32 = head.split_whitespace().nth(1)
-        .and_then(|x| x.parse().ok()).unwrap_or(0);
-    match status {
-        200..=299 => {}
-        407 => return Err(ProxyFailure::new("auth_rejected",
-            "HTTP 代理认证失败（407）：账号或密码不正确，或代理要求认证但未填写".into())),
-        0 => return Err(ProxyFailure::new("protocol_mismatch",
-            "上游不是 HTTP 代理（响应不是 HTTP 状态行，该端口可能是 SOCKS5 代理，请改选 SOCKS5 类型）".into())),
-        other => return Err(ProxyFailure::new("rep",
-            format!("HTTP 代理拒绝 CONNECT {}:{}（状态码 {}）", host, port, other))),
     }
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
-    Ok((stream, buf[head_end..].to_vec()))
+}
+
+/// Direct TCP connect to the target (direct-mode forwarder).
+fn connect_target(host: &str, port: u16) -> Result<TcpStream, ProxyFailure> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()
+        .map_err(|e| ProxyFailure::new("target_dns",
+            format!("解析目标 {} 失败：{}", host, e)))?
+        .collect();
+    let mut last_err = String::new();
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, UPSTREAM_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(ProxyFailure::new("target_connect",
+        format!("直连目标 {}:{} 失败：{}", host, port, last_err)))
 }
 
 /// Plain-HTTP absolute-form head to forward to an HTTP upstream:
@@ -897,32 +1133,33 @@ fn handle_proxy_client(
         }
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    {
+        let mut st = stats.lock().unwrap();
+        st.attempted_count += 1;
+    }
     let Some((is_connect, host, port, rewritten)) = parse_proxy_request(&head) else {
+        {
+            let mut st = stats.lock().unwrap();
+            st.failed_count += 1;
+            st.last_status = Some("400 请求无法解析".into());
+        }
         proxy_log(device_dir, "[请求无法解析] 手机发来的不是 HTTP 代理请求，已回 400");
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
         return;
     };
-    let kind_label = if upstream.is_socks5() { "SOCKS5" } else { "HTTP" };
+    let kind_label = if upstream.is_direct() { "直连" } else if upstream.is_socks5() { "SOCKS5" } else { "HTTP" };
     // Establish upstream side. `prelude` = bytes already read from
     // upstream past its CONNECT head, to deliver to the phone.
-    let established: Result<(TcpStream, Vec<u8>), ProxyFailure> = if upstream.is_socks5() {
+    // beta.154: plain HTTP via an HTTP upstream also rides a
+    // CONNECT tunnel (then the origin-form request), so auth/407
+    // handling is identical for CONNECT and plain HTTP instead of
+    // blindly relaying a possible 407 to the phone.
+    let established: Result<(TcpStream, Vec<u8>), ProxyFailure> = if upstream.is_direct() {
+        connect_target(&host, port).map(|s| (s, Vec::new()))
+    } else if upstream.is_socks5() {
         socks5_connect(upstream, &host, port).map(|s| (s, Vec::new()))
-    } else if is_connect {
-        http_connect_upstream(upstream, &host, port)
     } else {
-        // Plain HTTP: forward absolute-form + auth to upstream.
-        match connect_upstream(upstream) {
-            Ok(mut s) => {
-                let fwd = build_upstream_plain_head(&head, upstream);
-                match s.write_all(fwd.as_bytes())
-                    .and_then(|_| if buf.len() > head_end { s.write_all(&buf[head_end..]) } else { Ok(()) }) {
-                    Ok(()) => { let _ = s.set_read_timeout(None); let _ = s.set_write_timeout(None); Ok((s, Vec::new())) }
-                    Err(e) => Err(ProxyFailure::new("upstream_io",
-                        format!("向 HTTP 代理转发请求失败：{}", e))),
-                }
-            }
-            Err(e) => Err(e),
-        }
+        http_connect_upstream(upstream, &host, port)
     };
     let (mut remote, prelude) = match established {
         Ok(v) => {
@@ -930,12 +1167,18 @@ fn handle_proxy_client(
                 "[连接成功] {}:{} 经 {} {}:{}", host, port, kind_label,
                 upstream.host.trim(), upstream.port));
             note_success(stats, &host, port);
+            stats.lock().unwrap().last_status = Some(format!("{} 成功", kind_label));
             *last_error.lock().unwrap() = None;
             v
         }
         Err(e) => {
             proxy_log(device_dir, &format!(
                 "[连接失败:{}] 目标 {}:{} — {}", e.code, host, port, e.summary));
+            {
+                let mut st = stats.lock().unwrap();
+                st.failed_count += 1;
+                st.last_status = Some(e.code.to_string());
+            }
             *last_error.lock().unwrap() = Some(e.summary.clone());
             let _ = client.write_all(
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -952,7 +1195,8 @@ fn handle_proxy_client(
         if buf.len() > head_end && remote.write_all(&buf[head_end..]).is_err() {
             return;
         }
-    } else if upstream.is_socks5() {
+    } else {
+        // Plain HTTP through the tunnel: origin-form head + body.
         if remote.write_all(rewritten.as_bytes()).is_err() {
             return;
         }
@@ -960,7 +1204,6 @@ fn handle_proxy_client(
             return;
         }
     }
-    // Plain HTTP via HTTP upstream: head+leftover already sent.
     let _ = client.set_read_timeout(None);
     relay(client, remote);
 }
@@ -1099,6 +1342,67 @@ pub fn test_proxy(cfg: &ProxyConfig) -> ProxyTestResult {
             exit_ip: None,
             elapsed_ms,
         },
+    }
+}
+
+/// beta.154 self-test through the RUNNING local forwarder,
+/// simulating exactly what the phone does: CONNECT to the probe
+/// host via 127.0.0.1:<forwarder port>, then the exit-IP GET
+/// through the tunnel. Proves phone-side routing + upstream in
+/// one shot (host test alone proved neither).
+pub fn self_test_through_forwarder(device_id: &str) -> ProxyTestResult {
+    let started = std::time::Instant::now();
+    let done = |ok: bool, code: &str, summary: String, ip: Option<String>| ProxyTestResult {
+        ok, code: code.into(), summary, exit_ip: ip,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+    let (running, port, _, _, _, _) = forwarder_status(device_id);
+    let Some(port) = port.filter(|_| running) else {
+        return done(false, "forwarder_down",
+            "本地转发器自测失败：转发器没有运行（保存配置后会自动启动；仍未运行请看 proxy.log）".into(), None);
+    };
+    let result = (|| -> Result<String, ProxyFailure> {
+        let mut stream = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            UPSTREAM_CONNECT_TIMEOUT,
+        ).map_err(|e| ProxyFailure::new("forwarder_connect",
+            format!("连不上本地转发器 127.0.0.1:{}：{}", port, e)))?;
+        let _ = stream.set_read_timeout(Some(UPSTREAM_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(UPSTREAM_IO_TIMEOUT));
+        stream.write_all(format!(
+            "CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n\r\n",
+            h = PROBE_HOST, p = PROBE_PORT).as_bytes())
+            .map_err(|e| ProxyFailure::new("forwarder_io",
+                format!("向本地转发器发送 CONNECT 失败：{}", e)))?;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") { break pos + 4; }
+            match stream.read(&mut chunk) {
+                Ok(0) => return Err(ProxyFailure::new("forwarder_reset",
+                    "本地转发器无响应就断开了连接（手机看到的 ERR_CONNECTION_RESET 即此类）".into())),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(ProxyFailure::new("forwarder_io",
+                    format!("读取本地转发器响应失败：{}", e))),
+            }
+            if buf.len() > 65536 {
+                return Err(ProxyFailure::new("forwarder_io", "本地转发器响应头过大".into()));
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let status: u32 = head.split_whitespace().nth(1)
+            .and_then(|x| x.parse().ok()).unwrap_or(0);
+        if !(200..=299).contains(&status) {
+            return Err(ProxyFailure::new("forwarder_status",
+                format!("本地转发器 CONNECT 返回状态码 {}（上游失败原因见代理卡最近错误/proxy.log）", status)));
+        }
+        probe_http_get(&mut stream)
+    })();
+    match result {
+        Ok(ip) => done(true, "ok", format!(
+            "经本地转发器自测可用 ✓（模拟手机 CONNECT，出口 IP {}，耗时 {} ms）",
+            ip, started.elapsed().as_millis()), Some(ip)),
+        Err(e) => done(false, e.code, format!("经本地转发器自测失败：{}", e.summary), None),
     }
 }
 
@@ -1514,15 +1818,19 @@ mod tests {
         assert!(err.summary.contains("407") && !err.summary.contains("s3cret"), "{}", err.summary);
         server.join().unwrap();
 
-        // Plain HTTP absolute-form forwarded with auth, proxy headers stripped.
+        // beta.154: plain HTTP rides a CONNECT tunnel (auth on
+        // CONNECT), then origin-form inside the tunnel.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let head = read_head(&mut s);
-            assert!(head.starts_with("GET http://example.com/path HTTP/1.1"), "{}", head);
+            assert!(head.starts_with("CONNECT example.com:80"), "{}", head);
             assert!(head.contains("Proxy-Authorization: Basic "), "{}", head);
-            assert!(!head.to_ascii_lowercase().contains("proxy-connection"), "{}", head);
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+            let inner = read_head(&mut s);
+            assert!(inner.starts_with("GET /path HTTP/1.1"), "{}", inner);
+            assert!(!inner.to_ascii_lowercase().contains("proxy-"), "{}", inner);
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
         });
         let cfg = fake_http_cfg(addr.port());
@@ -1540,4 +1848,117 @@ mod tests {
         stop_forwarder("httpplain");
     }
 
+    #[test]
+    fn http_407_challenge_retry_same_connection() {
+        use std::io::{Read, Write};
+        // Upstream challenges first (407 + body), accepts the
+        // authenticated CONNECT retry on the same connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let head = read_head(&mut s);
+            assert!(head.starts_with("CONNECT example.com:443"), "{}", head);
+            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 4\r\n\r\ndeny").unwrap();
+            let retry = read_head(&mut s);
+            assert!(retry.starts_with("CONNECT example.com:443"), "{}", retry);
+            assert!(retry.contains(&format!("Proxy-Authorization: Basic {}",
+                base64_encode(b"alice:s3cret"))), "{}", retry);
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+            let mut b = [0u8; 1]; s.read_exact(&mut b).unwrap();
+            s.write_all(&b).unwrap();
+        });
+        let cfg = fake_http_cfg(addr.port());
+        let (mut stream, _) = http_connect_upstream(&cfg, "example.com", 443).unwrap();
+        stream.write_all(&[0x42]).unwrap();
+        let mut b = [0u8; 1]; stream.read_exact(&mut b).unwrap();
+        assert_eq!(b, [0x42]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hot_start_after_close_reenable_and_direct_mode() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("laiyu-hot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Phone launched WITH forwarder on port P (HTTP config).
+        let http_cfg = fake_http_cfg(18080);
+        let url = launch_proxy_url("hottest", Some(&http_cfg), Some(&dir)).unwrap();
+        let launch_port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        assert_eq!(launch_proxy_port("hottest", Some(&dir)), Some(Some(launch_port)));
+        // User closes proxy to edit (forwarder stops), switches to
+        // SOCKS5, re-enables while phone runs: hot start must
+        // rebind the SAME launch port, no phone restart.
+        stop_forwarder("hottest");
+        assert!(!forwarder_status("hottest").0);
+        let socks_cfg = fake_socks5_cfg(443);
+        assert!(forwarder_needs_restart("hottest", &socks_cfg));
+        let (port, mode) = hot_start_forwarder("hottest", &socks_cfg, Some(&dir)).unwrap();
+        assert_eq!(port, launch_port);
+        assert_eq!(mode, "launch_port");
+        assert!(forwarder_status("hottest").0);
+        // Healthy matching forwarder is reused, not restarted.
+        let (port2, mode2) = hot_start_forwarder("hottest", &socks_cfg, Some(&dir)).unwrap();
+        assert_eq!((port2, mode2), (launch_port, "already"));
+        // Disable while running: direct mode on the same port,
+        // phone traffic flows direct through the forwarder.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taddr = target.local_addr().unwrap();
+        let tserver = std::thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            let mut b = [0u8; 1]; s.read_exact(&mut b).unwrap();
+            s.write_all(&b).unwrap();
+        });
+        let direct = ProxyConfig::direct();
+        let (port3, _) = hot_start_forwarder("hottest", &direct, Some(&dir)).unwrap();
+        assert_eq!(port3, launch_port);
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port3)).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        client.write_all(format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            taddr.port(), taddr.port()).as_bytes()).unwrap();
+        let resp = read_head(&mut client);
+        assert!(resp.contains("200"), "{}", resp);
+        client.write_all(&[0x43]).unwrap();
+        let mut b = [0u8; 1]; client.read_exact(&mut b).unwrap();
+        assert_eq!(b, [0x43]);
+        tserver.join().unwrap();
+        let (attempted, failed, last_status) = forwarder_diag("hottest");
+        assert_eq!((attempted, failed), (1, 0));
+        assert!(last_status.unwrap().contains("成功"));
+        stop_forwarder("hottest");
+        // Log tail surfaces start lines for the card.
+        let tail = proxy_log_tail(&dir, 5);
+        assert!(tail.iter().any(|l| l.contains("转发器启动")), "{:?}", tail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_test_through_forwarder_simulates_phone_connect() {
+        use std::io::Write;
+        // Fake authenticated HTTP upstream answering CONNECT +
+        // exit-IP GET.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let head = read_head(&mut s);
+            assert!(head.starts_with("CONNECT api.ipify.org:80"), "{}", head);
+            assert!(head.contains("Proxy-Authorization: Basic "), "{}", head);
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+            let _ = read_head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n203.0.113.9").unwrap();
+        });
+        let cfg = fake_http_cfg(addr.port());
+        ensure_forwarder("selftest", &cfg, None).unwrap();
+        let r = self_test_through_forwarder("selftest");
+        assert!(r.ok, "{}", r.summary);
+        assert_eq!(r.exit_ip.as_deref(), Some("203.0.113.9"));
+        assert!(r.summary.contains("经本地转发器自测"), "{}", r.summary);
+        server.join().unwrap();
+        stop_forwarder("selftest");
+        // Down forwarder is classified, not a reset mystery.
+        let r = self_test_through_forwarder("selftest");
+        assert!(!r.ok && r.code == "forwarder_down", "{}", r.summary);
+    }
 }

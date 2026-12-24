@@ -27,6 +27,10 @@ interface DeviceProxyState {
   forwarder_warning?: string | null;
   forwarder_success_count?: number;
   forwarder_last_target?: string | null;
+  forwarder_attempted_count?: number;
+  forwarder_failed_count?: number;
+  forwarder_last_status?: string | null;
+  proxy_log_tail?: string[];
   proxy_log_path?: string;
   has_password: boolean;
   running: boolean;
@@ -46,12 +50,30 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   const [showPass, setShowPass] = useState(false);
   const [deviceValue, setDeviceValue] = useState<string | null>(null);
   const [deviceValueNote, setDeviceValueNote] = useState('');
-  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null }>({
-    running: false, port: null, lastError: null, warning: null, logPath: '', successCount: 0, lastTarget: null,
+  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null; attemptedCount: number; failedCount: number; lastStatus: string | null; logTail: string[] }>({
+    running: false, port: null, lastError: null, warning: null, logPath: '', successCount: 0, lastTarget: null, attemptedCount: 0, failedCount: 0, lastStatus: null, logTail: [],
   });
   const [msg, setMsg] = useState('');
   const [msgState, setMsgState] = useState<ActionState>('idle');
   const [states, setStates] = useState<Record<string, ActionState>>({});
+
+  const applyStatus = (st: DeviceProxyState) => {
+    setDeviceValue(st.device_value);
+    setDeviceValueNote(st.device_value_note || '');
+    setForwarder({
+      running: Boolean(st.forwarder_running),
+      port: st.forwarder_port ?? null,
+      lastError: st.forwarder_last_error ?? null,
+      warning: st.forwarder_warning ?? null,
+      logPath: st.proxy_log_path || '',
+      successCount: st.forwarder_success_count ?? 0,
+      lastTarget: st.forwarder_last_target ?? null,
+      attemptedCount: st.forwarder_attempted_count ?? 0,
+      failedCount: st.forwarder_failed_count ?? 0,
+      lastStatus: st.forwarder_last_status ?? null,
+      logTail: st.proxy_log_tail ?? [],
+    });
+  };
 
   const mark = (key: string, s: ActionState) => {
     setStates((prev) => ({ ...prev, [key]: s }));
@@ -77,20 +99,21 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         }
         setHasPassword(Boolean(st.has_password));
         setProxyPass('');
-        setDeviceValue(st.device_value);
-        setDeviceValueNote(st.device_value_note || '');
-        setForwarder({
-          running: Boolean(st.forwarder_running),
-          port: st.forwarder_port ?? null,
-          lastError: st.forwarder_last_error ?? null,
-          warning: st.forwarder_warning ?? null,
-          logPath: st.proxy_log_path || '',
-          successCount: st.forwarder_success_count ?? 0,
-          lastTarget: st.forwarder_last_target ?? null,
-        });
+        applyStatus(st);
       })
       .catch(() => { /* keep defaults; toggle will surface errors */ });
     return () => { cancelled = true; };
+  }, [device_id, isRunning]);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = setInterval(() => {
+      invoke<DeviceProxyState>('get_device_proxy', { id: device_id })
+        .then((st) => applyStatus(st))
+        .catch(() => { /* keep last status */ });
+    }, 5000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [device_id, isRunning]);
 
   const handleProxyToggle = async () => {
@@ -123,19 +146,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       setMsgState('done');
       mark(key, 'done');
       const st = await invoke<DeviceProxyState>('get_device_proxy', { id: device_id }).catch(() => null);
-      if (st) {
-        setDeviceValue(st.device_value);
-        setDeviceValueNote(st.device_value_note || '');
-        setForwarder({
-          running: Boolean(st.forwarder_running),
-          port: st.forwarder_port ?? null,
-          lastError: st.forwarder_last_error ?? null,
-          warning: st.forwarder_warning ?? null,
-          logPath: st.proxy_log_path || '',
-          successCount: st.forwarder_success_count ?? 0,
-          lastTarget: st.forwarder_last_target ?? null,
-        });
-      }
+      if (st) applyStatus(st);
     } catch (e: any) {
       setMsg(e?.message ?? String(e));
       setMsgState('error');
@@ -250,7 +261,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
           className={stateClass('proxy_test')}
           onClick={handleTestProxy}
           disabled={states['proxy_test'] === 'loading'}
-          title="从电脑测试这个代理上游是否可用（保存前/保存后、手机未运行都可测），显示出口 IP 或中文失败原因"
+          title="测试代理：已启用且转发器运行时经本地转发器模拟手机 CONNECT 自测；否则从电脑直连上游测试。显示出口 IP 或中文失败原因"
         >
           测试代理
         </button>
@@ -295,7 +306,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       </div>
       <div className="proxy-card-row">
         <span className="proxy-hint">
-          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；运行中改配置会重启转发器立即生效，转发器未运行时需重启手机。清空用户名会同时清除已保存密码。
+          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；运行中关闭→改配置→再启用会自动重启转发器立即生效，不需重启手机；转发器意外停止也会自动恢复。清空用户名会同时清除已保存密码。
         </span>
       </div>
       <div className="proxy-card-row">
@@ -314,12 +325,19 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         <div className="proxy-card-row">
           <span className="proxy-hint">
             {forwarder.running
-              ? `本地转发器运行中（127.0.0.1:${forwarder.port ?? '-'}），已成功承载 ${forwarder.successCount} 条手机连接${forwarder.lastTarget ? `，最近目标 ${forwarder.lastTarget}` : ''}`
-              : '本地转发器未运行（启动手机时自动开启；运行中未运行请重启手机）'}
+              ? `本地转发器运行中（127.0.0.1:${forwarder.port ?? '-'}），手机连接 尝试 ${forwarder.attemptedCount} / 成功 ${forwarder.successCount} / 失败 ${forwarder.failedCount}${forwarder.lastStatus ? `，最近上游状态：${forwarder.lastStatus}` : ''}${forwarder.lastTarget ? `，最近目标 ${forwarder.lastTarget}` : ''}`
+              : '本地转发器未运行（已尝试自动启动；请看下方日志最近记录）'}
             {forwarder.lastError ? `；最近错误：${forwarder.lastError}` : ''}
             {forwarder.warning ? `；⚠️ ${forwarder.warning}` : ''}
             {forwarder.logPath ? `；日志：${forwarder.logPath}` : ''}
           </span>
+        </div>
+      )}
+      {proxyEnabled && forwarder.logTail.length > 0 && (
+        <div className="proxy-card-row">
+          <pre className="proxy-hint" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0 }}>
+            {forwarder.logTail.join('\n')}
+          </pre>
         </div>
       )}
       <div className="proxy-card-row">
