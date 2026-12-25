@@ -51,6 +51,10 @@ pub struct LaunchOptions<'a> {
     pub headless: bool,
     pub ramdisk: Option<&'a PathBuf>,
     pub http_proxy: Option<&'a str>,
+    /// beta.157: local DNS forwarder address for `-dns-server`
+    /// (Some("127.0.0.1") only when the proxy + DNS forwarder
+    /// are running; None = host-default DNS, unchanged).
+    pub dns_server: Option<&'a str>,
     pub perf: crate::device::PerfSettings,
     /// Device data dir: receives emulator.log (launch args with
     /// proxy credentials redacted + emulator stderr).
@@ -63,6 +67,7 @@ impl Default for LaunchOptions<'_> {
             headless: true,
             ramdisk: None,
             http_proxy: None,
+            dns_server: None,
             perf: crate::device::PerfSettings::defaults_for_host(0, 4),
             device_dir: None,
         }
@@ -103,6 +108,7 @@ pub fn emulator_args(
     headless: bool,
     ramdisk: Option<&PathBuf>,
     http_proxy: Option<&str>,
+    dns_server: Option<&str>,
     perf: &crate::device::PerfSettings,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -123,6 +129,16 @@ pub fn emulator_args(
     if let Some(proxy) = http_proxy {
         args.push("-http-proxy".into());
         args.push(proxy.to_string());
+    }
+    // beta.157: guest DNS bypasses -http-proxy (UDP to the host
+    // resolver, blocked/polluted = DNS_PROBE_FINISHED_NO_INTERNET
+    // before any CONNECT). Point the emulator's virtual DNS at
+    // LaiyuPhone's local DNS forwarder, which resolves through
+    // the proxy upstream. Only passed when that forwarder is
+    // actually running; proxy-off launches are unchanged.
+    if let Some(dns) = dns_server {
+        args.push("-dns-server".into());
+        args.push(dns.to_string());
     }
     // Performance (beta.132): explicit GPU/RAM/cores instead of
     // silently inheriting AVD config. `-gpu host` uses the host
@@ -230,7 +246,7 @@ impl EmulatorStore {
             current
         };
 
-        let args = emulator_args(avd_name, port, headless, ramdisk, http_proxy, &opts.perf);
+        let args = emulator_args(avd_name, port, headless, ramdisk, http_proxy, opts.dns_server, &opts.perf);
         // Launch observability (beta.132): full args (proxy
         // credentials redacted) + stderr go to <device dir>/
         // emulator.log. beta.131 discarded stderr after the grace
@@ -822,7 +838,7 @@ mod tests {
     fn emulator_args_wire_per_device_ramdisk() {
         let rd = PathBuf::from("/data/devices/phone1/ramdisk-magisk.img");
         let perf = crate::device::PerfSettings::defaults_for_host(16384, 8);
-        let with = emulator_args("laiyu_phone1", 5554, true, Some(&rd), Some("http://127.0.0.1:18080"), &perf);
+        let with = emulator_args("laiyu_phone1", 5554, true, Some(&rd), Some("http://127.0.0.1:18080"), Some("127.0.0.1"), &perf);
         let joined = with.join(" ");
         assert!(joined.contains("-ramdisk /data/devices/phone1/ramdisk-magisk.img"), "{}", joined);
         assert!(joined.contains("-no-snapshot-load"), "cold boot: {}", joined);
@@ -831,9 +847,13 @@ mod tests {
         // every launch; verity-off itself only survives a guest
         // reboot, not a cold restart (see adb_reboot).
         assert!(joined.contains("-writable-system"), "writable system: {}", joined);
-        let without = emulator_args("laiyu_phone1", 5554, true, None, None, &perf);
+        let without = emulator_args("laiyu_phone1", 5554, true, None, None, None, &perf);
         assert!(joined.contains("-http-proxy http://127.0.0.1:18080"), "{}", joined);
+        // beta.157: proxy launch carries local DNS; proxy-off
+        // launch has neither -http-proxy nor -dns-server.
+        assert!(joined.contains("-dns-server 127.0.0.1"), "{}", joined);
         assert!(!without.iter().any(|a| a == "-http-proxy"));
+        assert!(!without.iter().any(|a| a == "-dns-server"));
         assert!(!without.iter().any(|a| a == "-ramdisk"));
     }
 
@@ -873,7 +893,7 @@ mod tests {
         };
         let args = emulator_args(
             "laiyu_phone1", 5554, true, None,
-            Some("http://alice:s3cret@10.0.2.2:8080"), &perf,
+            Some("http://alice:s3cret@10.0.2.2:8080"), Some("127.0.0.1"), &perf,
         );
         let joined = args.join(" ");
         assert!(joined.contains("-gpu host"), "{}", joined);
@@ -887,7 +907,7 @@ mod tests {
         assert_eq!(redact_proxy_url("http://127.0.0.1:18080"), "http://127.0.0.1:18080");
         // Software GPU maps to SwiftShader.
         let soft = crate::device::PerfSettings { gpu_mode: "software".into(), ..perf };
-        assert!(emulator_args("a", 5554, false, None, None, &soft)
+        assert!(emulator_args("a", 5554, false, None, None, None, &soft)
             .join(" ").contains("-gpu swiftshader_indirect"));
     }
 

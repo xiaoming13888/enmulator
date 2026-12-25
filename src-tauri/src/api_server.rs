@@ -142,6 +142,7 @@ async fn start_device(
         headless: true,
         ramdisk: ramdisk.as_ref(),
         http_proxy: launch_proxy.as_deref(),
+        dns_server: crate::set_proxy::launch_dns_server(&id),
         perf: dev.perf.clone(),
         device_dir: Some(device_dir),
     };

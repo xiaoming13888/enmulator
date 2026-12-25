@@ -30,6 +30,13 @@ interface DeviceProxyState {
   forwarder_attempted_count?: number;
   forwarder_failed_count?: number;
   forwarder_last_status?: string | null;
+  dns_running?: boolean;
+  dns_mode?: string | null;
+  dns_query_count?: number;
+  dns_success_count?: number;
+  dns_failed_count?: number;
+  dns_last_name?: string | null;
+  dns_last_status?: string | null;
   proxy_log_tail?: string[];
   proxy_log_path?: string;
   has_password: boolean;
@@ -50,8 +57,9 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   const [showPass, setShowPass] = useState(false);
   const [deviceValue, setDeviceValue] = useState<string | null>(null);
   const [deviceValueNote, setDeviceValueNote] = useState('');
-  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null; attemptedCount: number; failedCount: number; lastStatus: string | null; logTail: string[] }>({
+  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null; attemptedCount: number; failedCount: number; lastStatus: string | null; logTail: string[]; dnsRunning: boolean; dnsMode: string | null; dnsQueryCount: number; dnsSuccessCount: number; dnsFailedCount: number; dnsLastName: string | null; dnsLastStatus: string | null }>({
     running: false, port: null, lastError: null, warning: null, logPath: '', successCount: 0, lastTarget: null, attemptedCount: 0, failedCount: 0, lastStatus: null, logTail: [],
+    dnsRunning: false, dnsMode: null, dnsQueryCount: 0, dnsSuccessCount: 0, dnsFailedCount: 0, dnsLastName: null, dnsLastStatus: null,
   });
   const [msg, setMsg] = useState('');
   const [msgState, setMsgState] = useState<ActionState>('idle');
@@ -72,6 +80,13 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       failedCount: st.forwarder_failed_count ?? 0,
       lastStatus: st.forwarder_last_status ?? null,
       logTail: st.proxy_log_tail ?? [],
+      dnsRunning: Boolean(st.dns_running),
+      dnsMode: st.dns_mode ?? null,
+      dnsQueryCount: st.dns_query_count ?? 0,
+      dnsSuccessCount: st.dns_success_count ?? 0,
+      dnsFailedCount: st.dns_failed_count ?? 0,
+      dnsLastName: st.dns_last_name ?? null,
+      dnsLastStatus: st.dns_last_status ?? null,
     });
   };
 
@@ -306,7 +321,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       </div>
       <div className="proxy-card-row">
         <span className="proxy-hint">
-          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；运行中关闭→改配置→再启用会自动重启转发器立即生效，不需重启手机；转发器意外停止也会自动恢复。清空用户名会同时清除已保存密码。
+          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；启动手机时 DNS 也经本地转发器走代理解析。运行中关闭→改配置→再启用连接立即热生效、关闭时 DNS 自动切直连；但运行中热启用时 DNS 路径需重启手机才切换（启动参数限制）。转发器意外停止会自动恢复。清空用户名会同时清除已保存密码。
         </span>
       </div>
       <div className="proxy-card-row">
@@ -330,6 +345,15 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
             {forwarder.lastError ? `；最近错误：${forwarder.lastError}` : ''}
             {forwarder.warning ? `；⚠️ ${forwarder.warning}` : ''}
             {forwarder.logPath ? `；日志：${forwarder.logPath}` : ''}
+          </span>
+        </div>
+      )}
+      {(proxyEnabled || forwarder.dnsRunning) && (
+        <div className="proxy-card-row">
+          <span className="proxy-hint">
+            {forwarder.dnsRunning
+              ? `本地 DNS 转发运行中（127.0.0.1:53，${forwarder.dnsMode || ''}解析），手机 DNS 查询 ${forwarder.dnsQueryCount} 次（成功 ${forwarder.dnsSuccessCount} / 失败 ${forwarder.dnsFailedCount}）${forwarder.dnsLastName ? `，最近查询 ${forwarder.dnsLastName}` : ''}${forwarder.dnsLastStatus ? `，最近状态：${forwarder.dnsLastStatus}` : ''}`
+              : `本地 DNS 转发未运行${forwarder.dnsMode ? `（${forwarder.dnsMode}）` : ''}${forwarder.dnsLastStatus ? `：${forwarder.dnsLastStatus}` : '：手机 DNS 仍走电脑默认解析，如网页报 DNS 错误请重启手机'}`}
           </span>
         </div>
       )}

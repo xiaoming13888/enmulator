@@ -481,6 +481,7 @@ fn start_device_inner(
         headless,
         ramdisk: ramdisk.as_ref(),
         http_proxy: launch_proxy.as_deref(),
+        dns_server: set_proxy::launch_dns_server(&id),
         perf: dev.perf.clone(),
         device_dir: Some(device_dir),
     };
@@ -666,16 +667,24 @@ fn hot_apply_proxy(
     cfg: &ProxyConfig,
     device_dir: &std::path::Path,
 ) -> Result<String, String> {
+    // beta.157: connection proxy hot-applies, but the DNS path
+    // is a launch argument (-dns-server). A phone launched
+    // without it keeps host-default DNS until restart; say so
+    // instead of claiming everything is live.
+    let dns_note = match set_proxy::launch_dns_enabled(id, Some(device_dir)) {
+        Some(true) => " DNS 已同步经新代理解析（本地 DNS 转发运行中）。",
+        _ => " 注意：这台手机启动时未带本地 DNS 参数，代理连接已热生效、但 DNS 仍走电脑默认解析；如网页仍报 DNS 错误，请重启这台手机，启动后 DNS 将经代理解析。",
+    };
     let (port, mode) = set_proxy::hot_start_forwarder(id, cfg, Some(device_dir))?;
     match mode {
         "launch_port" | "last_port" => {
             let _ = apply_proxy_live(sdk_path, serial, None);
             Ok(format!(
-                "本地转发器已在原端口 {} 用新配置运行，运行中的手机无需重启、立即生效。",
-                port))
+                "本地转发器已在原端口 {} 用新配置运行，运行中的手机无需重启、立即生效。{}",
+                port, dns_note))
         }
         "already" => Ok(format!(
-            "本地转发器已在 127.0.0.1:{} 按当前配置运行。", port)),
+            "本地转发器已在 127.0.0.1:{} 按当前配置运行。{}", port, dns_note)),
         _ => {
             // Phone was launched without -http-proxy: route via
             // guest global to the forwarder on the host.
@@ -685,8 +694,8 @@ fn hot_apply_proxy(
             };
             match apply_proxy_live(sdk_path, serial, Some(&guest)) {
                 Ok(_) => Ok(format!(
-                    "本地转发器已自动启动（127.0.0.1:{}），并已把手机全局代理指向 10.0.2.2:{} 并回读确认，运行中的手机无需重启、立即生效（个别不读系统代理的应用重启手机后经启动参数走代理）。",
-                    port, port)),
+                    "本地转发器已自动启动（127.0.0.1:{}），并已把手机全局代理指向 10.0.2.2:{} 并回读确认，运行中的手机无需重启、立即生效（个别不读系统代理的应用重启手机后经启动参数走代理）。{}",
+                    port, port, dns_note)),
                 Err(e) => Ok(format!(
                     "本地转发器已自动启动（127.0.0.1:{}），但手机全局代理未能确认写入（{}）。请稍后再点一次启用，或停止再启动手机。",
                     port, e)),
@@ -709,6 +718,9 @@ fn watchdog_proxy(
     match saved.as_ref().filter(|c| c.enabled) {
         Some(cfg) => {
             if !set_proxy::forwarder_needs_restart(&device.id, cfg) {
+                // beta.157: retry a failed DNS bind (53 was busy)
+                // without churning the healthy connection forwarder.
+                let _ = set_proxy::ensure_dns_forwarder(&device.id, cfg, Some(device_dir));
                 return;
             }
             let sdk_path = config.lock().unwrap().sdk_path.as_ref()
@@ -807,6 +819,16 @@ struct DeviceProxyState {
     forwarder_attempted_count: u64,
     forwarder_failed_count: u64,
     forwarder_last_status: Option<String>,
+    /// beta.157 local DNS forwarder: running for this device,
+    /// mode (经代理/直连/其他手机占用), guest query counts,
+    /// last queried name, last status/error. No credentials.
+    dns_running: bool,
+    dns_mode: Option<String>,
+    dns_query_count: u64,
+    dns_success_count: u64,
+    dns_failed_count: u64,
+    dns_last_name: Option<String>,
+    dns_last_status: Option<String>,
     proxy_log_tail: Vec<String>,
     proxy_log_path: String,
 }
@@ -844,6 +866,8 @@ fn get_device_proxy(
     }
     let (fwd_running, fwd_port, fwd_error, _upstream, fwd_success, fwd_last_target) = set_proxy::forwarder_status(&id);
     let (fwd_attempted, fwd_failed, fwd_last_status) = set_proxy::forwarder_diag(&id);
+    let (dns_running, dns_mode, dns_query_count, dns_success_count,
+        dns_failed_count, dns_last_name, dns_last_status) = set_proxy::dns_status(&id);
     let launch_arg_proxy = saved.as_ref().map(|c| c.enabled).unwrap_or(false);
     let device_value_note = if !running {
         "手机未运行，启动后按已保存配置应用代理。".to_string()
@@ -889,6 +913,13 @@ fn get_device_proxy(
         forwarder_attempted_count: fwd_attempted,
         forwarder_failed_count: fwd_failed,
         forwarder_last_status: fwd_last_status,
+        dns_running,
+        dns_mode,
+        dns_query_count,
+        dns_success_count,
+        dns_failed_count,
+        dns_last_name,
+        dns_last_status,
         proxy_log_tail: set_proxy::proxy_log_tail(&device_dir, 12),
         proxy_log_path: device_dir.join(set_proxy::PROXY_LOG_NAME).to_string_lossy().to_string(),
         has_password: saved
@@ -949,7 +980,7 @@ fn set_device_proxy(
     if dev.status != "running" || dev.port == 0 {
         return Ok(if enabled {
             format!(
-                "代理 {} 已保存（手机未运行）。启动手机时经本地转发器自动应用。",
+                "代理 {} 已保存（手机未运行）。启动手机后代理连接与 DNS 都经本地转发器走代理。",
                 cfg.display()
             )
         } else {
@@ -971,7 +1002,7 @@ fn set_device_proxy(
             Some(Some(port)) => match set_proxy::ensure_forwarder_at(
                 &id, &ProxyConfig::direct(), Some(&device_dir), port) {
                 Ok(p) => format!(
-                    "代理已关闭并保存，本地转发器已在原端口 {} 切直连，运行中的手机已恢复直连上网、无需重启。改好配置再点启用即可热生效。",
+                    "代理已关闭并保存，本地转发器已在原端口 {} 切直连，DNS 已同步切直连解析，运行中的手机已恢复直连上网、无需重启。改好配置再点启用即可热生效。",
                     p),
                 Err(e) => {
                     set_proxy::stop_forwarder(&id);
@@ -1670,6 +1701,7 @@ async fn batch_start(
             headless,
             ramdisk: ramdisk.as_ref(),
             http_proxy: launch_proxy.as_deref(),
+            dns_server: set_proxy::launch_dns_server(id),
             perf: dev.perf.clone(),
             device_dir: Some(device_dir),
         };
@@ -2244,6 +2276,7 @@ fn cold_start_with_ramdisk(
         headless,
         ramdisk: Some(patched),
         http_proxy: launch_proxy,
+        dns_server: set_proxy::launch_dns_server(&dev.id),
         perf: dev.perf.clone(),
         device_dir: Some(device_dir),
     };

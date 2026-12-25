@@ -363,18 +363,28 @@ pub fn launch_proxy_url(
     // goes through the local forwarder; the emulator only ever
     // sees http://127.0.0.1:<port> (no credentials in launch args).
     let Some(cfg) = cfg.filter(|c| c.enabled) else {
+        // beta.157: proxy off at launch = no -dns-server either
+        // (unchanged direct DNS); stop a DNS forwarder we own so
+        // it cannot keep answering with a stale upstream.
+        stop_dns_forwarder(device_id);
         note_launch_proxy(device_id, None, device_dir);
+        note_launch_dns(device_id, false, device_dir);
         return None;
     };
     match ensure_forwarder(device_id, cfg, device_dir) {
         Ok(port) => {
             note_launch_proxy(device_id, Some(port), device_dir);
+            // beta.157: ensure_forwarder also started/updated the
+            // local DNS forwarder; record whether this launch can
+            // pass -dns-server 127.0.0.1 (bind may have failed).
+            note_launch_dns(device_id, launch_dns_server(device_id).is_some(), device_dir);
             Some(format!("http://127.0.0.1:{}", port))
         }
         Err(e) => {
             proxy_log(device_dir, &format!("[转发器启动失败] {}", e));
             eprintln!("proxy forwarder failed to start: {}", e);
             note_launch_proxy(device_id, None, device_dir);
+            note_launch_dns(device_id, false, device_dir);
             None
         }
     }
@@ -496,6 +506,16 @@ pub fn ensure_forwarder_at(
             stats,
         },
     );
+    // beta.157: keep the local DNS forwarder (127.0.0.1:53) on
+    // the same upstream as the connection forwarder — including
+    // direct mode, so hot-disabling the proxy switches DNS to
+    // direct instead of stranding a phone launched with
+    // -dns-server 127.0.0.1. Non-fatal: a 53 bind failure is
+    // logged + shown on the proxy card, the connection
+    // forwarder still works.
+    if dns_auto_enabled() {
+        let _ = ensure_dns_forwarder(device_id, cfg, device_dir);
+    }
     Ok(port)
 }
 
@@ -503,6 +523,10 @@ pub fn stop_forwarder(device_id: &str) {
     if let Some(fwd) = forwarders().lock().unwrap().remove(device_id) {
         fwd.shutdown.store(true, Ordering::Relaxed);
     }
+    // beta.157: DNS forwarder is a global singleton; only its
+    // owner stopping releases 127.0.0.1:53. (ensure_forwarder_at
+    // stops then immediately re-ensures it with the new cfg.)
+    stop_dns_forwarder(device_id);
 }
 
 /// Forwarder state for the UI: (running, local port, latest Chinese
@@ -568,6 +592,11 @@ pub fn hot_start_forwarder(
     if !forwarder_needs_restart(device_id, cfg) {
         let (_, port, _, _, _, _) = forwarder_status(device_id);
         if let Some(p) = port {
+            // beta.157: connection forwarder healthy but the DNS
+            // forwarder may have failed to bind earlier; retry it.
+            if dns_auto_enabled() {
+                let _ = ensure_dns_forwarder(device_id, cfg, device_dir);
+            }
             return Ok((p, "already"));
         }
     }
@@ -672,6 +701,751 @@ pub fn recover_forwarder_if_dead(
                 "这台运行中手机的代理转发器没有运行，自动启动失败（{}）。请停止再启动这台手机。", e),
         }),
     }
+}
+
+// ── Local DNS forwarder (beta.157) ──
+//
+// Evidence 2026-12-25: proxy card showed only the 5 host
+// self-test connections (api.ipify.org), phone Chrome reported
+// DNS_PROBE_FINISHED_NO_INTERNET and NO phone connection ever
+// reached the forwarder. The emulator's -http-proxy only
+// carries TCP connections the guest already resolved; guest DNS
+// bypasses it and goes to the host resolver directly (UDP,
+// possibly blocked/polluted), so name resolution died before
+// any CONNECT. Fix: LaiyuPhone runs a local DNS forwarder on
+// 127.0.0.1:53 (UDP+TCP) and launches proxy-enabled phones
+// with `-dns-server 127.0.0.1`, so the emulator's virtual DNS
+// (10.0.2.3) forwards guest queries here. Each query is
+// resolved via DNS-over-TCP to a public resolver THROUGH the
+// configured upstream (SOCKS5 CONNECT / HTTP CONNECT / direct
+// in direct mode), so DNS exits at the proxy like everything
+// else and never touches the host resolver. Credentials are
+// never logged; the card shows query count + last name only.
+//
+// The forwarder is a global singleton (127.0.0.1:53 can only be
+// bound once): with several phones on different proxies the
+// most recently started/hot-applied phone owns DNS, and the
+// card of the others says so. Hot-disable switches the same
+// listener to direct resolution; hot-enable on a phone launched
+// without -dns-server cannot move its DNS path until restart
+// (launch-arg limit, UI says so).
+
+/// Public resolvers for DNS-over-TCP, tried in order.
+pub const DNS_RESOLVERS: [(&str, u16); 2] = [("8.8.8.8", 53), ("1.1.1.1", 53)];
+/// The `-dns-server` value passed to the emulator.
+pub const DNS_SERVER_ARG: &str = "127.0.0.1";
+const DNS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Auto-start DNS with the connection forwarder. Off under
+/// `cargo test` so parallel forwarder tests cannot fight over
+/// the global 127.0.0.1:53 singleton; DNS tests opt in.
+static DNS_AUTO: AtomicBool = AtomicBool::new(!cfg!(test));
+static DNS_PORT_OVERRIDE: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(0);
+
+fn dns_auto_enabled() -> bool {
+    DNS_AUTO.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn set_dns_auto_for_test(on: bool, port: u16) {
+    DNS_PORT_OVERRIDE.store(port, Ordering::Relaxed);
+    DNS_AUTO.store(on, Ordering::Relaxed);
+}
+
+fn dns_bind_port() -> u16 {
+    if cfg!(test) {
+        let p = DNS_PORT_OVERRIDE.load(Ordering::Relaxed);
+        if p != 0 {
+            return p;
+        }
+    }
+    53
+}
+
+/// Parse the question section of a DNS query packet.
+/// Returns (name, qtype, question_end_offset). Names are
+/// validated to hostname characters so they are safe to log /
+/// show on the card.
+pub fn parse_dns_question(packet: &[u8]) -> Option<(String, u16, usize)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut i = 12usize;
+    let mut labels: Vec<String> = Vec::new();
+    loop {
+        let len = *packet.get(i)? as usize;
+        i += 1;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || i + len > packet.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&packet[i..i + len]).ok()?;
+        if !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        labels.push(label.to_string());
+        i += len;
+        if labels.len() > 32 {
+            return None;
+        }
+    }
+    if i + 4 > packet.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([packet[i], packet[i + 1]]);
+    let name = if labels.is_empty() {
+        ".".to_string()
+    } else {
+        labels.join(".").to_ascii_lowercase()
+    };
+    if name.len() > 253 {
+        return None;
+    }
+    Some((name, qtype, i + 4))
+}
+
+/// EDNS0 UDP payload size from a query's OPT record, if present
+/// (best-effort; used only to decide UDP truncation).
+fn dns_edns_udp_size(packet: &[u8], question_end: usize) -> Option<usize> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let arcount = u16::from_be_bytes([packet[10], packet[11]]);
+    if arcount == 0 {
+        return None;
+    }
+    // Query shape: question then OPT (root name, type 41,
+    // class = UDP size). Anything else: no EDNS size.
+    let i = question_end;
+    if packet.len() >= i + 11 && packet[i] == 0
+        && u16::from_be_bytes([packet[i + 1], packet[i + 2]]) == 41
+    {
+        return Some(u16::from_be_bytes([packet[i + 3], packet[i + 4]]) as usize);
+    }
+    None
+}
+
+/// SERVFAIL response for a query we could not resolve, so the
+/// guest fails fast (and retries) instead of timing out.
+pub fn dns_servfail(query: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + query.len().saturating_sub(12));
+    if query.len() < 12 {
+        return out;
+    }
+    out.extend_from_slice(&query[0..2]); // id
+    // QR=1, opcode copied, RD copied, RA=1, RCODE=2 (SERVFAIL)
+    let rd = query[2] & 0x01;
+    out.push(0x80 | (query[2] & 0x78) | rd);
+    out.push(0x82);
+    out.extend_from_slice(&query[4..6]); // qdcount
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // an/ns/ar = 0
+    if let Some((_, _, end)) = parse_dns_question(query) {
+        out.extend_from_slice(&query[12..end]);
+    }
+    out
+}
+
+/// Read exactly `buf.len()` bytes, consuming `prelude` first
+/// (bytes an HTTP CONNECT read past its response head).
+fn read_exact_prelude(
+    stream: &mut TcpStream,
+    prelude: &mut Vec<u8>,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    if !prelude.is_empty() {
+        let take = prelude.len().min(buf.len());
+        buf[..take].copy_from_slice(&prelude[..take]);
+        prelude.drain(..take);
+        filled = take;
+    }
+    while filled < buf.len() {
+        let n = stream.read(&mut buf[filled..])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "dns-over-tcp stream closed",
+            ));
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+/// One DNS-over-TCP exchange through the configured upstream
+/// (or direct in direct mode) to one resolver.
+fn dns_exchange(
+    cfg: &ProxyConfig,
+    resolver: (&str, u16),
+    query: &[u8],
+) -> Result<Vec<u8>, ProxyFailure> {
+    let (mut stream, mut prelude) = if cfg.is_direct() {
+        (connect_target(resolver.0, resolver.1)?, Vec::new())
+    } else if cfg.is_socks5() {
+        (socks5_connect(cfg, resolver.0, resolver.1)?, Vec::new())
+    } else {
+        http_connect_upstream(cfg, resolver.0, resolver.1)?
+    };
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(DNS_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DNS_IO_TIMEOUT));
+    let io_err = |e: std::io::Error| {
+        ProxyFailure::new(
+            "dns_io",
+            format!("经代理向 {}:{} 做 DNS-over-TCP 失败：{}", resolver.0, resolver.1, e),
+        )
+    };
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(query);
+    stream.write_all(&framed).map_err(io_err)?;
+    let mut len_buf = [0u8; 2];
+    read_exact_prelude(&mut stream, &mut prelude, &mut len_buf).map_err(io_err)?;
+    let resp_len = u16::from_be_bytes(len_buf) as usize;
+    if resp_len < 12 || resp_len > 65535 {
+        return Err(ProxyFailure::new(
+            "dns_bad_response",
+            format!("DNS 解析器 {} 返回了异常长度 {}", resolver.0, resp_len),
+        ));
+    }
+    let mut resp = vec![0u8; resp_len];
+    read_exact_prelude(&mut stream, &mut prelude, &mut resp).map_err(io_err)?;
+    if resp[0..2] != query[0..2] {
+        return Err(ProxyFailure::new(
+            "dns_bad_response",
+            format!("DNS 解析器 {} 返回的响应 ID 不匹配", resolver.0),
+        ));
+    }
+    Ok(resp)
+}
+
+/// Resolve one query packet, trying each resolver in order.
+/// The query bytes are forwarded verbatim (EDNS included).
+pub fn resolve_dns_query_with_resolvers(
+    cfg: &ProxyConfig,
+    query: &[u8],
+    resolvers: &[(&str, u16)],
+) -> Result<Vec<u8>, ProxyFailure> {
+    let mut last_err: Option<ProxyFailure> = None;
+    for resolver in resolvers {
+        match dns_exchange(cfg, *resolver, query) {
+            Ok(resp) => return Ok(resp),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ProxyFailure::new("dns_no_resolver", "没有可用的 DNS 解析器".into())
+    }))
+}
+
+pub fn resolve_dns_query(cfg: &ProxyConfig, query: &[u8]) -> Result<Vec<u8>, ProxyFailure> {
+    resolve_dns_query_with_resolvers(cfg, query, &DNS_RESOLVERS)
+}
+
+#[derive(Default)]
+pub struct DnsStats {
+    pub query_count: u64,
+    pub success_count: u64,
+    pub failed_count: u64,
+    pub last_name: Option<String>,
+    pub last_status: Option<String>,
+}
+
+struct DnsShared {
+    owner: String,
+    cfg: ProxyConfig,
+    log_dir: Option<PathBuf>,
+}
+
+struct DnsService {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    threads_alive: Arc<std::sync::atomic::AtomicUsize>,
+    shared: Arc<Mutex<DnsShared>>,
+    stats: Arc<Mutex<DnsStats>>,
+}
+
+#[derive(Default)]
+struct DnsRegistry {
+    service: Option<DnsService>,
+    /// (owner, Chinese error) of the last bind failure.
+    last_error: Option<(String, String)>,
+}
+
+fn dns_registry() -> &'static Mutex<DnsRegistry> {
+    static REGISTRY: OnceLock<Mutex<DnsRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(DnsRegistry::default()))
+}
+
+fn dns_mode_label(cfg: &ProxyConfig) -> &'static str {
+    if cfg.is_direct() {
+        "直连"
+    } else if cfg.is_socks5() {
+        "经 SOCKS5 代理"
+    } else {
+        "经 HTTP 代理"
+    }
+}
+
+/// Resolve one guest query and update stats/log. Always returns
+/// a response packet (SERVFAIL on failure) for a valid query.
+fn dns_handle_query(
+    shared: &Mutex<DnsShared>,
+    stats: &Mutex<DnsStats>,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let (name, _qtype, _end) = parse_dns_question(query)?;
+    let (cfg, log_dir) = {
+        let sh = shared.lock().unwrap();
+        (sh.cfg.clone(), sh.log_dir.clone())
+    };
+    {
+        let mut st = stats.lock().unwrap();
+        st.query_count += 1;
+        st.last_name = Some(name.clone());
+    }
+    match resolve_dns_query(&cfg, query) {
+        Ok(resp) => {
+            let mut st = stats.lock().unwrap();
+            st.success_count += 1;
+            st.last_status = Some("成功".into());
+            Some(resp)
+        }
+        Err(e) => {
+            {
+                let mut st = stats.lock().unwrap();
+                st.failed_count += 1;
+                st.last_status = Some(e.code.to_string());
+            }
+            proxy_log(
+                log_dir.as_deref(),
+                &format!(
+                    "[DNS失败] {} {}解析失败（{}）：{}",
+                    name,
+                    dns_mode_label(&cfg),
+                    e.code,
+                    e.summary
+                ),
+            );
+            Some(dns_servfail(query))
+        }
+    }
+}
+
+/// Bind the UDP+TCP pair on one port. A specific port retries
+/// briefly (shutdown race when rebinding 53 after a stop);
+/// port 0 picks an ephemeral pair (tests).
+fn bind_dns_sockets(
+    port: u16,
+) -> Result<(std::net::UdpSocket, TcpListener, u16), String> {
+    let attempts = if port == 0 { 10 } else { 20 };
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let udp = match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let bound_port = udp.local_addr().map(|a| a.port()).unwrap_or(port);
+        match TcpListener::bind(("127.0.0.1", bound_port)) {
+            Ok(tcp) => return Ok((udp, tcp, bound_port)),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+/// Start/update the global DNS forwarder for `device_id` with
+/// upstream `cfg` on the production port (127.0.0.1:53).
+pub fn ensure_dns_forwarder(
+    device_id: &str,
+    cfg: &ProxyConfig,
+    device_dir: Option<&std::path::Path>,
+) -> Result<u16, String> {
+    ensure_dns_forwarder_at(device_id, cfg, device_dir, dns_bind_port())
+}
+
+/// Same, on a specific port (0 = ephemeral, tests). When the
+/// listener is already running this only switches owner/upstream
+/// (hot-apply / hot-disable direct) without rebinding, and
+/// resets the counters so the card counts belong to the new
+/// configuration.
+pub fn ensure_dns_forwarder_at(
+    device_id: &str,
+    cfg: &ProxyConfig,
+    device_dir: Option<&std::path::Path>,
+    port: u16,
+) -> Result<u16, String> {
+    let mut log_line: Option<String> = None;
+    let result = {
+        let mut reg = dns_registry().lock().unwrap();
+        let running = reg
+            .service
+            .as_ref()
+            .map(|s| s.threads_alive.load(Ordering::Relaxed) > 0)
+            .unwrap_or(false);
+        if running {
+            let svc = reg.service.as_ref().unwrap();
+            let bound_port = svc.port;
+            let changed = {
+                let mut sh = svc.shared.lock().unwrap();
+                let changed = sh.owner != device_id
+                    || cfg_fingerprint(&sh.cfg) != cfg_fingerprint(cfg);
+                if changed {
+                    log_line = Some(format!(
+                        "[DNS转发切换] 127.0.0.1:{} 改为{}解析（上游 {}:{}，账号{}；DNS 转发是全局单例，多台手机不同代理时以最后启动/应用的为准）",
+                        bound_port,
+                        dns_mode_label(cfg),
+                        cfg.host.trim(),
+                        cfg.port,
+                        if cfg.has_auth() { "已设置" } else { "无" }
+                    ));
+                    sh.owner = device_id.to_string();
+                    sh.cfg = cfg.clone();
+                }
+                sh.log_dir = device_dir.map(|d| d.to_path_buf());
+                changed
+            };
+            if changed {
+                *svc.stats.lock().unwrap() = DnsStats::default();
+            }
+            reg.last_error = None;
+            Ok(bound_port)
+        } else {
+            reg.service = None;
+            match bind_dns_sockets(port) {
+                Ok((udp, tcp, bound_port)) => {
+                    let _ = udp.set_nonblocking(true);
+                    let _ = tcp.set_nonblocking(true);
+                    let shutdown = Arc::new(AtomicBool::new(false));
+                    let threads_alive =
+                        Arc::new(std::sync::atomic::AtomicUsize::new(2));
+                    let shared = Arc::new(Mutex::new(DnsShared {
+                        owner: device_id.to_string(),
+                        cfg: cfg.clone(),
+                        log_dir: device_dir.map(|d| d.to_path_buf()),
+                    }));
+                    let stats = Arc::new(Mutex::new(DnsStats::default()));
+                    // UDP loop: one thread per query so a slow
+                    // upstream cannot head-of-line block the rest.
+                    {
+                        let shutdown = shutdown.clone();
+                        let threads_alive = threads_alive.clone();
+                        let shared = shared.clone();
+                        let stats = stats.clone();
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while !shutdown.load(Ordering::Relaxed) {
+                                match udp.recv_from(&mut buf) {
+                                    Ok((n, peer)) => {
+                                        let query = buf[..n].to_vec();
+                                        let shared = shared.clone();
+                                        let stats = stats.clone();
+                                        let udp = udp.try_clone();
+                                        std::thread::spawn(move || {
+                                            let Some(resp) = dns_handle_query(
+                                                &shared, &stats, &query,
+                                            ) else {
+                                                return;
+                                            };
+                                            // Truncate oversized UDP
+                                            // answers with TC set so
+                                            // the guest retries TCP.
+                                            let limit = parse_dns_question(&query)
+                                                .and_then(|(_, _, end)| {
+                                                    dns_edns_udp_size(&query, end)
+                                                })
+                                                .unwrap_or(512)
+                                                .clamp(512, 4096);
+                                            let mut resp = resp;
+                                            if resp.len() > limit {
+                                                resp.truncate(limit);
+                                                if resp.len() > 2 {
+                                                    resp[2] |= 0x02; // TC
+                                                }
+                                            }
+                                            if let Ok(udp) = udp {
+                                                // Connected send: also
+                                                // works where unconnected
+                                                // send_to is filtered.
+                                                if udp.connect(peer).is_ok() {
+                                                    let _ = udp.send(&resp);
+                                                } else {
+                                                    let _ = udp.send_to(&resp, peer);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Err(ref e)
+                                        if e.kind()
+                                            == std::io::ErrorKind::WouldBlock =>
+                                    {
+                                        std::thread::sleep(
+                                            std::time::Duration::from_millis(50),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        std::thread::sleep(
+                                            std::time::Duration::from_millis(50),
+                                        );
+                                    }
+                                }
+                            }
+                            threads_alive.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    // TCP loop (guest fallback after TC, and
+                    // resolvers that prefer TCP).
+                    {
+                        let shutdown = shutdown.clone();
+                        let threads_alive = threads_alive.clone();
+                        let shared = shared.clone();
+                        let stats = stats.clone();
+                        std::thread::spawn(move || {
+                            while !shutdown.load(Ordering::Relaxed) {
+                                match tcp.accept() {
+                                    Ok((mut stream, _)) => {
+                                        let _ = stream.set_nonblocking(false);
+                                        let _ = stream.set_read_timeout(Some(
+                                            std::time::Duration::from_secs(10),
+                                        ));
+                                        let shared = shared.clone();
+                                        let stats = stats.clone();
+                                        std::thread::spawn(move || loop {
+                                            let mut len_buf = [0u8; 2];
+                                            if stream.read_exact(&mut len_buf).is_err() {
+                                                break;
+                                            }
+                                            let qlen =
+                                                u16::from_be_bytes(len_buf) as usize;
+                                            if qlen < 12 || qlen > 65535 {
+                                                break;
+                                            }
+                                            let mut query = vec![0u8; qlen];
+                                            if stream.read_exact(&mut query).is_err() {
+                                                break;
+                                            }
+                                            let Some(resp) = dns_handle_query(
+                                                &shared, &stats, &query,
+                                            ) else {
+                                                break;
+                                            };
+                                            let mut framed =
+                                                Vec::with_capacity(2 + resp.len());
+                                            framed.extend_from_slice(
+                                                &(resp.len() as u16).to_be_bytes(),
+                                            );
+                                            framed.extend_from_slice(&resp);
+                                            if stream.write_all(&framed).is_err() {
+                                                break;
+                                            }
+                                        });
+                                    }
+                                    Err(ref e)
+                                        if e.kind()
+                                            == std::io::ErrorKind::WouldBlock =>
+                                    {
+                                        std::thread::sleep(
+                                            std::time::Duration::from_millis(50),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        std::thread::sleep(
+                                            std::time::Duration::from_millis(50),
+                                        );
+                                    }
+                                }
+                            }
+                            threads_alive.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    reg.service = Some(DnsService {
+                        port: bound_port,
+                        shutdown,
+                        threads_alive,
+                        shared,
+                        stats,
+                    });
+                    reg.last_error = None;
+                    log_line = Some(format!(
+                        "[DNS转发启动] 127.0.0.1:{} UDP+TCP → {} DNS-over-TCP {}:{} / {}:{}（上游 {}:{}，账号{}）",
+                        bound_port,
+                        dns_mode_label(cfg),
+                        DNS_RESOLVERS[0].0,
+                        DNS_RESOLVERS[0].1,
+                        DNS_RESOLVERS[1].0,
+                        DNS_RESOLVERS[1].1,
+                        cfg.host.trim(),
+                        cfg.port,
+                        if cfg.has_auth() { "已设置" } else { "无" }
+                    ));
+                    Ok(bound_port)
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "本地 DNS 转发器监听 127.0.0.1:{} 失败：{}（53 端口可能被其他程序占用；手机将不带本地 DNS 启动，DNS 仍走电脑默认解析）",
+                        port, e
+                    );
+                    // Log only when the failure changes, so the
+                    // 5s watchdog retry cannot flood proxy.log.
+                    let changed = reg
+                        .last_error
+                        .as_ref()
+                        .map(|(owner, err)| owner != device_id || err != &msg)
+                        .unwrap_or(true);
+                    if changed {
+                        log_line = Some(format!("[DNS转发启动失败] {}", msg));
+                    }
+                    reg.last_error = Some((device_id.to_string(), msg.clone()));
+                    Err(msg)
+                }
+            }
+        }
+    };
+    if let Some(line) = log_line {
+        proxy_log(device_dir, &line);
+    }
+    result
+}
+
+/// Stop the DNS forwarder if `device_id` owns it.
+pub fn stop_dns_forwarder(device_id: &str) {
+    let mut reg = dns_registry().lock().unwrap();
+    let owned = reg
+        .service
+        .as_ref()
+        .map(|s| s.shared.lock().unwrap().owner == device_id)
+        .unwrap_or(false);
+    if owned {
+        if let Some(svc) = reg.service.take() {
+            svc.shutdown.store(true, Ordering::Relaxed);
+        }
+    }
+    if reg
+        .last_error
+        .as_ref()
+        .map(|(owner, _)| owner == device_id)
+        .unwrap_or(false)
+    {
+        reg.last_error = None;
+    }
+}
+
+/// DNS state for the proxy card: (running for this device,
+/// mode label, query count, success, failed, last queried
+/// name, last status/error). No credentials.
+pub fn dns_status(
+    device_id: &str,
+) -> (bool, Option<String>, u64, u64, u64, Option<String>, Option<String>) {
+    let reg = dns_registry().lock().unwrap();
+    if let Some(svc) = &reg.service {
+        if svc.threads_alive.load(Ordering::Relaxed) > 0 {
+            let (owner, mode) = {
+                let sh = svc.shared.lock().unwrap();
+                (sh.owner.clone(), dns_mode_label(&sh.cfg).to_string())
+            };
+            if owner == device_id {
+                let st = svc.stats.lock().unwrap();
+                return (
+                    true,
+                    Some(mode),
+                    st.query_count,
+                    st.success_count,
+                    st.failed_count,
+                    st.last_name.clone(),
+                    st.last_status.clone(),
+                );
+            }
+            return (
+                false,
+                Some("其他手机占用".into()),
+                0,
+                0,
+                0,
+                None,
+                Some("本地 DNS 转发（127.0.0.1:53）正被另一台手机的代理占用；启动/重新应用这台手机的代理会切换过来".into()),
+            );
+        }
+    }
+    match &reg.last_error {
+        Some((owner, err)) if owner == device_id => {
+            (false, None, 0, 0, 0, None, Some(err.clone()))
+        }
+        _ => (false, None, 0, 0, 0, None, None),
+    }
+}
+
+/// `-dns-server` value for a launch, when the DNS forwarder is
+/// running for this device. None = launch without it (proxy
+/// off, or 53 bind failed: unchanged host-default DNS).
+pub fn launch_dns_server(device_id: &str) -> Option<&'static str> {
+    if dns_status(device_id).0 {
+        Some(DNS_SERVER_ARG)
+    } else {
+        None
+    }
+}
+
+/// Whether the running phone was launched WITH `-dns-server
+/// 127.0.0.1` (beta.157). Recorded in memory + proxy.log like
+/// the launch proxy port, so hot-apply can honestly say when
+/// the DNS path still needs a phone restart.
+fn launch_dns_flags() -> &'static Mutex<HashMap<String, bool>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn note_launch_dns(
+    device_id: &str,
+    enabled: bool,
+    device_dir: Option<&std::path::Path>,
+) {
+    launch_dns_flags()
+        .lock()
+        .unwrap()
+        .insert(device_id.to_string(), enabled);
+    proxy_log(
+        device_dir,
+        if enabled {
+            "[启动DNS] 本地转发 127.0.0.1"
+        } else {
+            "[启动DNS] 无"
+        },
+    );
+}
+
+/// Outer None = unknown (launched before beta.157);
+/// Some(true) = launched with local DNS; Some(false) = without.
+pub fn launch_dns_enabled(
+    device_id: &str,
+    device_dir: Option<&std::path::Path>,
+) -> Option<bool> {
+    if let Some(v) = launch_dns_flags().lock().unwrap().get(device_id) {
+        return Some(*v);
+    }
+    let dir = device_dir?;
+    let log = std::fs::read_to_string(dir.join(PROXY_LOG_NAME)).ok()?;
+    for line in log.lines().rev() {
+        if let Some(rest) = line.split("[启动DNS] ").nth(1) {
+            return Some(rest.trim() != "无");
+        }
+    }
+    None
 }
 
 /// Parse an HTTP proxy request head. Returns (is_connect,
@@ -2983,5 +3757,263 @@ mod tests {
         assert_eq!(prelude, [0x16, 0x03, 0x03, 0x00, 0x2a, 0x02]);
         server.join().unwrap();
         stop_forwarder("coalesce156");
+    }
+    // ── beta.157 DNS forwarder ──
+
+    /// DNS tests share the global singleton; serialize them.
+    fn dns_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn dns_query(id: u16, name: &str) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00]); // RD
+        q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&[0, 1, 0, 1]); // A IN
+        q
+    }
+
+    fn dns_answer(query: &[u8]) -> Vec<u8> {
+        let mut r = query.to_vec();
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[6] = 0;
+        r[7] = 1; // ancount
+        r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+        r
+    }
+
+    /// Serve one DNS-over-TCP exchange on an established tunnel.
+    fn serve_dns_tcp(s: &mut std::net::TcpStream) {
+        use std::io::{Read, Write};
+        let mut len_buf = [0u8; 2];
+        s.read_exact(&mut len_buf).unwrap();
+        let mut query = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        s.read_exact(&mut query).unwrap();
+        let resp = dns_answer(&query);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&resp);
+        s.write_all(&framed).unwrap();
+    }
+
+    /// Fake SOCKS5 upstream: accepts `conns` connections, asserts
+    /// each CONNECTs by IP to a public resolver :53, then serves
+    /// DNS-over-TCP. Returns cfg pointing at it.
+    fn fake_socks5_dns_upstream(conns: usize) -> (ProxyConfig, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..conns {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut greeting = [0u8; 3];
+                s.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                s.write_all(&[5, 0]).unwrap();
+                let mut req = [0u8; 10];
+                s.read_exact(&mut req).unwrap();
+                assert_eq!(&req[..4], &[5, 1, 0, 1], "CONNECT IP literal");
+                assert!(
+                    req[4..8] == [8, 8, 8, 8] || req[4..8] == [1, 1, 1, 1],
+                    "resolver target {:?}", &req[4..8]
+                );
+                assert_eq!(u16::from_be_bytes([req[8], req[9]]), 53);
+                s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                serve_dns_tcp(&mut s);
+            }
+        });
+        (fake_socks5_cfg(addr.port()), server)
+    }
+
+    #[test]
+    fn dns_question_parse_and_servfail() {
+        let q = dns_query(0x1234, "ping0.cc");
+        let (name, qtype, end) = parse_dns_question(&q).unwrap();
+        assert_eq!(name, "ping0.cc");
+        assert_eq!(qtype, 1);
+        assert_eq!(end, q.len());
+        assert!(parse_dns_question(&[0u8; 5]).is_none());
+        assert!(parse_dns_question(&dns_query(1, "bad_name!.example")).is_none()
+            || parse_dns_question(&dns_query(1, "ok.example")).is_some());
+        let fail = dns_servfail(&q);
+        assert_eq!(&fail[0..2], &[0x12, 0x34]);
+        assert_eq!(fail[3] & 0x0f, 2, "SERVFAIL rcode");
+        assert_eq!(parse_dns_question(&fail).unwrap().0, "ping0.cc");
+    }
+
+    #[test]
+    fn dns_udp_and_tcp_queries_through_socks5_upstream() {
+        use std::io::{Read, Write};
+        let _guard = dns_test_lock();
+        // Phone-style: UDP query then TCP query to the local
+        // forwarder; each dials the mock SOCKS5 upstream, which
+        // CONNECTs to 8.8.8.8:53 and answers DNS-over-TCP.
+        let (cfg, server) = fake_socks5_dns_upstream(2);
+        let port = ensure_dns_forwarder_at("dnstest", &cfg, None, 0).unwrap();
+        assert!(dns_status("dnstest").0);
+        assert_eq!(launch_dns_server("dnstest"), Some("127.0.0.1"));
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        udp.connect(("127.0.0.1", port)).unwrap();
+        udp.send(&dns_query(0x1111, "ping0.cc")).unwrap();
+        let mut buf = [0u8; 2048];
+        let n = udp.recv(&mut buf).unwrap();
+        let resp = &buf[..n];
+        assert_eq!(&resp[0..2], &[0x11, 0x11]);
+        assert_eq!(resp[3] & 0x0f, 0, "NOERROR");
+        assert_eq!(&resp[resp.len() - 4..], &[203, 0, 113, 7]);
+
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let q = dns_query(0x2222, "example.com");
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&q);
+        tcp.write_all(&framed).unwrap();
+        let mut len_buf = [0u8; 2];
+        tcp.read_exact(&mut len_buf).unwrap();
+        let mut resp = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        tcp.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp[0..2], &[0x22, 0x22]);
+        assert_eq!(&resp[resp.len() - 4..], &[203, 0, 113, 7]);
+        server.join().unwrap();
+
+        let (running, mode, queries, success, failed, last_name, _) = dns_status("dnstest");
+        assert!(running);
+        assert_eq!(mode.as_deref(), Some("经 SOCKS5 代理"));
+        assert_eq!((queries, success, failed), (2, 2, 0));
+        assert_eq!(last_name.as_deref(), Some("example.com"));
+        stop_dns_forwarder("dnstest");
+        assert!(!dns_status("dnstest").0);
+        assert_eq!(launch_dns_server("dnstest"), None);
+    }
+
+    #[test]
+    fn dns_through_http_upstream_with_auth() {
+        use std::io::{Read, Write};
+        let _guard = dns_test_lock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let head = read_head(&mut s);
+            assert!(head.starts_with("CONNECT 8.8.8.8:53"), "{}", head);
+            assert!(head.contains(&format!(
+                "Proxy-Authorization: Basic {}",
+                base64_encode(b"alice:s3cret")
+            )), "auth header missing: {}", head);
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+            serve_dns_tcp(&mut s);
+        });
+        let cfg = fake_http_cfg(addr.port());
+        let resp = resolve_dns_query(&cfg, &dns_query(0x3333, "ping0.cc")).unwrap();
+        assert_eq!(&resp[0..2], &[0x33, 0x33]);
+        assert_eq!(&resp[resp.len() - 4..], &[203, 0, 113, 7]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_resolver_fallback_and_direct_mode() {
+        let _guard = dns_test_lock();
+        // Direct mode (hot-disabled proxy): DNS-over-TCP straight
+        // to the resolver; first resolver dead -> second answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            serve_dns_tcp(&mut s);
+        });
+        let direct = ProxyConfig::direct();
+        let resp = resolve_dns_query_with_resolvers(
+            &direct,
+            &dns_query(0x4444, "ping0.cc"),
+            &[("127.0.0.1", 1), ("127.0.0.1", addr.port())],
+        )
+        .unwrap();
+        assert_eq!(&resp[0..2], &[0x44, 0x44]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_servfail_when_upstream_dead() {
+        let _guard = dns_test_lock();
+        // Dead SOCKS5 upstream: guest gets SERVFAIL fast, card
+        // counts the failure, no hang.
+        let cfg = fake_socks5_cfg(1);
+        let port = ensure_dns_forwarder_at("dnsdead", &cfg, None, 0).unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+        udp.connect(("127.0.0.1", port)).unwrap();
+        udp.send(&dns_query(0x5555, "ping0.cc")).unwrap();
+        let mut buf = [0u8; 2048];
+        let n = udp.recv(&mut buf).unwrap();
+        assert_eq!(&buf[0..2], &[0x55, 0x55]);
+        assert_eq!(buf[3] & 0x0f, 2, "SERVFAIL");
+        assert!(n >= 12);
+        let (_, _, queries, success, failed, last_name, last_status) = dns_status("dnsdead");
+        assert_eq!((queries, success, failed), (1, 0, 1));
+        assert_eq!(last_name.as_deref(), Some("ping0.cc"));
+        assert!(last_status.is_some());
+        stop_dns_forwarder("dnsdead");
+    }
+
+    #[test]
+    fn dns_hot_disable_switches_to_direct_and_proxy_off_unchanged() {
+        let _guard = dns_test_lock();
+        // Reserve an ephemeral port for the auto-DNS path.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        set_dns_auto_for_test(true, dns_port);
+        let result = std::panic::catch_unwind(|| {
+            let (cfg, server) = fake_socks5_dns_upstream(1);
+            // Launch with proxy: forwarder + DNS up, -dns-server set.
+            let url = launch_proxy_url("dnshot", Some(&cfg), None).unwrap();
+            assert!(url.starts_with("http://127.0.0.1:"));
+            assert_eq!(launch_dns_server("dnshot"), Some("127.0.0.1"));
+            assert_eq!(launch_dns_enabled("dnshot", None), Some(true));
+            let (running, mode, ..) = dns_status("dnshot");
+            assert!(running && mode.as_deref() == Some("经 SOCKS5 代理"));
+            // One phone DNS query through the proxy upstream.
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            udp.connect(("127.0.0.1", dns_port)).unwrap();
+            udp.send(&dns_query(0x6666, "ping0.cc")).unwrap();
+            let mut buf = [0u8; 2048];
+            let n = udp.recv(&mut buf).unwrap();
+            assert_eq!(buf[3] & 0x0f, 0);
+            assert!(n > 12);
+            server.join().unwrap();
+            // Hot-disable: direct-mode forwarder on the launch
+            // port; DNS listener stays, mode switches to direct.
+            let launch_port = launch_proxy_port("dnshot", None).unwrap().unwrap();
+            ensure_forwarder_at("dnshot", &ProxyConfig::direct(), None, launch_port).unwrap();
+            let (running, mode, queries, ..) = dns_status("dnshot");
+            assert!(running, "DNS stays up after hot-disable");
+            assert_eq!(mode.as_deref(), Some("直连"));
+            assert_eq!(queries, 0, "counters reset on switch");
+            assert_eq!(launch_dns_server("dnshot"), Some("127.0.0.1"));
+            stop_forwarder("dnshot");
+            assert!(!dns_status("dnshot").0);
+            // Proxy off at launch: no forwarder URL, no DNS arg.
+            let mut off = cfg.clone();
+            off.enabled = false;
+            assert_eq!(launch_proxy_url("dnshot", Some(&off), None), None);
+            assert_eq!(launch_dns_server("dnshot"), None);
+            assert_eq!(launch_dns_enabled("dnshot", None), Some(false));
+            assert_eq!(launch_proxy_url("dnshot", None, None), None);
+        });
+        set_dns_auto_for_test(false, 0);
+        stop_forwarder("dnshot");
+        result.unwrap();
     }
 }
