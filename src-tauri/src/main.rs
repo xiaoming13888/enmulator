@@ -525,6 +525,18 @@ fn start_device_inner(
                 let guest = apply_guest_dns_live(&sdk, &serial, &id_boot, &device_dir_boot);
                 eprintln!("proxy guest DNS: {}", guest);
             }
+            // beta.159: Play sign-in black-screen fix on every
+            // boot of a Play phone (WebView/renderer/keyguard/
+            // PIN). Gated on the real store being installed so
+            // non-Play phones are untouched.
+            let vending = adb_bridge::shell(&sdk, &serial, "pm path com.android.vending")
+                .unwrap_or_default();
+            if play_store::classify_vending(&vending)
+                == play_store::VendingState::Installed
+            {
+                let summary = apply_play_sign_in_fix(&sdk, &serial);
+                eprintln!("[Play登录修复] 开机应用：{}", summary);
+            }
         });
     }
 
@@ -3592,8 +3604,14 @@ fn install_play_store_blocking(
     let gms_present = shell(&serial, "pm path com.google.android.gms").contains("package:");
     match play_store::decide(&vending, &abi, &sdk, gms_present) {
         play_store::PlayDecision::OpenExisting => {
+            // beta.159: fix the Use-password black screen before
+            // opening (WebView/renderer/keyguard/PIN), then open.
+            let fix_summary = apply_play_sign_in_fix(&sdk_path, &serial);
             let _ = shell(&serial, "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
-            return Ok("Play 商店已安装，已为你打开。".into());
+            return Ok(format!(
+                "Play 商店已安装，已为你打开。{}\n登录走到 Verify your purchases 时点 Use password，应出现密码/PIN 输入框；若仍黑屏，点「Play 登录黑屏修复/诊断」把诊断截图发给开发者。",
+                fix_summary
+            ));
         }
         play_store::PlayDecision::UnsupportedAbi => {
             return Err(play_store::stage_err("检查", &format!(
@@ -3913,14 +3931,17 @@ fn install_play_store_blocking(
             "dumpsys package com.android.vending | grep -m1 versionName",
         );
         let _ = shell(&serial, "pm enable com.android.vending");
+        // beta.159: sign-in black-screen fix before first open.
+        let fix_summary = apply_play_sign_in_fix(&sdk_path, &serial);
         let _ = shell(&serial, "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
         Ok(format!(
-            "Play 商店已安装（Magisk 模块，5 个文件哈希校验通过{}），手机已自动重启，图标应已出现在应用列表，已为你打开。注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。",
+            "Play 商店已安装（Magisk 模块，5 个文件哈希校验通过{}），手机已自动重启，图标应已出现在应用列表，已为你打开。{} 注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。",
             if version.trim().is_empty() {
                 String::new()
             } else {
                 format!("，{}", version.trim())
-            }
+            },
+            fix_summary
         ))
     } else {
         Err(play_store::stage_err("校验", &format!(
@@ -3929,6 +3950,112 @@ fn install_play_store_blocking(
             play_store::tail_lines(&install_log, 20)
         )))
     }
+}
+
+/// beta.159 Play sign-in black-screen fix runner: run every guest
+/// command, log each result, return the Chinese summary. See
+/// play_store::sign_in_fix_commands for the why. Never fatal.
+fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
+    let mut pin = play_store::PinOutcome::Failed;
+    let mut webview_selected = false;
+    for cmd in play_store::sign_in_fix_commands() {
+        let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
+            .unwrap_or((false, String::new()));
+        eprintln!(
+            "[Play登录修复] {} -> ok={} {}",
+            cmd,
+            ok,
+            play_store::tail_lines(&out, 2).replace('\n', " | ")
+        );
+        if cmd.starts_with("locksettings set-pin") {
+            pin = play_store::classify_pin_result(ok, &out);
+        }
+        if cmd.contains("set-webview-implementation") && ok {
+            webview_selected = true;
+        }
+    }
+    // Read back the selected WebView provider for the summary.
+    let wv = adb_bridge::shell(sdk_path, serial, "dumpsys webviewupdate")
+        .unwrap_or_default();
+    if wv.contains("Current WebView package") || wv.contains("com.google.android.webview")
+        || wv.contains("com.android.webview")
+    {
+        webview_selected = true;
+    }
+    let summary = play_store::sign_in_fix_summary(&pin, webview_selected);
+    eprintln!("[Play登录修复] {}", summary);
+    summary
+}
+
+/// beta.159 diagnostics button: apply the sign-in fix, then
+/// capture focus activity / WebView state / lockscreen state /
+/// filtered logcat, write it to the device log file and return
+/// it for the UI card — a recurrence becomes evidence.
+#[tauri::command]
+async fn play_sign_in_diagnostics(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        play_sign_in_diagnostics_blocking(&config, &store, &id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("Play 登录诊断内部错误（已拦截）：{}", e)),
+    }
+}
+
+fn play_sign_in_diagnostics_blocking(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    id: &str,
+) -> Result<String, String> {
+    let dev = store.get(id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再点「Play 登录黑屏修复/诊断」".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
+        return Err(format!(
+            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。",
+            serial
+        ));
+    }
+    let summary = apply_play_sign_in_fix(&sdk_path, &serial);
+    let mut report = String::new();
+    report.push_str(&summary);
+    report.push_str("\n\n");
+    report.push_str(&play_store::gpu_hint(&dev.perf.gpu_mode));
+    report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password，应出现密码/PIN 输入框（PIN 见上）；若仍黑屏，把下面这份诊断截图发给开发者。\n");
+    for cmd in play_store::diagnostics_commands() {
+        let out = adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
+        let shown = if cmd.starts_with("logcat") {
+            play_store::filter_sign_in_logcat(&out, 60)
+        } else if cmd.contains("mCurrentFocus") || cmd.contains("topResumedActivity") {
+            match play_store::parse_focus_activity(&out) {
+                Some(f) => format!("当前焦点 Activity：{}\n{}", f, out.trim()),
+                None => out.trim().to_string(),
+            }
+        } else {
+            play_store::tail_lines(&out, 25)
+        };
+        report.push_str(&format!("\n--- {} ---\n{}\n", cmd, shown.trim()));
+    }
+    // Persist next to the device so the log survives the modal.
+    let device_dir = store.devices_dir.join(id);
+    let _ = std::fs::create_dir_all(&device_dir);
+    let log_path = device_dir.join("play-signin-diagnostics.log");
+    if std::fs::write(&log_path, &report).is_ok() {
+        report.push_str(&format!("\n诊断已写入：{}", log_path.display()));
+    }
+    Ok(report)
 }
 
 /// Windows system proxy (WinINET) as a curl --proxy URL, when set.
@@ -4375,6 +4502,7 @@ fn main() {
             imei_module_status,
             install_imei_module,
             install_play_store,
+            play_sign_in_diagnostics,
             take_screenshot,
             bypass_detection,
             install_cert,

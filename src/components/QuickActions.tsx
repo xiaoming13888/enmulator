@@ -114,6 +114,20 @@ export default function QuickActions({
     }
   };
 
+
+  const handlePlaySignInDiagnostics = async () => {
+    mark('play_diag', 'loading');
+    setPlayResult('正在应用 Play 登录黑屏修复（WebView/渲染/锁屏确认/PIN）并抓取诊断…');
+    try {
+      const result = await invoke<string>('play_sign_in_diagnostics', { id: device_id });
+      setPlayResult(result);
+      mark('play_diag', 'done');
+    } catch (e: any) {
+      setPlayResult(`诊断失败：${e?.message ?? String(e)}`);
+      mark('play_diag', 'error');
+    }
+  };
+
   const btnClass = (key: string, activeClass = '') => {
     const s = states[key] || 'idle';
     return [
@@ -234,6 +248,17 @@ export default function QuickActions({
         >
           <span className="qa-btn-icon">🛍️</span>
           {states['play_store'] === 'loading' ? '安装 Play 商店中…' : '安装 Play 商店'}
+        </button>
+
+        {/* Play sign-in black-screen fix + diagnostics (beta.159) */}
+        <button
+          className={btnClass('play_diag')}
+          onClick={handlePlaySignInDiagnostics}
+          disabled={states['play_diag'] === 'loading'}
+          title="Play 登录走到 Verify your purchases 点 Use password 黑屏时点这里：启用并选定 WebView、渲染切 GL、启用锁屏确认、无锁屏密码时设 PIN 1234，并抓取焦点 Activity/WebView/日志诊断（显示在此并写入设备日志）。手机需运行中。"
+        >
+          <span className="qa-btn-icon">🩺</span>
+          {states['play_diag'] === 'loading' ? '修复诊断中…' : 'Play 登录黑屏修复/诊断'}
         </button>
 
         {/* Hide Root (Magisk DenyList) */}

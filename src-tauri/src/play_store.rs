@@ -674,6 +674,179 @@ impl Sha256 {
     }
 }
 
+// ── Play sign-in black-screen fix (beta.159) ──
+//
+// Real-device evidence 2026-12-25: Play opens, sign-in progresses
+// to "Verify your purchases instantly" (Use password / Use
+// biometrics), tapping Use password gives a persistent black
+// screen. That choice launches the device-credential confirmation
+// (BiometricPrompt DEVICE_CREDENTIAL / ConfirmDeviceCredential);
+// on a phone with no lockscreen credential set — and possibly a
+// disabled keyguard, a disabled/missing WebView provider (the
+// five-file delta ships no WebView), or host-GPU Vulkan rendering
+// trouble — the prompt activity can come up black. The fix is
+// applied on boot (Play phones only), when opening an installed
+// store, after a fresh install, and from the diagnostics button:
+// enable WebView providers + select one, force HWUI to the GL
+// (skiagl) renderer instead of Vulkan, re-enable the keyguard,
+// ensure a lockscreen PIN exists (1234, only when none is set —
+// an existing credential is never touched), and enable GMS/GSF/
+// vending. Every step is logged; diagnostics capture the focus
+// activity + webviewupdate + filtered logcat so a recurrence is
+// evidence, not another guess.
+
+/// Lockscreen PIN set only when the phone has no credential yet,
+/// so the Play "Use password" device-credential prompt has
+/// something to confirm against. Shown to the user whenever set.
+pub const FALLBACK_LOCK_PIN: &str = "1234";
+
+/// Guest commands for the sign-in fix, in order. Each is harmless
+/// when its package/prop is absent (failure is logged, not fatal).
+pub fn sign_in_fix_commands() -> Vec<String> {
+    vec![
+        // WebView provider present + enabled + selected. Select
+        // the AOSP provider first, then Google's: if Google's is
+        // absent the second command fails and AOSP stays selected.
+        "pm enable com.android.webview".into(),
+        "pm enable com.google.android.webview".into(),
+        "cmd webviewupdate set-webview-implementation com.android.webview".into(),
+        "cmd webviewupdate set-webview-implementation com.google.android.webview".into(),
+        // Force HWUI GL renderer (skiagl) instead of Vulkan
+        // (skiavk): host-GPU Vulkan in the emulator is a known
+        // black-surface source for prompt/WebView activities.
+        "setprop debug.hwui.renderer skiagl".into(),
+        // Keyguard must be enabled for the device-credential
+        // prompt to render at all.
+        "settings put secure lockscreen.disabled 0".into(),
+        "locksettings set-disabled false".into(),
+        // Ensure a lockscreen credential exists (no-op failure
+        // when one is already set; classified by the caller).
+        format!("locksettings set-pin {}", FALLBACK_LOCK_PIN),
+        // Google components enabled.
+        "pm enable com.google.android.gms".into(),
+        "pm enable com.google.android.gsf".into(),
+        "pm enable com.android.vending".into(),
+        // Restart the store so renderer/WebView changes apply.
+        "am force-stop com.android.vending".into(),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinOutcome {
+    /// We just set the fallback PIN (none existed).
+    SetByUs,
+    /// A credential already existed; untouched.
+    Existing,
+    Failed,
+}
+
+/// Classify `locksettings set-pin 1234` result. Success means no
+/// credential existed. Failure mentioning an existing/old
+/// credential means the user's own PIN/password is in place.
+pub fn classify_pin_result(ok: bool, output: &str) -> PinOutcome {
+    if ok {
+        return PinOutcome::SetByUs;
+    }
+    let lower = output.to_lowercase();
+    if lower.contains("already")
+        || lower.contains("old")
+        || lower.contains("existing")
+        || lower.contains("credential")
+    {
+        PinOutcome::Existing
+    } else {
+        PinOutcome::Failed
+    }
+}
+
+/// Chinese one-line summary of a fix run for the UI card/modal.
+pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
+    let pin_note = match pin {
+        PinOutcome::SetByUs => format!(
+            "原手机无锁屏密码，已设置锁屏 PIN {}（Play「Use password」确认时输入它；可在手机设置里改）",
+            FALLBACK_LOCK_PIN
+        ),
+        PinOutcome::Existing => {
+            "手机已有锁屏凭据，未改动（Play「Use password」时输入你自己的锁屏密码/PIN）".into()
+        }
+        PinOutcome::Failed => format!(
+            "锁屏 PIN 自动设置未成功：请在手机「设置→安全→屏幕锁定」手动设一个 PIN（如 {}），再回 Play 点 Use password",
+            FALLBACK_LOCK_PIN
+        ),
+    };
+    let webview_note = if webview_selected {
+        "WebView 已启用并选定"
+    } else {
+        "WebView 选定未确认（见诊断）"
+    };
+    format!(
+        "Play 登录黑屏修复已应用：{}，渲染已切 GL（skiagl，避开 Vulkan 黑屏），锁屏确认已启用；{}。",
+        webview_note, pin_note
+    )
+}
+
+/// GPU hint for diagnostics: host acceleration is the remaining
+/// suspect if the prompt still renders black.
+pub fn gpu_hint(gpu_mode: &str) -> String {
+    match gpu_mode {
+        "software" => "GPU 模式：软件渲染（swiftshader）——已是最稳的渲染路径，若仍黑屏请发诊断日志。".into(),
+        "auto" => "GPU 模式：自动。若「Use password」仍黑屏，可在性能卡把 GPU 改为「软件渲染」后重启手机再试。".into(),
+        _ => "GPU 模式：主机加速。若「Use password」仍黑屏，可在性能卡把 GPU 改为「软件渲染」（慢但最稳）后重启手机再试。".into(),
+    }
+}
+
+/// Current focus / top resumed activity from `dumpsys window
+/// windows` or `dumpsys activity activities` output — tells
+/// whether the black screen is BiometricPrompt/Keyguard, GMS
+/// sign-in, or the store itself.
+pub fn parse_focus_activity(dumpsys_output: &str) -> Option<String> {
+    for line in dumpsys_output.lines() {
+        let t = line.trim();
+        for key in ["mCurrentFocus=", "mFocusedApp=", "topResumedActivity="] {
+            if let Some(rest) = t.split(key).nth(1) {
+                let v = rest.trim().trim_end_matches('}').trim();
+                if !v.is_empty() && v != "null" {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Keep only sign-in-relevant logcat lines (GMS/WebView/Chromium/
+/// biometric/keyguard/crash), tail-capped for the UI card.
+pub fn filter_sign_in_logcat(logcat: &str, max_lines: usize) -> String {
+    const KEYS: [&str; 12] = [
+        "biometric", "keyguard", "confirmdevicecredential", "webview",
+        "chromium", "androidruntime", "fatal", "com.google.android.gms",
+        "com.android.vending", "credential", "vulkan", "egl",
+    ];
+    let kept: Vec<&str> = logcat
+        .lines()
+        .filter(|l| {
+            let lower = l.to_lowercase();
+            KEYS.iter().any(|k| lower.contains(k))
+        })
+        .collect();
+    let from = kept.len().saturating_sub(max_lines);
+    kept[from..].join("\n")
+}
+
+/// Guest commands captured by the diagnostics button.
+pub fn diagnostics_commands() -> Vec<&'static str> {
+    vec![
+        "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
+        "dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'",
+        "dumpsys webviewupdate",
+        "pm list packages | grep -i webview",
+        "locksettings get-disabled",
+        "getprop debug.hwui.renderer",
+        "dumpsys package com.android.vending | grep -m1 versionName",
+        "logcat -d -t 400",
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +1072,53 @@ mod tests {
         assert_eq!(stage_err("下载", " boom \n"), "【阶段：下载】boom");
         assert_eq!(tail_lines("a\n\nb\nc\n", 2), "b\nc");
         assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn sign_in_fix_covers_webview_renderer_keyguard_pin() {
+        let cmds = sign_in_fix_commands().join("\n");
+        assert!(cmds.contains("pm enable com.google.android.webview"));
+        assert!(cmds.contains("pm enable com.android.webview"));
+        assert!(cmds.contains("set-webview-implementation com.google.android.webview"));
+        assert!(cmds.contains("setprop debug.hwui.renderer skiagl"));
+        assert!(cmds.contains("lockscreen.disabled 0"));
+        assert!(cmds.contains("locksettings set-disabled false"));
+        assert!(cmds.contains(&format!("locksettings set-pin {}", FALLBACK_LOCK_PIN)));
+        assert!(cmds.contains("pm enable com.google.android.gms"));
+        // AOSP WebView selected before Google's so an absent
+        // Google provider cannot leave nothing selected.
+        let pos = |k: &str| cmds.find(k).unwrap();
+        assert!(pos("set-webview-implementation com.android.webview")
+            < pos("set-webview-implementation com.google.android.webview"));
+    }
+
+    #[test]
+    fn pin_outcome_classification() {
+        assert_eq!(classify_pin_result(true, "Pin set"), PinOutcome::SetByUs);
+        assert_eq!(
+            classify_pin_result(false, "java.lang.IllegalStateException: credential already set"),
+            PinOutcome::Existing
+        );
+        assert_eq!(classify_pin_result(false, "unknown command"), PinOutcome::Failed);
+        let s = sign_in_fix_summary(&PinOutcome::SetByUs, true);
+        assert!(s.contains(FALLBACK_LOCK_PIN) && s.contains("Use password"));
+        assert!(sign_in_fix_summary(&PinOutcome::Existing, false).contains("未改动"));
+    }
+
+    #[test]
+    fn focus_activity_and_logcat_filter() {
+        let win = "  mCurrentFocus=Window{abc u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}\n";
+        assert!(parse_focus_activity(win).unwrap().contains("BiometricPromptActivity"));
+        let act = "    topResumedActivity=ActivityRecord{x u0 com.google.android.gms/.auth.uiflows.addaccount.PreAddAccountActivity t1}\n";
+        assert!(parse_focus_activity(act).unwrap().contains("PreAddAccountActivity"));
+        assert_eq!(parse_focus_activity("mCurrentFocus=null"), None);
+        assert_eq!(parse_focus_activity(""), None);
+        let log = "I noise line\nE AndroidRuntime: FATAL EXCEPTION\nI Keyguard: showing\nI other\n";
+        let f = filter_sign_in_logcat(log, 10);
+        assert!(f.contains("FATAL") && f.contains("Keyguard") && !f.contains("noise"));
+        assert!(gpu_hint("host").contains("软件渲染"));
+        assert!(gpu_hint("software").contains("软件渲染"));
+        assert!(diagnostics_commands().iter().any(|c| c.contains("webviewupdate")));
+        assert!(diagnostics_commands().iter().any(|c| c.contains("mCurrentFocus")));
     }
 }
