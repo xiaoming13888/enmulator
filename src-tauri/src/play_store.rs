@@ -726,6 +726,13 @@ pub fn sign_in_fix_commands() -> Vec<String> {
         "pm enable com.google.android.gms".into(),
         "pm enable com.google.android.gsf".into(),
         "pm enable com.android.vending".into(),
+        // beta.159: the Google app (Velvet) in the google_apis
+        // image crashes on boot once the Play delta lands
+        // ("Google stopping" popup, user report 2026-12-25).
+        // It is not part of the five-file delta and not needed
+        // for Play sign-in; disable it so no crash dialog shows.
+        "am force-stop com.google.android.googlequicksearchbox".into(),
+        "pm disable com.google.android.googlequicksearchbox".into(),
         // Restart the store so renderer/WebView changes apply.
         "am force-stop com.android.vending".into(),
     ]
@@ -780,7 +787,7 @@ pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
         "WebView 选定未确认（见诊断）"
     };
     format!(
-        "Play 登录黑屏修复已应用：{}，渲染已切 GL（skiagl，避开 Vulkan 黑屏），锁屏确认已启用；{}。",
+        "Play 登录黑屏修复已应用：{}，渲染已切 GL（skiagl，避开 Vulkan 黑屏），锁屏确认已启用，已禁用开机崩溃的 Google 应用（消除「Google stopping」弹窗）；{}。",
         webview_note, pin_note
     )
 }
@@ -843,6 +850,7 @@ pub fn diagnostics_commands() -> Vec<&'static str> {
         "locksettings get-disabled",
         "getprop debug.hwui.renderer",
         "dumpsys package com.android.vending | grep -m1 versionName",
+        "pm list packages -d | grep googlequicksearchbox; dumpsys package com.google.android.googlequicksearchbox | grep -E -m2 'versionName|enabled='",
         "logcat -d -t 400",
     ]
 }
@@ -1085,6 +1093,7 @@ mod tests {
         assert!(cmds.contains("locksettings set-disabled false"));
         assert!(cmds.contains(&format!("locksettings set-pin {}", FALLBACK_LOCK_PIN)));
         assert!(cmds.contains("pm enable com.google.android.gms"));
+        assert!(cmds.contains("pm disable com.google.android.googlequicksearchbox"));
         // AOSP WebView selected before Google's so an absent
         // Google provider cannot leave nothing selected.
         let pos = |k: &str| cmds.find(k).unwrap();
