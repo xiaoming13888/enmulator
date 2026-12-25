@@ -367,6 +367,7 @@ pub fn launch_proxy_url(
         // (unchanged direct DNS); stop a DNS forwarder we own so
         // it cannot keep answering with a stale upstream.
         stop_dns_forwarder(device_id);
+        clear_guest_dns_state(device_id);
         note_launch_proxy(device_id, None, device_dir);
         note_launch_dns(device_id, false, device_dir);
         return None;
@@ -703,7 +704,21 @@ pub fn recover_forwarder_if_dead(
     }
 }
 
-// ── Local DNS forwarder (beta.157) ──
+// ── Local DNS forwarder (beta.157, guest path beta.158) ──
+//
+// beta.158 evidence: beta.157 forwarder ran on 127.0.0.1:53
+// with -dns-server 127.0.0.1 and the upstream self-test passed
+// 8/8, yet the phone made ZERO DNS queries to it and Chrome
+// reported DNS_PROBE_FINISHED_BAD_CONFIG. So the guest query
+// never arrived: either the emulator NAT delivers it on a
+// non-loopback interface, or the guest resolver never used
+// the virtual DNS (Private DNS/DoT bypass, stale net.dns1).
+// Multi-layer fix: bind 0.0.0.0:53 UDP+TCP; on boot (and on
+// hot-apply/watchdog recovery) force guest Private DNS off
+// and point the guest resolver at the host alias 10.0.2.2 via
+// ndc setnetdns (netId discovery) + setprop fallback; keep
+// -dns-server 127.0.0.1; self-test through the listener on
+// start, counted separately from phone queries.
 //
 // Evidence 2026-12-25: proxy card showed only the 5 host
 // self-test connections (api.ipify.org), phone Chrome reported
@@ -734,6 +749,19 @@ pub fn recover_forwarder_if_dead(
 pub const DNS_RESOLVERS: [(&str, u16); 2] = [("8.8.8.8", 53), ("1.1.1.1", 53)];
 /// The `-dns-server` value passed to the emulator.
 pub const DNS_SERVER_ARG: &str = "127.0.0.1";
+/// beta.158: bind address of the DNS forwarder. 0.0.0.0, not
+/// 127.0.0.1: guest NAT (10.0.2.2) traffic may arrive on a
+/// non-loopback host interface and a loopback-only listener
+/// never sees it (beta.157: 0 phone queries).
+pub const DNS_BIND_ADDR: &str = "0.0.0.0";
+/// Host alias as seen from inside the guest; the guest
+/// resolver is pointed here so queries land on DNS_BIND_ADDR.
+pub const GUEST_DNS_HOST: &str = "10.0.2.2";
+/// Self-test query name: unique (cannot collide with a phone
+/// query) and under .invalid, so the upstream answer is a
+/// fast NXDOMAIN — any non-SERVFAIL response proves the
+/// forwarder + upstream path end to end.
+pub const DNS_SELFTEST_NAME: &str = "laiyu-dns-selftest.invalid";
 const DNS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Auto-start DNS with the connection forwarder. Off under
@@ -954,17 +982,25 @@ pub fn resolve_dns_query(cfg: &ProxyConfig, query: &[u8]) -> Result<Vec<u8>, Pro
 
 #[derive(Default)]
 pub struct DnsStats {
+    /// Phone (guest) queries only; self-tests are separate.
     pub query_count: u64,
     pub success_count: u64,
     pub failed_count: u64,
     pub last_name: Option<String>,
     pub last_status: Option<String>,
+    /// beta.158 listener self-tests (not phone queries).
+    pub selftest_count: u64,
+    pub selftest_success_count: u64,
+    pub selftest_last_status: Option<String>,
 }
 
 struct DnsShared {
     owner: String,
     cfg: ProxyConfig,
     log_dir: Option<PathBuf>,
+    /// Query IDs of in-flight listener self-tests, so their
+    /// queries are counted separately from phone queries.
+    selftest_ids: std::collections::HashSet<u16>,
 }
 
 struct DnsService {
@@ -1005,27 +1041,43 @@ fn dns_handle_query(
     query: &[u8],
 ) -> Option<Vec<u8>> {
     let (name, _qtype, _end) = parse_dns_question(query)?;
-    let (cfg, log_dir) = {
-        let sh = shared.lock().unwrap();
-        (sh.cfg.clone(), sh.log_dir.clone())
+    let query_id = u16::from_be_bytes([query[0], query[1]]);
+    let (cfg, log_dir, is_selftest) = {
+        let mut sh = shared.lock().unwrap();
+        let is_selftest = name == DNS_SELFTEST_NAME
+            && sh.selftest_ids.remove(&query_id);
+        (sh.cfg.clone(), sh.log_dir.clone(), is_selftest)
     };
     {
         let mut st = stats.lock().unwrap();
-        st.query_count += 1;
-        st.last_name = Some(name.clone());
+        if is_selftest {
+            st.selftest_count += 1;
+        } else {
+            st.query_count += 1;
+            st.last_name = Some(name.clone());
+        }
     }
     match resolve_dns_query(&cfg, query) {
         Ok(resp) => {
             let mut st = stats.lock().unwrap();
-            st.success_count += 1;
-            st.last_status = Some("成功".into());
+            if is_selftest {
+                st.selftest_success_count += 1;
+                st.selftest_last_status = Some("成功".into());
+            } else {
+                st.success_count += 1;
+                st.last_status = Some("成功".into());
+            }
             Some(resp)
         }
         Err(e) => {
             {
                 let mut st = stats.lock().unwrap();
-                st.failed_count += 1;
-                st.last_status = Some(e.code.to_string());
+                if is_selftest {
+                    st.selftest_last_status = Some(e.code.to_string());
+                } else {
+                    st.failed_count += 1;
+                    st.last_status = Some(e.code.to_string());
+                }
             }
             proxy_log(
                 log_dir.as_deref(),
@@ -1054,7 +1106,7 @@ fn bind_dns_sockets(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let udp = match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+        let udp = match std::net::UdpSocket::bind((DNS_BIND_ADDR, port)) {
             Ok(u) => u,
             Err(e) => {
                 last_err = e.to_string();
@@ -1062,7 +1114,7 @@ fn bind_dns_sockets(
             }
         };
         let bound_port = udp.local_addr().map(|a| a.port()).unwrap_or(port);
-        match TcpListener::bind(("127.0.0.1", bound_port)) {
+        match TcpListener::bind((DNS_BIND_ADDR, bound_port)) {
             Ok(tcp) => return Ok((udp, tcp, bound_port)),
             Err(e) => last_err = e.to_string(),
         }
@@ -1071,7 +1123,7 @@ fn bind_dns_sockets(
 }
 
 /// Start/update the global DNS forwarder for `device_id` with
-/// upstream `cfg` on the production port (127.0.0.1:53).
+/// upstream `cfg` on the production port (0.0.0.0:53).
 pub fn ensure_dns_forwarder(
     device_id: &str,
     cfg: &ProxyConfig,
@@ -1092,6 +1144,14 @@ pub fn ensure_dns_forwarder_at(
     port: u16,
 ) -> Result<u16, String> {
     let mut log_line: Option<String> = None;
+    // beta.158: (shared, stats, bound_port) when this call
+    // started or switched the listener -> run one self-test
+    // query through it (production port only, see below).
+    let mut selftest: Option<(
+        Arc<Mutex<DnsShared>>,
+        Arc<Mutex<DnsStats>>,
+        u16,
+    )> = None;
     let result = {
         let mut reg = dns_registry().lock().unwrap();
         let running = reg
@@ -1108,7 +1168,8 @@ pub fn ensure_dns_forwarder_at(
                     || cfg_fingerprint(&sh.cfg) != cfg_fingerprint(cfg);
                 if changed {
                     log_line = Some(format!(
-                        "[DNS转发切换] 127.0.0.1:{} 改为{}解析（上游 {}:{}，账号{}；DNS 转发是全局单例，多台手机不同代理时以最后启动/应用的为准）",
+                        "[DNS转发切换] {}:{} 改为{}解析（上游 {}:{}，账号{}；DNS 转发是全局单例，多台手机不同代理时以最后启动/应用的为准）",
+                        DNS_BIND_ADDR,
                         bound_port,
                         dns_mode_label(cfg),
                         cfg.host.trim(),
@@ -1123,6 +1184,7 @@ pub fn ensure_dns_forwarder_at(
             };
             if changed {
                 *svc.stats.lock().unwrap() = DnsStats::default();
+                selftest = Some((svc.shared.clone(), svc.stats.clone(), bound_port));
             }
             reg.last_error = None;
             Ok(bound_port)
@@ -1139,6 +1201,7 @@ pub fn ensure_dns_forwarder_at(
                         owner: device_id.to_string(),
                         cfg: cfg.clone(),
                         log_dir: device_dir.map(|d| d.to_path_buf()),
+                        selftest_ids: std::collections::HashSet::new(),
                     }));
                     let stats = Arc::new(Mutex::new(DnsStats::default()));
                     // UDP loop: one thread per query so a slow
@@ -1274,6 +1337,7 @@ pub fn ensure_dns_forwarder_at(
                             threads_alive.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
+                    selftest = Some((shared.clone(), stats.clone(), bound_port));
                     reg.service = Some(DnsService {
                         port: bound_port,
                         shutdown,
@@ -1283,8 +1347,10 @@ pub fn ensure_dns_forwarder_at(
                     });
                     reg.last_error = None;
                     log_line = Some(format!(
-                        "[DNS转发启动] 127.0.0.1:{} UDP+TCP → {} DNS-over-TCP {}:{} / {}:{}（上游 {}:{}，账号{}）",
+                        "[DNS转发启动] {}:{} UDP+TCP（手机经 {} 访问）→ {} DNS-over-TCP {}:{} / {}:{}（上游 {}:{}，账号{}）",
+                        DNS_BIND_ADDR,
                         bound_port,
+                        GUEST_DNS_HOST,
                         dns_mode_label(cfg),
                         DNS_RESOLVERS[0].0,
                         DNS_RESOLVERS[0].1,
@@ -1298,8 +1364,8 @@ pub fn ensure_dns_forwarder_at(
                 }
                 Err(e) => {
                     let msg = format!(
-                        "本地 DNS 转发器监听 127.0.0.1:{} 失败：{}（53 端口可能被其他程序占用；手机将不带本地 DNS 启动，DNS 仍走电脑默认解析）",
-                        port, e
+                        "本地 DNS 转发器监听 {}:{} 失败：{}（53 端口可能被其他程序占用；手机将不带本地 DNS 启动，DNS 仍走电脑默认解析）",
+                        DNS_BIND_ADDR, port, e
                     );
                     // Log only when the failure changes, so the
                     // 5s watchdog retry cannot flood proxy.log.
@@ -1320,7 +1386,125 @@ pub fn ensure_dns_forwarder_at(
     if let Some(line) = log_line {
         proxy_log(device_dir, &line);
     }
+    // beta.158: one self-test query through the listener on
+    // start/switch, production port only (unit tests call
+    // run_dns_self_test explicitly on ephemeral ports, so
+    // their mock upstream connection counts stay exact).
+    // Counted separately from phone queries on the card.
+    if result.is_ok() && !cfg!(test) {
+        if let Some((shared, stats, bound_port)) = selftest {
+            if bound_port == 53 {
+                let log_dir = device_dir.map(|d| d.to_path_buf());
+                std::thread::spawn(move || {
+                    let _ = run_dns_self_test(&shared, &stats, bound_port, log_dir.as_deref());
+                });
+            }
+        }
+    }
     result
+}
+
+/// Build a plain A/IN DNS query packet.
+pub fn build_dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut q = Vec::with_capacity(12 + name.len() + 6);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00]); // RD
+    q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        q.push(label.len().min(63) as u8);
+        q.extend_from_slice(&label.as_bytes()[..label.len().min(63)]);
+    }
+    q.push(0);
+    q.extend_from_slice(&[0, 1, 0, 1]); // A IN
+    q
+}
+
+/// beta.158: send one self-test query to the local DNS
+/// listener (127.0.0.1:<port> UDP) and wait for the answer.
+/// The query ID is registered first so the handler counts it
+/// as a self-test, never as a phone query. Ok(()) = a DNS
+/// response came back through the forwarder + upstream
+/// (NXDOMAIN for the .invalid name is the expected success).
+pub fn run_dns_self_test(
+    shared: &Mutex<DnsShared>,
+    stats: &Mutex<DnsStats>,
+    port: u16,
+    log_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let id = ((nanos ^ (nanos >> 16) ^ ((port as u64) << 8)) & 0xffff) as u16;
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.selftest_ids.insert(id);
+    }
+    let query = build_dns_query(id, DNS_SELFTEST_NAME);
+    let outcome = (|| -> Result<u8, String> {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0")
+            .map_err(|e| format!("自测 socket 创建失败：{}", e))?;
+        udp.set_read_timeout(Some(std::time::Duration::from_secs(8)))
+            .map_err(|e| e.to_string())?;
+        udp.connect(("127.0.0.1", port))
+            .map_err(|e| format!("自测连接 127.0.0.1:{} 失败：{}", port, e))?;
+        udp.send(&query)
+            .map_err(|e| format!("自测查询发送失败：{}", e))?;
+        let mut buf = [0u8; 2048];
+        let n = udp.recv(&mut buf)
+            .map_err(|e| format!("自测查询无响应（{}）", e))?;
+        if n < 12 || buf[0..2] != query[0..2] {
+            return Err("自测响应异常（长度/ID 不匹配）".into());
+        }
+        Ok(buf[3] & 0x0f)
+    })();
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.selftest_ids.remove(&id);
+    }
+    match outcome {
+        Ok(rcode) if rcode != 2 => {
+            proxy_log(log_dir, &format!(
+                "[DNS自测] 成功：127.0.0.1:{} 转发器+上游解析通路正常（{} 返回 rcode={}，预期 NXDOMAIN=3）；此为自测、不计入手机 DNS 查询",
+                port, DNS_SELFTEST_NAME, rcode));
+            Ok(())
+        }
+        Ok(_) => {
+            let msg = "自测返回 SERVFAIL：转发器在监听，但经上游解析失败".to_string();
+            proxy_log(log_dir, &format!("[DNS自测] 失败：{}", msg));
+            Err(msg)
+        }
+        Err(e) => {
+            {
+                let mut st = stats.lock().unwrap();
+                if st.selftest_last_status.is_none() {
+                    st.selftest_last_status = Some("自测无响应".into());
+                }
+            }
+            proxy_log(log_dir, &format!("[DNS自测] 失败：{}", e));
+            Err(e)
+        }
+    }
+}
+
+/// Self-test the running listener for `device_id` (tests +
+/// diagnostics). Err when no listener is running for it.
+pub fn dns_self_test_now(device_id: &str) -> Result<(), String> {
+    let (shared, stats, port, log_dir) = {
+        let reg = dns_registry().lock().unwrap();
+        let svc = reg.service.as_ref()
+            .filter(|s| s.threads_alive.load(Ordering::Relaxed) > 0)
+            .ok_or("本地 DNS 转发器未运行")?;
+        let (owner, log_dir) = {
+            let sh = svc.shared.lock().unwrap();
+            (sh.owner.clone(), sh.log_dir.clone())
+        };
+        if owner != device_id {
+            return Err("本地 DNS 转发正被另一台手机占用".into());
+        }
+        (svc.shared.clone(), svc.stats.clone(), svc.port, log_dir)
+    };
+    run_dns_self_test(&shared, &stats, port, log_dir.as_deref())
 }
 
 /// Stop the DNS forwarder if `device_id` owns it.
@@ -1346,12 +1530,27 @@ pub fn stop_dns_forwarder(device_id: &str) {
     }
 }
 
-/// DNS state for the proxy card: (running for this device,
-/// mode label, query count, success, failed, last queried
-/// name, last status/error). No credentials.
-pub fn dns_status(
-    device_id: &str,
-) -> (bool, Option<String>, u64, u64, u64, Option<String>, Option<String>) {
+/// DNS state for the proxy card. No credentials.
+#[derive(Debug, Clone, Default)]
+pub struct DnsStatus {
+    pub running: bool,
+    pub mode: Option<String>,
+    /// Phone (guest) queries only.
+    pub query_count: u64,
+    pub success_count: u64,
+    pub failed_count: u64,
+    pub last_name: Option<String>,
+    pub last_status: Option<String>,
+    /// beta.158 listener self-tests, counted separately.
+    pub selftest_count: u64,
+    pub selftest_success_count: u64,
+    pub selftest_last_status: Option<String>,
+    /// beta.158 guest-side DNS applied state summary.
+    pub guest_state: Option<String>,
+}
+
+pub fn dns_status(device_id: &str) -> DnsStatus {
+    let guest_state = guest_dns_state(device_id);
     let reg = dns_registry().lock().unwrap();
     if let Some(svc) = &reg.service {
         if svc.threads_alive.load(Ordering::Relaxed) > 0 {
@@ -1361,32 +1560,36 @@ pub fn dns_status(
             };
             if owner == device_id {
                 let st = svc.stats.lock().unwrap();
-                return (
-                    true,
-                    Some(mode),
-                    st.query_count,
-                    st.success_count,
-                    st.failed_count,
-                    st.last_name.clone(),
-                    st.last_status.clone(),
-                );
+                return DnsStatus {
+                    running: true,
+                    mode: Some(mode),
+                    query_count: st.query_count,
+                    success_count: st.success_count,
+                    failed_count: st.failed_count,
+                    last_name: st.last_name.clone(),
+                    last_status: st.last_status.clone(),
+                    selftest_count: st.selftest_count,
+                    selftest_success_count: st.selftest_success_count,
+                    selftest_last_status: st.selftest_last_status.clone(),
+                    guest_state,
+                };
             }
-            return (
-                false,
-                Some("其他手机占用".into()),
-                0,
-                0,
-                0,
-                None,
-                Some("本地 DNS 转发（127.0.0.1:53）正被另一台手机的代理占用；启动/重新应用这台手机的代理会切换过来".into()),
-            );
+            return DnsStatus {
+                running: false,
+                mode: Some("其他手机占用".into()),
+                last_status: Some("本地 DNS 转发（0.0.0.0:53）正被另一台手机的代理占用；启动/重新应用这台手机的代理会切换过来".into()),
+                guest_state,
+                ..DnsStatus::default()
+            };
         }
     }
     match &reg.last_error {
-        Some((owner, err)) if owner == device_id => {
-            (false, None, 0, 0, 0, None, Some(err.clone()))
-        }
-        _ => (false, None, 0, 0, 0, None, None),
+        Some((owner, err)) if owner == device_id => DnsStatus {
+            last_status: Some(err.clone()),
+            guest_state,
+            ..DnsStatus::default()
+        },
+        _ => DnsStatus { guest_state, ..DnsStatus::default() },
     }
 }
 
@@ -1394,7 +1597,7 @@ pub fn dns_status(
 /// running for this device. None = launch without it (proxy
 /// off, or 53 bind failed: unchanged host-default DNS).
 pub fn launch_dns_server(device_id: &str) -> Option<&'static str> {
-    if dns_status(device_id).0 {
+    if dns_status(device_id).running {
         Some(DNS_SERVER_ARG)
     } else {
         None
@@ -1421,10 +1624,13 @@ pub fn note_launch_dns(
         .insert(device_id.to_string(), enabled);
     proxy_log(
         device_dir,
-        if enabled {
-            "[启动DNS] 本地转发 127.0.0.1"
+        &if enabled {
+            format!(
+                "[启动DNS] 本地转发 -dns-server {}，监听 {}:53 UDP+TCP，客机 DNS {}（开机后另经 adb 关闭 Private DNS 并 setnetdns）",
+                DNS_SERVER_ARG, DNS_BIND_ADDR, GUEST_DNS_HOST
+            )
         } else {
-            "[启动DNS] 无"
+            "[启动DNS] 无".to_string()
         },
     );
 }
@@ -1446,6 +1652,205 @@ pub fn launch_dns_enabled(
         }
     }
     None
+}
+
+// ── Guest-side DNS apply (beta.158) ──
+//
+// -dns-server alone did not move the guest resolver in
+// beta.157 (0 queries reached the forwarder). On boot /
+// hot-apply / watchdog recovery, force the guest side too:
+// Private DNS (DoT) off so it cannot bypass the system
+// resolver, then point the resolver at the host alias
+// 10.0.2.2 (where the 0.0.0.0:53 forwarder listens) via
+// `ndc resolver setnetdns` with netId discovery, falling
+// back to setprop net.dns1. Every step is logged to
+// proxy.log and summarized for the proxy card. No
+// credentials are involved or logged.
+
+fn guest_dns_states() -> &'static Mutex<HashMap<String, String>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn guest_dns_state(device_id: &str) -> Option<String> {
+    guest_dns_states().lock().unwrap().get(device_id).cloned()
+}
+
+pub fn clear_guest_dns_state(device_id: &str) {
+    guest_dns_states().lock().unwrap().remove(device_id);
+}
+
+/// Candidate netIds from `ndc network list` and
+/// `dumpsys connectivity` output. Pure, unit-tested.
+/// Emulator default network is usually 100; callers append
+/// it as a fallback candidate.
+pub fn parse_net_ids(ndc_list: &str, dumpsys: &str) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut push = |id: u32, out: &mut Vec<u32>| {
+        if id >= 100 && id < 100000 && !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    // `ndc network list` prints one netId per line (some
+    // builds prefix lines); take standalone numbers.
+    for tok in ndc_list.split(|c: char| !c.is_ascii_digit()) {
+        if let Ok(id) = tok.parse::<u32>() {
+            push(id, &mut out);
+        }
+    }
+    // dumpsys connectivity: "netId: 100" / "NetworkAgentInfo
+    // [WIFI () - 100]" / "network: 100" shapes.
+    for line in dumpsys.lines() {
+        let lower = line.to_ascii_lowercase();
+        for key in ["netid:", "netid =", "networkagentinfo"] {
+            if let Some(pos) = lower.find(key) {
+                let rest = &line[pos + key.len()..];
+                for tok in rest.split(|c: char| !c.is_ascii_digit()) {
+                    if let Ok(id) = tok.parse::<u32>() {
+                        push(id, &mut out);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ndc_output_ok(out: &str) -> bool {
+    let lower = out.to_ascii_lowercase();
+    !lower.contains("error")
+        && !lower.contains("unknown command")
+        && !lower.contains("usage:")
+        && !lower.contains("failed")
+        && !lower.contains("exception")
+}
+
+/// Apply guest DNS settings through `run` (adb shell in
+/// production, a fake in tests). Returns + stores + logs a
+/// Chinese summary for the proxy card.
+pub fn apply_guest_dns<F: FnMut(&str) -> Result<String, String>>(
+    device_id: &str,
+    device_dir: Option<&std::path::Path>,
+    run: &mut F,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let log = |line: String| proxy_log(device_dir, &line);
+
+    // 1. Private DNS (DoT) off: it bypasses the system
+    //    resolver entirely, so guest queries would never
+    //    reach 10.0.2.2 / the virtual DNS.
+    match run("settings put global private_dns_mode off") {
+        Ok(_) => {
+            let readback = run("settings get global private_dns_mode")
+                .map(|o| o.trim().to_string())
+                .unwrap_or_default();
+            if readback == "off" {
+                parts.push("Private DNS 已关".into());
+                log("[客机DNS] private_dns_mode=off（回读确认）".into());
+            } else {
+                parts.push(format!("Private DNS 关闭未确认（回读「{}」）", readback));
+                log(format!("[客机DNS] private_dns_mode 关闭回读为「{}」", readback));
+            }
+        }
+        Err(e) => {
+            parts.push("Private DNS 关闭失败".into());
+            log(format!("[客机DNS] private_dns_mode 关闭失败：{}", e.trim()));
+        }
+    }
+
+    // 2. Resolver -> host alias via ndc setnetdns, netIds
+    //    discovered from the guest, 100 as fallback.
+    let ndc_list = run("ndc network list").unwrap_or_default();
+    let dumpsys = run(
+        "dumpsys connectivity | grep -iE 'netid|DnsAddresses|NetworkAgentInfo' | head -50",
+    )
+    .unwrap_or_default();
+    let mut candidates = parse_net_ids(&ndc_list, &dumpsys);
+    if !candidates.contains(&100) {
+        candidates.push(100);
+    }
+    log(format!(
+        "[客机DNS] netId 候选 {:?}（ndc network list / dumpsys connectivity 发现）",
+        candidates
+    ));
+    let mut applied_net: Option<u32> = None;
+    for net_id in &candidates {
+        let cmd = format!(
+            "ndc resolver setnetdns {} \"\" {}",
+            net_id, GUEST_DNS_HOST
+        );
+        match run(&cmd) {
+            Ok(out) if ndc_output_ok(&out) => {
+                log(format!(
+                    "[客机DNS] setnetdns netId={} → {} 成功{}",
+                    net_id,
+                    GUEST_DNS_HOST,
+                    if out.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{}）", out.trim())
+                    }
+                ));
+                applied_net = Some(*net_id);
+                break;
+            }
+            Ok(out) => log(format!(
+                "[客机DNS] setnetdns netId={} 被拒绝：{}",
+                net_id,
+                out.trim()
+            )),
+            Err(e) => log(format!(
+                "[客机DNS] setnetdns netId={} 失败：{}",
+                net_id,
+                e.trim()
+            )),
+        }
+    }
+    // Interface-level variant as a second string to the bow.
+    let if_cmd = format!("ndc resolver setifdns eth0 \"\" {}", GUEST_DNS_HOST);
+    match run(&if_cmd) {
+        Ok(out) if ndc_output_ok(&out) => {
+            log(format!("[客机DNS] setifdns eth0 → {} 成功", GUEST_DNS_HOST));
+            if applied_net.is_none() {
+                parts.push(format!("客机 DNS 已指向 {}（setifdns eth0）", GUEST_DNS_HOST));
+            }
+        }
+        Ok(out) => log(format!("[客机DNS] setifdns eth0 被拒绝：{}", out.trim())),
+        Err(e) => log(format!("[客机DNS] setifdns eth0 失败：{}", e.trim())),
+    }
+    match applied_net {
+        Some(net_id) => parts.push(format!(
+            "客机 DNS 已指向 {}（setnetdns netId={}）",
+            GUEST_DNS_HOST, net_id
+        )),
+        None if !parts.iter().any(|p| p.contains("setifdns")) => {
+            parts.push("setnetdns 未成功（靠 setprop 兜底）".into())
+        }
+        None => {}
+    }
+    if let Some(net_id) = applied_net {
+        let _ = run(&format!("ndc resolver flushnetdns {}", net_id));
+    }
+
+    // 3. setprop fallback (older resolver paths read these).
+    let _ = run(&format!("setprop net.dns1 {}", GUEST_DNS_HOST));
+    let _ = run(&format!("setprop net.eth0.dns1 {}", GUEST_DNS_HOST));
+    let dns1 = run("getprop net.dns1")
+        .map(|o| o.trim().to_string())
+        .unwrap_or_default();
+    log(format!("[客机DNS] net.dns1 回读「{}」", dns1));
+    if dns1 == GUEST_DNS_HOST {
+        parts.push(format!("net.dns1={}", GUEST_DNS_HOST));
+    }
+
+    let summary = parts.join("；");
+    log(format!("[客机DNS] 应用结果：{}", summary));
+    guest_dns_states()
+        .lock()
+        .unwrap()
+        .insert(device_id.to_string(), summary.clone());
+    summary
 }
 
 /// Parse an HTTP proxy request head. Returns (is_connect,
@@ -3858,7 +4263,7 @@ mod tests {
         // CONNECTs to 8.8.8.8:53 and answers DNS-over-TCP.
         let (cfg, server) = fake_socks5_dns_upstream(2);
         let port = ensure_dns_forwarder_at("dnstest", &cfg, None, 0).unwrap();
-        assert!(dns_status("dnstest").0);
+        assert!(dns_status("dnstest").running);
         assert_eq!(launch_dns_server("dnstest"), Some("127.0.0.1"));
 
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3887,13 +4292,14 @@ mod tests {
         assert_eq!(&resp[resp.len() - 4..], &[203, 0, 113, 7]);
         server.join().unwrap();
 
-        let (running, mode, queries, success, failed, last_name, _) = dns_status("dnstest");
-        assert!(running);
-        assert_eq!(mode.as_deref(), Some("经 SOCKS5 代理"));
-        assert_eq!((queries, success, failed), (2, 2, 0));
-        assert_eq!(last_name.as_deref(), Some("example.com"));
+        let st = dns_status("dnstest");
+        assert!(st.running);
+        assert_eq!(st.mode.as_deref(), Some("经 SOCKS5 代理"));
+        assert_eq!((st.query_count, st.success_count, st.failed_count), (2, 2, 0));
+        assert_eq!(st.last_name.as_deref(), Some("example.com"));
+        assert_eq!(st.selftest_count, 0, "phone queries are not self-tests");
         stop_dns_forwarder("dnstest");
-        assert!(!dns_status("dnstest").0);
+        assert!(!dns_status("dnstest").running);
         assert_eq!(launch_dns_server("dnstest"), None);
     }
 
@@ -3959,10 +4365,10 @@ mod tests {
         assert_eq!(&buf[0..2], &[0x55, 0x55]);
         assert_eq!(buf[3] & 0x0f, 2, "SERVFAIL");
         assert!(n >= 12);
-        let (_, _, queries, success, failed, last_name, last_status) = dns_status("dnsdead");
-        assert_eq!((queries, success, failed), (1, 0, 1));
-        assert_eq!(last_name.as_deref(), Some("ping0.cc"));
-        assert!(last_status.is_some());
+        let st = dns_status("dnsdead");
+        assert_eq!((st.query_count, st.success_count, st.failed_count), (1, 0, 1));
+        assert_eq!(st.last_name.as_deref(), Some("ping0.cc"));
+        assert!(st.last_status.is_some());
         stop_dns_forwarder("dnsdead");
     }
 
@@ -3981,8 +4387,8 @@ mod tests {
             assert!(url.starts_with("http://127.0.0.1:"));
             assert_eq!(launch_dns_server("dnshot"), Some("127.0.0.1"));
             assert_eq!(launch_dns_enabled("dnshot", None), Some(true));
-            let (running, mode, ..) = dns_status("dnshot");
-            assert!(running && mode.as_deref() == Some("经 SOCKS5 代理"));
+            let st = dns_status("dnshot");
+            assert!(st.running && st.mode.as_deref() == Some("经 SOCKS5 代理"));
             // One phone DNS query through the proxy upstream.
             let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             udp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
@@ -3997,13 +4403,13 @@ mod tests {
             // port; DNS listener stays, mode switches to direct.
             let launch_port = launch_proxy_port("dnshot", None).unwrap().unwrap();
             ensure_forwarder_at("dnshot", &ProxyConfig::direct(), None, launch_port).unwrap();
-            let (running, mode, queries, ..) = dns_status("dnshot");
-            assert!(running, "DNS stays up after hot-disable");
-            assert_eq!(mode.as_deref(), Some("直连"));
-            assert_eq!(queries, 0, "counters reset on switch");
+            let st = dns_status("dnshot");
+            assert!(st.running, "DNS stays up after hot-disable");
+            assert_eq!(st.mode.as_deref(), Some("直连"));
+            assert_eq!(st.query_count, 0, "counters reset on switch");
             assert_eq!(launch_dns_server("dnshot"), Some("127.0.0.1"));
             stop_forwarder("dnshot");
-            assert!(!dns_status("dnshot").0);
+            assert!(!dns_status("dnshot").running);
             // Proxy off at launch: no forwarder URL, no DNS arg.
             let mut off = cfg.clone();
             off.enabled = false;
@@ -4015,5 +4421,94 @@ mod tests {
         set_dns_auto_for_test(false, 0);
         stop_forwarder("dnshot");
         result.unwrap();
+    }
+
+    // ── beta.158 guest DNS path ──
+
+    #[test]
+    fn dns_bind_is_all_interfaces() {
+        // beta.157 bound 127.0.0.1 only and the guest NAT
+        // query never arrived (0 phone queries).
+        let (udp, tcp, port) = bind_dns_sockets(0).unwrap();
+        assert_eq!(udp.local_addr().unwrap().ip().to_string(), "0.0.0.0");
+        assert_eq!(tcp.local_addr().unwrap().ip().to_string(), "0.0.0.0");
+        assert_eq!(udp.local_addr().unwrap().port(), port);
+        assert_eq!(DNS_BIND_ADDR, "0.0.0.0");
+        assert_eq!(GUEST_DNS_HOST, "10.0.2.2");
+        assert_eq!(DNS_SERVER_ARG, "127.0.0.1");
+    }
+
+    #[test]
+    fn dns_selftest_counts_separately_from_phone_queries() {
+        let _guard = dns_test_lock();
+        // One upstream connection: the self-test itself.
+        let (cfg, server) = fake_socks5_dns_upstream(1);
+        let port = ensure_dns_forwarder_at("dnsself", &cfg, None, 0).unwrap();
+        assert!(port != 0);
+        dns_self_test_now("dnsself").unwrap();
+        server.join().unwrap();
+        let st = dns_status("dnsself");
+        assert_eq!(st.query_count, 0, "self-test is not a phone query");
+        assert_eq!((st.selftest_count, st.selftest_success_count), (1, 1));
+        assert_eq!(st.selftest_last_status.as_deref(), Some("成功"));
+        assert!(st.last_name.is_none());
+        stop_dns_forwarder("dnsself");
+        assert!(dns_self_test_now("dnsself").is_err());
+    }
+
+    #[test]
+    fn parse_net_ids_from_guest_output() {
+        let ids = parse_net_ids(
+            "100\n101\n",
+            "NetworkAgentInfo [WIFI () - 102] netId: 102 DnsAddresses: [ /10.0.2.3 ]\nnetId: 100\n",
+        );
+        assert_eq!(ids, vec![100, 101, 102]);
+        assert!(parse_net_ids("", "").is_empty());
+        assert!(parse_net_ids("error", "no networks").is_empty());
+    }
+
+    #[test]
+    fn apply_guest_dns_private_off_setnetdns_and_setprop() {
+        let mut cmds: Vec<String> = Vec::new();
+        let mut run = |cmd: &str| -> Result<String, String> {
+            cmds.push(cmd.to_string());
+            Ok(match cmd {
+                "settings get global private_dns_mode" => "off\n".into(),
+                "ndc network list" => "100\n".into(),
+                c if c.starts_with("dumpsys") => "netId: 100".into(),
+                "getprop net.dns1" => "10.0.2.2\n".into(),
+                _ => String::new(),
+            })
+        };
+        let summary = apply_guest_dns("guestdns1", None, &mut run);
+        assert!(cmds.iter().any(|c| c == "settings put global private_dns_mode off"));
+        assert!(cmds.iter().any(|c| c == "ndc resolver setnetdns 100 \"\" 10.0.2.2"), "{:?}", cmds);
+        assert!(cmds.iter().any(|c| c == "setprop net.dns1 10.0.2.2"));
+        assert!(summary.contains("Private DNS 已关"), "{}", summary);
+        assert!(summary.contains("setnetdns netId=100"), "{}", summary);
+        assert!(summary.contains("net.dns1=10.0.2.2"), "{}", summary);
+        assert_eq!(guest_dns_state("guestdns1").as_deref(), Some(summary.as_str()));
+        assert_eq!(dns_status("guestdns1").guest_state.as_deref(), Some(summary.as_str()));
+        clear_guest_dns_state("guestdns1");
+        assert!(guest_dns_state("guestdns1").is_none());
+    }
+
+    #[test]
+    fn apply_guest_dns_falls_back_when_ndc_refused() {
+        let mut run = |cmd: &str| -> Result<String, String> {
+            Ok(match cmd {
+                "settings get global private_dns_mode" => "off\n".into(),
+                "ndc network list" => String::new(),
+                c if c.starts_with("dumpsys") => String::new(),
+                c if c.starts_with("ndc resolver") => "Error: unknown".into(),
+                "getprop net.dns1" => "10.0.2.2\n".into(),
+                _ => String::new(),
+            })
+        };
+        let summary = apply_guest_dns("guestdns2", None, &mut run);
+        // Fallback netId 100 was tried, refused; setprop carried it.
+        assert!(summary.contains("setnetdns 未成功"), "{}", summary);
+        assert!(summary.contains("net.dns1=10.0.2.2"), "{}", summary);
+        clear_guest_dns_state("guestdns2");
     }
 }

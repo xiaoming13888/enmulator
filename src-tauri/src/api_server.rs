@@ -133,6 +133,11 @@ async fn start_device(
         None
     };
     let device_dir = state.device_store.devices_dir.join(&dev.id);
+    let proxy_enabled = state
+        .proxy_store
+        .get(&id)
+        .map(|c| c.enabled)
+        .unwrap_or(false);
     let launch_proxy = crate::set_proxy::launch_proxy_url(
         &id,
         state.proxy_store.get(&id).as_ref(),
@@ -150,6 +155,30 @@ async fn start_device(
         Ok(port) => {
             state.device_store.update_port(&id, port);
             state.device_store.update_status(&id, "running");
+            // beta.158: API-started phones get the same
+            // boot-time guest DNS apply as UI-started ones
+            // (Private DNS off + resolver -> 10.0.2.2).
+            if proxy_enabled {
+                let sdk = sdk_path.clone();
+                let id_boot = id.clone();
+                let device_dir_boot = device_dir.clone();
+                std::thread::spawn(move || {
+                    let serial = format!("emulator-{}", port);
+                    for _ in 0..45 {
+                        if let Ok(out) = adb_bridge::shell(
+                            &sdk, &serial, "getprop sys.boot_completed")
+                        {
+                            if out.trim() == "1" {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                    let mut run = |cmd: &str| adb_bridge::shell(&sdk, &serial, cmd);
+                    crate::set_proxy::apply_guest_dns(
+                        &id_boot, Some(&device_dir_boot), &mut run);
+                });
+            }
             ok_json(serde_json::json!({ "port": port }))
         }
         Err(e) => err(&e),

@@ -136,6 +136,10 @@ pub fn emulator_args(
     // LaiyuPhone's local DNS forwarder, which resolves through
     // the proxy upstream. Only passed when that forwarder is
     // actually running; proxy-off launches are unchanged.
+    // beta.158: kept, but no longer the only layer — the
+    // forwarder binds 0.0.0.0:53 and the guest resolver is
+    // also forced to 10.0.2.2 after boot (beta.157 got zero
+    // guest queries through this arg alone).
     if let Some(dns) = dns_server {
         args.push("-dns-server".into());
         args.push(dns.to_string());

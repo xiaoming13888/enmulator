@@ -477,6 +477,8 @@ fn start_device_inner(
     let proxy_cfg_saved = proxy_store.get(&id);
     let launch_proxy =
         set_proxy::launch_proxy_url(&id, proxy_cfg_saved.as_ref(), Some(&device_dir));
+    let device_dir_boot = device_dir.clone();
+    let id_boot = id.clone();
     let opts = emulator::LaunchOptions {
         headless,
         ramdisk: ramdisk.as_ref(),
@@ -517,6 +519,11 @@ fn start_device_inner(
                     Ok(_) => eprintln!("proxy: launch-arg proxy active, guest global cleared"),
                     Err(e) => eprintln!("proxy guest-global clear failed: {}", e),
                 }
+                // beta.158: -dns-server alone never moved the
+                // guest resolver (0 queries in beta.157); force
+                // Private DNS off + resolver -> 10.0.2.2 too.
+                let guest = apply_guest_dns_live(&sdk, &serial, &id_boot, &device_dir_boot);
+                eprintln!("proxy guest DNS: {}", guest);
             }
         });
     }
@@ -618,7 +625,7 @@ fn sync_device_statuses(
             // it hot-restarted on the launch port; a disabled
             // launch-arg phone gets a direct-mode forwarder.
             let device_dir = store.devices_dir.join(&device.id);
-            watchdog_proxy(&config, &device, &proxy_store, &device_dir, *port);
+            watchdog_proxy(&config, &device, &proxy_store, &device_dir, *port, true);
         } else if emu_store.has_live_process(&device.avd_name) {
             // Keep a newly launched emulator marked as running while Android is
             // still booting and ADB has not registered its serial yet.
@@ -626,7 +633,7 @@ fn sync_device_statuses(
             // beta.154: watchdog here too — this branch previously
             // never recovered a dead forwarder.
             let device_dir = store.devices_dir.join(&device.id);
-            watchdog_proxy(&config, &device, &proxy_store, &device_dir, device.port);
+            watchdog_proxy(&config, &device, &proxy_store, &device_dir, device.port, false);
         } else {
             store.sync_runtime_state(&device.id, false, 0);
             // Stopped phone: its forwarder must not linger.
@@ -667,13 +674,16 @@ fn hot_apply_proxy(
     cfg: &ProxyConfig,
     device_dir: &std::path::Path,
 ) -> Result<String, String> {
-    // beta.157: connection proxy hot-applies, but the DNS path
-    // is a launch argument (-dns-server). A phone launched
-    // without it keeps host-default DNS until restart; say so
-    // instead of claiming everything is live.
+    // beta.158: guest DNS is forced live too (Private DNS
+    // off + resolver -> 10.0.2.2), so even a phone launched
+    // without -dns-server can move its DNS path without a
+    // restart. Report the applied state honestly.
+    let guest_dns = apply_guest_dns_live(sdk_path, serial, id, device_dir);
     let dns_note = match set_proxy::launch_dns_enabled(id, Some(device_dir)) {
-        Some(true) => " DNS 已同步经新代理解析（本地 DNS 转发运行中）。",
-        _ => " 注意：这台手机启动时未带本地 DNS 参数，代理连接已热生效、但 DNS 仍走电脑默认解析；如网页仍报 DNS 错误，请重启这台手机，启动后 DNS 将经代理解析。",
+        Some(true) => format!(
+            " DNS 已同步经新代理解析（本地 DNS 转发运行中；{}）。", guest_dns),
+        _ => format!(
+            " 客机 DNS 已现场应用（{}）；这台手机启动时未带本地 DNS 参数，如网页仍报 DNS 错误，请重启这台手机。", guest_dns),
     };
     let (port, mode) = set_proxy::hot_start_forwarder(id, cfg, Some(device_dir))?;
     match mode {
@@ -713,6 +723,7 @@ fn watchdog_proxy(
     proxy_store: &Arc<ProxyStore>,
     device_dir: &std::path::Path,
     emu_port: u16,
+    adb_ready: bool,
 ) {
     let saved = proxy_store.get(&device.id);
     match saved.as_ref().filter(|c| c.enabled) {
@@ -721,6 +732,23 @@ fn watchdog_proxy(
                 // beta.157: retry a failed DNS bind (53 was busy)
                 // without churning the healthy connection forwarder.
                 let _ = set_proxy::ensure_dns_forwarder(&device.id, cfg, Some(device_dir));
+                // beta.158: a phone that was already running
+                // when LaiyuPhone (re)started never got the
+                // boot-time guest DNS apply; do it once here.
+                if adb_ready && set_proxy::guest_dns_state(&device.id).is_none() {
+                    if let Some(sdk) = config.lock().unwrap().sdk_path.as_ref()
+                        .map(|p| PathBuf::from(p.as_str()))
+                    {
+                        let guest = apply_guest_dns_live(
+                            &sdk,
+                            &format!("emulator-{}", emu_port),
+                            &device.id,
+                            device_dir,
+                        );
+                        set_proxy::proxy_log(Some(device_dir),
+                            &format!("[看门狗] 客机 DNS 补应用：{}", guest));
+                    }
+                }
                 return;
             }
             let sdk_path = config.lock().unwrap().sdk_path.as_ref()
@@ -747,6 +775,19 @@ fn watchdog_proxy(
             }
         }
     }
+}
+
+/// beta.158: force guest DNS onto the local forwarder
+/// (Private DNS off + resolver -> 10.0.2.2 via ndc
+/// setnetdns/setprop). Returns the card/log summary.
+fn apply_guest_dns_live(
+    sdk_path: &PathBuf,
+    serial: &str,
+    id: &str,
+    device_dir: &std::path::Path,
+) -> String {
+    let mut run = |cmd: &str| adb_bridge::shell(sdk_path, serial, cmd);
+    set_proxy::apply_guest_dns(id, Some(device_dir), &mut run)
 }
 
 /// Apply (or clear) the proxy on a running device and read it back.
@@ -829,6 +870,12 @@ struct DeviceProxyState {
     dns_failed_count: u64,
     dns_last_name: Option<String>,
     dns_last_status: Option<String>,
+    /// beta.158 listener self-tests (separate from phone
+    /// queries) + guest-side DNS applied state.
+    dns_selftest_count: u64,
+    dns_selftest_success_count: u64,
+    dns_selftest_last_status: Option<String>,
+    dns_guest_state: Option<String>,
     proxy_log_tail: Vec<String>,
     proxy_log_path: String,
 }
@@ -862,12 +909,11 @@ fn get_device_proxy(
     // beta.154: opening the card on a running phone auto-starts /
     // hot-restarts the forwarder instead of only warning.
     if running {
-        watchdog_proxy(&config, &dev, &proxy_store, &device_dir, dev.port);
+        watchdog_proxy(&config, &dev, &proxy_store, &device_dir, dev.port, true);
     }
     let (fwd_running, fwd_port, fwd_error, _upstream, fwd_success, fwd_last_target) = set_proxy::forwarder_status(&id);
     let (fwd_attempted, fwd_failed, fwd_last_status) = set_proxy::forwarder_diag(&id);
-    let (dns_running, dns_mode, dns_query_count, dns_success_count,
-        dns_failed_count, dns_last_name, dns_last_status) = set_proxy::dns_status(&id);
+    let dns = set_proxy::dns_status(&id);
     let launch_arg_proxy = saved.as_ref().map(|c| c.enabled).unwrap_or(false);
     let device_value_note = if !running {
         "手机未运行，启动后按已保存配置应用代理。".to_string()
@@ -913,13 +959,17 @@ fn get_device_proxy(
         forwarder_attempted_count: fwd_attempted,
         forwarder_failed_count: fwd_failed,
         forwarder_last_status: fwd_last_status,
-        dns_running,
-        dns_mode,
-        dns_query_count,
-        dns_success_count,
-        dns_failed_count,
-        dns_last_name,
-        dns_last_status,
+        dns_running: dns.running,
+        dns_mode: dns.mode,
+        dns_query_count: dns.query_count,
+        dns_success_count: dns.success_count,
+        dns_failed_count: dns.failed_count,
+        dns_last_name: dns.last_name,
+        dns_last_status: dns.last_status,
+        dns_selftest_count: dns.selftest_count,
+        dns_selftest_success_count: dns.selftest_success_count,
+        dns_selftest_last_status: dns.selftest_last_status,
+        dns_guest_state: dns.guest_state,
         proxy_log_tail: set_proxy::proxy_log_tail(&device_dir, 12),
         proxy_log_path: device_dir.join(set_proxy::PROXY_LOG_NAME).to_string_lossy().to_string(),
         has_password: saved
@@ -1697,6 +1747,8 @@ async fn batch_start(
         let device_dir = store.devices_dir.join(&dev.id);
         let launch_proxy =
             set_proxy::launch_proxy_url(id, proxy_store.get(id).as_ref(), Some(&device_dir));
+        let device_dir_boot = device_dir.clone();
+        let id_boot = id.clone();
         let opts = emulator::LaunchOptions {
             headless,
             ramdisk: ramdisk.as_ref(),
@@ -1725,6 +1777,8 @@ async fn batch_start(
                         }
                         if proxy_cfg.is_some() {
                             let _ = apply_proxy_live(&sdk, &serial, None);
+                            let _ = apply_guest_dns_live(
+                                &sdk, &serial, &id_boot, &device_dir_boot);
                         }
                     });
                 }
