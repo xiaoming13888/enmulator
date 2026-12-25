@@ -4090,7 +4090,7 @@ fn play_sign_in_diagnostics_blocking(
         let out = adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
         let shown = if cmd.starts_with("logcat") {
             play_store::filter_sign_in_logcat(&out, 60)
-        } else if *cmd == "dumpsys window windows" {
+        } else if cmd == "dumpsys window windows" {
             // beta.160: full dump is huge; report the FLAG_SECURE
             // verdict for the focused window + its block lines.
             let verdict = match play_store::parse_focused_window_secure(&out) {
