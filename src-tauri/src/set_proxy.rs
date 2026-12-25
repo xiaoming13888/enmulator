@@ -1141,6 +1141,83 @@ fn note_success(stats: &Mutex<ForwarderStats>, host: &str, port: u16) {
     st.last_target = Some(format!("{}:{}", host, port));
 }
 
+
+/// beta.156: settle time between the CONNECT 200 response and the
+/// first tunnel byte sent to the phone. The emulator's proxy
+/// connector parses the CONNECT reply from a socket read; bytes
+/// coalesced into that same read past the header terminator
+/// (a ServerHello arriving on loopback within a millisecond of
+/// the 200, because the guest ClientHello was pipelined behind
+/// CONNECT) are discarded by that parser, so Chrome receives a
+/// TLS stream missing its first record: ERR_SSL_PROTOCOL_ERROR
+/// with downstream stuck at exactly the first flight (~140 B).
+/// The host self-test kept leftover bytes correctly, which is
+/// why it passed while the phone failed. Sending the 200 alone
+/// and waiting briefly lets the emulator consume the reply head
+/// and switch to tunnel mode before any tunnel byte follows.
+const CONNECT_RESPONSE_SETTLE_MS: u64 = 120;
+const CONNECT_OK_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
+/// Hex dump of the first `max` bytes (diagnostics; tunnel bytes
+/// only, never credentials).
+pub fn hex_dump(bytes: &[u8], max: usize) -> String {
+    bytes.iter().take(max)
+        .map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
+}
+
+/// Request head as one log line, Proxy-Authorization masked.
+pub fn sanitize_head_for_log(head: &str) -> String {
+    head.lines().filter(|l| !l.is_empty()).map(|l| {
+        let lower = l.to_ascii_lowercase();
+        if lower.starts_with("proxy-authorization:") {
+            "Proxy-Authorization: ••••".to_string()
+        } else { l.chars().take(120).collect() }
+    }).collect::<Vec<_>>().join(" | ")
+}
+
+/// Extract SNI from a TLS ClientHello record (beta.156).
+/// The emulator tunnels by IP: CONNECT <ip>:443, where the IP
+/// came from the HOST resolver. That IP may be polluted/wrong
+/// for the site, or the upstream may reject IP/SNI mismatch;
+/// the self-test CONNECTs by domain and worked. Re-dialing the
+/// upstream by the ClientHello SNI hostname lets the upstream
+/// resolve the name at the exit. Returns None for non-TLS,
+/// truncated, or implausible names.
+pub fn parse_tls_sni(record: &[u8]) -> Option<String> {
+    fn u16at(b: &[u8], i: usize) -> Option<usize> {
+        Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize)
+    }
+    if record.len() < 5 || record[0] != 22 { return None; }
+    let rec_len = u16at(record, 3)?;
+    let body = record.get(5..5 + rec_len.min(record.len() - 5))?;
+    if body.len() < 4 || body[0] != 1 { return None; }
+    let mut i = 4 + 2 + 32; // handshake head + version + random
+    let sid_len = *body.get(i)? as usize; i += 1 + sid_len;
+    let cs_len = u16at(body, i)?; i += 2 + cs_len;
+    let comp_len = *body.get(i)? as usize; i += 1 + comp_len;
+    let ext_total = u16at(body, i)?; i += 2;
+    let ext_end = (i + ext_total).min(body.len());
+    while i + 4 <= ext_end {
+        let ext_type = u16at(body, i)?;
+        let ext_len = u16at(body, i + 2)?;
+        let ext = body.get(i + 4..(i + 4 + ext_len).min(body.len()))?;
+        if ext_type == 0 {
+            // server_name list: len2, type1, name len2, name
+            if ext.len() < 5 || ext[2] != 0 { return None; }
+            let name_len = u16at(ext, 3)?;
+            let name = std::str::from_utf8(ext.get(5..5 + name_len)?).ok()?;
+            let valid = !name.is_empty() && name.len() <= 253
+                && name.chars().all(|c| c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '.' | '_'))
+                && name.parse::<std::net::IpAddr>().is_err();
+            return if valid { Some(name.to_ascii_lowercase()) } else { None };
+        }
+        i += 4 + ext_len;
+    }
+    None
+}
+
 fn handle_proxy_client(
     mut client: TcpStream,
     upstream: &ProxyConfig,
@@ -1148,6 +1225,7 @@ fn handle_proxy_client(
     last_error: &Mutex<Option<String>>,
     stats: &Mutex<ForwarderStats>,
 ) {
+    let _ = client.set_nonblocking(false);
     let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let _ = client.set_nodelay(true);
     let mut buf: Vec<u8> = Vec::new();
@@ -1161,8 +1239,6 @@ fn handle_proxy_client(
         }
         match client.read(&mut chunk) {
             Ok(0) => return,
-            // beta.155: a WouldBlock here (socket mode inheritance
-            // on Windows) is not EOF; keep reading the head.
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
                 || e.kind() == std::io::ErrorKind::Interrupted => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1176,6 +1252,13 @@ fn handle_proxy_client(
         let mut st = stats.lock().unwrap();
         st.attempted_count += 1;
     }
+    // beta.156 diagnostics: exact request the emulator sent
+    // (credentials masked) + pipelined byte count/hex, so a
+    // phone-side failure is pinpointable from the card log tail.
+    proxy_log(device_dir, &format!(
+        "[请求] {} 头{}字节 流水线{}字节 hex:{}",
+        sanitize_head_for_log(&head), head_end,
+        buf.len() - head_end, hex_dump(&buf[head_end..], 16)));
     let Some((is_connect, host, port, rewritten)) = parse_proxy_request(&head) else {
         {
             let mut st = stats.lock().unwrap();
@@ -1187,73 +1270,134 @@ fn handle_proxy_client(
         return;
     };
     let kind_label = if upstream.is_direct() { "直连" } else if upstream.is_socks5() { "SOCKS5" } else { "HTTP" };
-    // Establish upstream side. `prelude` = bytes already read from
-    // upstream past its CONNECT head, to deliver to the phone.
-    // beta.154: plain HTTP via an HTTP upstream also rides a
-    // CONNECT tunnel (then the origin-form request), so auth/407
-    // handling is identical for CONNECT and plain HTTP instead of
-    // blindly relaying a possible 407 to the phone.
+    // beta.156 SNI re-dial: emulator CONNECTs by IP (host-resolved);
+    // self-test CONNECTs by domain and worked. For an IP-literal
+    // TLS target via a real upstream, answer 200 first, peek the
+    // ClientHello, and dial the upstream by SNI hostname so the
+    // exit resolves the name (polluted host DNS / IP-SNI mismatch
+    // at the upstream then cannot break TLS). Buffered hello
+    // bytes are forwarded verbatim after dialing.
+    let ip_target = host.parse::<std::net::IpAddr>().is_ok();
+    let sni_peek = is_connect && ip_target && !upstream.is_direct()
+        && (port == 443 || port == 8443);
+    let mut dial_host = host.clone();
+    let mut client_buffered: Vec<u8> = buf[head_end..].to_vec();
+    let mut responded_200 = false;
+    if sni_peek {
+        if write_all_retry(&mut client, CONNECT_OK_RESPONSE).is_err() {
+            return;
+        }
+        responded_200 = true;
+        proxy_log(device_dir, &format!(
+            "[响应] CONNECT 200 已单独发送 {}字节 hex:{}",
+            CONNECT_OK_RESPONSE.len(), hex_dump(CONNECT_OK_RESPONSE, 16)));
+        std::thread::sleep(std::time::Duration::from_millis(
+            CONNECT_RESPONSE_SETTLE_MS));
+        // Accumulate one full TLS record if it is still arriving.
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        loop {
+            let complete = client_buffered.len() >= 5
+                && client_buffered[0] == 22
+                && client_buffered.len() >= 5 + u16::from_be_bytes(
+                    [client_buffered[3], client_buffered[4]]) as usize;
+            if complete || client_buffered.len() >= 16389
+                || (!client_buffered.is_empty() && client_buffered[0] != 22) {
+                break;
+            }
+            match client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => client_buffered.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        match parse_tls_sni(&client_buffered) {
+            Some(sni) => {
+                proxy_log(device_dir, &format!(
+                    "[SNI重拨] 目标 {}:{} 首包{}字节 hex:{} → 按域名 {}:{} 经上游拨号",
+                    host, port, client_buffered.len(),
+                    hex_dump(&client_buffered, 16), sni, port));
+                dial_host = sni;
+            }
+            None => {
+                proxy_log(device_dir, &format!(
+                    "[SNI] 目标 {}:{} 首包{}字节 hex:{} 未识别SNI，按IP拨号",
+                    host, port, client_buffered.len(),
+                    hex_dump(&client_buffered, 16)));
+            }
+        }
+    }
     let established: Result<(TcpStream, Vec<u8>), ProxyFailure> = if upstream.is_direct() {
-        connect_target(&host, port).map(|s| (s, Vec::new()))
+        connect_target(&dial_host, port).map(|s| (s, Vec::new()))
     } else if upstream.is_socks5() {
-        socks5_connect(upstream, &host, port).map(|s| (s, Vec::new()))
+        socks5_connect(upstream, &dial_host, port).map(|s| (s, Vec::new()))
     } else {
-        http_connect_upstream(upstream, &host, port)
+        http_connect_upstream(upstream, &dial_host, port)
     };
     let (mut remote, prelude) = match established {
         Ok(v) => {
             proxy_log(device_dir, &format!(
-                "[连接成功] {}:{} 经 {} {}:{}", host, port, kind_label,
+                "[连接成功] {}:{} 经 {} {}:{}", dial_host, port, kind_label,
                 upstream.host.trim(), upstream.port));
-            note_success(stats, &host, port);
+            note_success(stats, &dial_host, port);
             stats.lock().unwrap().last_status = Some(format!("{} 成功", kind_label));
             *last_error.lock().unwrap() = None;
             v
         }
         Err(e) => {
             proxy_log(device_dir, &format!(
-                "[连接失败:{}] 目标 {}:{} — {}", e.code, host, port, e.summary));
+                "[连接失败:{}] 目标 {}:{} — {}", e.code, dial_host, port, e.summary));
             {
                 let mut st = stats.lock().unwrap();
                 st.failed_count += 1;
                 st.last_status = Some(e.code.to_string());
             }
             *last_error.lock().unwrap() = Some(e.summary.clone());
-            let _ = client.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            if !responded_200 {
+                let _ = client.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
             return;
         }
     };
-    // beta.155 byte accounting: leftover client bytes past the
-    // request head (a pipelined ClientHello) and upstream prelude
-    // bytes past the CONNECT head (a coalesced ServerHello) are
-    // tunnel bytes: forward verbatim, count them, never drop.
     let mut initial_up = 0u64;
     let mut initial_down = 0u64;
     if is_connect {
-        if write_all_retry(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
-            return;
+        if !responded_200 {
+            if write_all_retry(&mut client, CONNECT_OK_RESPONSE).is_err() {
+                return;
+            }
+            proxy_log(device_dir, &format!(
+                "[响应] CONNECT 200 已单独发送 {}字节 hex:{}",
+                CONNECT_OK_RESPONSE.len(), hex_dump(CONNECT_OK_RESPONSE, 16)));
+            // beta.156 anti-coalesce: see CONNECT_RESPONSE_SETTLE_MS.
+            std::thread::sleep(std::time::Duration::from_millis(
+                CONNECT_RESPONSE_SETTLE_MS));
         }
         if !prelude.is_empty() {
+            proxy_log(device_dir, &format!(
+                "[首包下行] {}:{} {}字节 hex:{}",
+                dial_host, port, prelude.len(), hex_dump(&prelude, 32)));
             if write_all_retry(&mut client, &prelude).is_err() { return; }
             initial_down += prelude.len() as u64;
         }
-        if buf.len() > head_end {
-            if write_all_retry(&mut remote, &buf[head_end..]).is_err() { return; }
-            initial_up += (buf.len() - head_end) as u64;
+        if !client_buffered.is_empty() {
+            proxy_log(device_dir, &format!(
+                "[首包上行] {}:{} {}字节 hex:{}",
+                dial_host, port, client_buffered.len(),
+                hex_dump(&client_buffered, 32)));
+            if write_all_retry(&mut remote, &client_buffered).is_err() { return; }
+            initial_up += client_buffered.len() as u64;
         }
     } else {
-        // Plain HTTP through the tunnel: origin-form head + body.
         if write_all_retry(&mut remote, rewritten.as_bytes()).is_err() {
             return;
         }
         initial_up += rewritten.len() as u64;
-        if buf.len() > head_end {
-            if write_all_retry(&mut remote, &buf[head_end..]).is_err() { return; }
-            initial_up += (buf.len() - head_end) as u64;
+        if !client_buffered.is_empty() {
+            if write_all_retry(&mut remote, &client_buffered).is_err() { return; }
+            initial_up += client_buffered.len() as u64;
         }
-        // beta.155: prelude was silently dropped on the plain
-        // path; server-first bytes must reach the phone intact.
         if !prelude.is_empty() {
             if write_all_retry(&mut client, &prelude).is_err() { return; }
             initial_down += prelude.len() as u64;
@@ -1262,7 +1406,12 @@ fn handle_proxy_client(
     let _ = client.set_nonblocking(false);
     let _ = client.set_read_timeout(None);
     let _ = client.set_write_timeout(None);
-    let (up, down) = relay(client, remote);
+    // First-chunk hex only for CONNECT tunnels (TLS bytes);
+    // plain HTTP relay bytes may carry cookies, lengths only.
+    let diag = if is_connect {
+        device_dir.map(|d| (d.to_path_buf(), format!("{}:{}", dial_host, port)))
+    } else { None };
+    let (up, down) = relay_diag(client, remote, diag);
     let (up, down) = (up + initial_up, down + initial_down);
     {
         let mut st = stats.lock().unwrap();
@@ -1270,7 +1419,7 @@ fn handle_proxy_client(
         st.bytes_down += down;
     }
     proxy_log(device_dir, &format!(
-        "[连接关闭] {}:{} 上行 {} 字节 下行 {} 字节", host, port, up, down));
+        "[连接关闭] {}:{} 上行 {} 字节 下行 {} 字节", dial_host, port, up, down));
 }
 
 // ── 「测试代理」: host-side upstream test ──
@@ -1491,8 +1640,15 @@ fn tls_probe_through_forwarder(port: u16) -> Result<usize, ProxyFailure> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(UPSTREAM_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(UPSTREAM_IO_TIMEOUT));
-    stream.write_all(format!(
-        "CONNECT {h}:443 HTTP/1.1\r\nHost: {h}:443\r\n\r\n", h = PROBE_HOST).as_bytes())
+    // beta.156: pipeline CONNECT + ClientHello in ONE write,
+    // exactly like the emulator (guest hello queued behind
+    // CONNECT); a forwarder that drops pipelined bytes or
+    // coalesces the 200 with the ServerHello fails here.
+    let mut first_write = format!(
+        "CONNECT {h}:443 HTTP/1.1\r\nHost: {h}:443\r\n\r\n", h = PROBE_HOST)
+        .into_bytes();
+    first_write.extend_from_slice(&tls_client_hello(PROBE_HOST));
+    stream.write_all(&first_write)
         .map_err(|e| ProxyFailure::new("forwarder_io",
             format!("向本地转发器发送 CONNECT 失败：{}", e)))?;
     let mut buf: Vec<u8> = Vec::new();
@@ -1518,9 +1674,6 @@ fn tls_probe_through_forwarder(port: u16) -> Result<usize, ProxyFailure> {
     }
     // Any bytes past the head are already tunnel bytes.
     let mut hello_buf = buf[head_end..].to_vec();
-    stream.write_all(&tls_client_hello(PROBE_HOST))
-        .map_err(|e| ProxyFailure::new("tls_probe",
-            format!("经转发器发送 TLS ClientHello 失败：{}", e)))?;
     loop {
         if let Some(n) = check_server_hello(&hello_buf) {
             return Ok(n);
@@ -1595,7 +1748,7 @@ pub fn self_test_through_forwarder(device_id: &str) -> ProxyTestResult {
             // prove a real TLS handshake survives the tunnel.
             match tls_probe_through_forwarder(port) {
                 Ok(n) => done(true, "ok", format!(
-                    "经本地转发器自测可用 ✓（模拟手机 CONNECT，出口 IP {}，TLS 握手 ServerHello {} 字节完整，耗时 {} ms）",
+                    "经本地转发器自测可用 ✓（模拟手机流水线 CONNECT+ClientHello，出口 IP {}，TLS 握手 ServerHello {} 字节完整，耗时 {} ms）",
                     ip, n, started.elapsed().as_millis()), Some(ip)),
                 Err(e) => done(false, "tls_probe", format!(
                     "经本地转发器自测：普通 HTTP 可用（出口 IP {}），但 TLS 握手探针失败：{}。手机 Chrome 打开 HTTPS 站点可能报 ERR_SSL_PROTOCOL_ERROR，请把代理卡片截图发回。",
@@ -1661,6 +1814,7 @@ fn relay_direction(
     mut to: TcpStream,
     peer_kill: TcpStream,
     self_kill: TcpStream,
+    diag: Option<(PathBuf, String, &'static str)>,
 ) -> u64 {
     let mut buf = [0u8; 32768];
     let mut total = 0u64;
@@ -1671,6 +1825,13 @@ fn relay_direction(
                 return total;
             }
             Ok(n) => {
+                if total == 0 {
+                    if let Some((dir, label, dir_label)) = &diag {
+                        proxy_log(Some(dir), &format!(
+                            "[首包{}] {} {}字节 hex:{}",
+                            dir_label, label, n, hex_dump(&buf[..n], 32)));
+                    }
+                }
                 if write_all_retry(&mut to, &buf[..n]).is_err() {
                     let _ = peer_kill.shutdown(std::net::Shutdown::Both);
                     let _ = self_kill.shutdown(std::net::Shutdown::Both);
@@ -1699,6 +1860,11 @@ fn relay_direction(
 /// directions, half-close propagated per-direction, hard errors
 /// tear down both sides. Returns (a->b bytes, b->a bytes).
 fn relay(a: TcpStream, b: TcpStream) -> (u64, u64) {
+    relay_diag(a, b, None)
+}
+
+fn relay_diag(a: TcpStream, b: TcpStream,
+              diag: Option<(PathBuf, String)>) -> (u64, u64) {
     for s in [&a, &b] {
         let _ = s.set_nonblocking(false);
         let _ = s.set_read_timeout(None);
@@ -1708,12 +1874,14 @@ fn relay(a: TcpStream, b: TcpStream) -> (u64, u64) {
     let (Ok(a_read), Ok(b_write), Ok(a_kill), Ok(b_kill)) =
         (a.try_clone(), b.try_clone(), a.try_clone(), b.try_clone())
     else { return (0, 0) };
+    let diag_up = diag.clone().map(|(d, l)| (d, l, "上行"));
     let t = std::thread::spawn(move || {
-        relay_direction(a_read, b_write, b_kill, a_kill)
+        relay_direction(a_read, b_write, b_kill, a_kill, diag_up)
     });
     let (Ok(b_kill2), Ok(a_kill2)) = (b.try_clone(), a.try_clone())
     else { return (0, 0) };
-    let down = relay_direction(b, a, a_kill2, b_kill2);
+    let diag_down = diag.map(|(d, l)| (d, l, "下行"));
+    let down = relay_direction(b, a, a_kill2, b_kill2, diag_down);
     let up = t.join().unwrap_or(0);
     (up, down)
 }
@@ -2220,7 +2388,7 @@ mod tests {
         assert!(last_status.unwrap().contains("成功"));
         stop_forwarder("hottest");
         // Log tail surfaces start lines for the card.
-        let tail = proxy_log_tail(&dir, 5);
+        let tail = proxy_log_tail(&dir, 12);
         assert!(tail.iter().any(|l| l.contains("转发器启动")), "{:?}", tail);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2668,4 +2836,152 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    // ── beta.156 emulator-style CONNECT ──
+
+    #[test]
+    fn parse_tls_sni_and_sanitize_head() {
+        assert_eq!(parse_tls_sni(&tls_client_hello("ping0.cc")).as_deref(),
+            Some("ping0.cc"));
+        assert_eq!(parse_tls_sni(&tls_client_hello("localhost")).as_deref(),
+            Some("localhost"));
+        assert!(parse_tls_sni(b"GET / HTTP/1.1\r\n\r\n").is_none());
+        assert!(parse_tls_sni(&tls_client_hello("ping0.cc")[..20]).is_none());
+        let masked = sanitize_head_for_log(
+            "CONNECT 203.0.113.7:443 HTTP/1.0\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n");
+        assert!(masked.contains("CONNECT 203.0.113.7:443 HTTP/1.0"), "{}", masked);
+        assert!(!masked.contains("c2VjcmV0"), "{}", masked);
+        assert_eq!(hex_dump(&[0x16, 0x03, 0x01], 32), "16 03 01");
+    }
+
+    /// Emulator style: CONNECT to an IP literal (HTTP/1.0) with
+    /// the ClientHello pipelined in the same write. Forwarder
+    /// must re-dial the SOCKS5 upstream by SNI domain (ATYP=3),
+    /// forward the hello verbatim, and the 200 response must
+    /// arrive alone (not coalesced with tunnel bytes).
+    #[test]
+    fn emulator_pipelined_ip_connect_sni_redial_socks5() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("laiyu-sni156-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hello = tls_client_hello("ping0.cc");
+        let hello_srv = hello.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            s.read_exact(&mut greeting).unwrap();
+            s.write_all(&[5, 0]).unwrap();
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).unwrap();
+            assert_eq!(head[3], 3, "SNI re-dial must use ATYP=3 domain, not IP");
+            let mut rest = vec![0u8; head[4] as usize + 2];
+            s.read_exact(&mut rest).unwrap();
+            assert_eq!(&rest[..head[4] as usize], b"ping0.cc");
+            assert_eq!(u16::from_be_bytes([rest[head[4] as usize],
+                rest[head[4] as usize + 1]]), 443);
+            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            // Echo the ClientHello back as fake ServerHello flight.
+            let mut got = vec![0u8; hello_srv.len()];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(got, hello_srv, "pipelined hello corrupted");
+            s.write_all(&got).unwrap();
+        });
+        let cfg = fake_socks5_cfg(addr.port());
+        let port = ensure_forwarder("sni156", &cfg, Some(&dir)).unwrap();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+        let mut first_write =
+            b"CONNECT 203.0.113.7:443 HTTP/1.0\r\nProxy-Connection: Keep-Alive\r\n\r\n".to_vec();
+        first_write.extend_from_slice(&hello);
+        client.write_all(&first_write).unwrap();
+        // First read must be exactly the 200 head, nothing coalesced.
+        let mut first = [0u8; 4096];
+        let n = client.read(&mut first).unwrap();
+        assert_eq!(&first[..n], CONNECT_OK_RESPONSE,
+            "200 response coalesced with tunnel bytes: {:?}", &first[..n]);
+        let mut echoed = vec![0u8; hello.len()];
+        client.read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, hello, "echoed flight corrupted");
+        server.join().unwrap();
+        stop_forwarder("sni156");
+        let log = std::fs::read_to_string(dir.join(PROXY_LOG_NAME)).unwrap();
+        assert!(log.contains("[请求] CONNECT 203.0.113.7:443 HTTP/1.0"), "{}", log);
+        assert!(log.contains("[SNI重拨]") && log.contains("ping0.cc"), "{}", log);
+        assert!(log.contains("[首包上行]") && log.contains("16 03"), "{}", log);
+        assert!(log.contains("[首包下行]"), "{}", log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same SNI re-dial via an HTTP upstream: upstream CONNECT
+    /// must carry the SNI domain, not the emulator's IP.
+    #[test]
+    fn emulator_ip_connect_sni_redial_http_upstream() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hello = tls_client_hello("ping0.cc");
+        let hello_srv = hello.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let head = read_head(&mut s);
+            assert!(head.starts_with("CONNECT ping0.cc:443"), "{}", head);
+            assert!(head.contains("Proxy-Authorization: Basic "), "{}", head);
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+            let mut got = vec![0u8; hello_srv.len()];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(got, hello_srv);
+            s.write_all(&got).unwrap();
+        });
+        let cfg = fake_http_cfg(addr.port());
+        let port = ensure_forwarder("sni156http", &cfg, None).unwrap();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+        let mut first_write =
+            b"CONNECT 203.0.113.7:443 HTTP/1.1\r\nHost: 203.0.113.7:443\r\n\r\n".to_vec();
+        first_write.extend_from_slice(&hello);
+        client.write_all(&first_write).unwrap();
+        let mut first = [0u8; 4096];
+        let n = client.read(&mut first).unwrap();
+        assert_eq!(&first[..n], CONNECT_OK_RESPONSE);
+        let mut echoed = vec![0u8; hello.len()];
+        client.read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, hello);
+        server.join().unwrap();
+        stop_forwarder("sni156http");
+    }
+
+    /// Domain CONNECT with an immediate upstream prelude: the
+    /// 200 head must still arrive alone, prelude after the
+    /// settle delay (emulator reply-parser coalesce guard).
+    #[test]
+    fn connect_200_not_coalesced_with_prelude() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_head(&mut s);
+            let mut resp = b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec();
+            resp.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x2a, 0x02]);
+            s.write_all(&resp).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        let cfg = fake_http_cfg(addr.port());
+        let port = ensure_forwarder("coalesce156", &cfg, None).unwrap();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+        client.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").unwrap();
+        let mut first = [0u8; 4096];
+        let n = client.read(&mut first).unwrap();
+        assert_eq!(&first[..n], CONNECT_OK_RESPONSE,
+            "prelude coalesced into 200 read");
+        let mut prelude = [0u8; 6];
+        client.read_exact(&mut prelude).unwrap();
+        assert_eq!(prelude, [0x16, 0x03, 0x03, 0x00, 0x2a, 0x02]);
+        server.join().unwrap();
+        stop_forwarder("coalesce156");
+    }
 }

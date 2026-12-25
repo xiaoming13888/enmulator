@@ -889,7 +889,7 @@ fn get_device_proxy(
         forwarder_attempted_count: fwd_attempted,
         forwarder_failed_count: fwd_failed,
         forwarder_last_status: fwd_last_status,
-        proxy_log_tail: set_proxy::proxy_log_tail(&device_dir, 8),
+        proxy_log_tail: set_proxy::proxy_log_tail(&device_dir, 12),
         proxy_log_path: device_dir.join(set_proxy::PROXY_LOG_NAME).to_string_lossy().to_string(),
         has_password: saved
             .as_ref()
