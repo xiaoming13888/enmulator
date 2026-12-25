@@ -158,7 +158,7 @@ async fn start_device(
             state.device_store.update_status(&id, "running");
             // beta.158: API-started phones get the same
             // boot-time guest DNS apply as UI-started ones
-            // (Private DNS off + resolver -> 10.0.2.3 (virtual DNS, beta.161)).
+            // (Private DNS off + resolver -> 10.0.2.2).
             if proxy_enabled {
                 let sdk = sdk_path.clone();
                 let id_boot = id.clone();

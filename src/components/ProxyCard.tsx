@@ -41,8 +41,6 @@ interface DeviceProxyState {
   dns_selftest_success_count?: number;
   dns_selftest_last_status?: string | null;
   dns_guest_state?: string | null;
-  dns_bind_addr?: string | null;
-  dns_advertised?: string | null;
   proxy_log_tail?: string[];
   proxy_log_path?: string;
   has_password: boolean;
@@ -63,9 +61,9 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   const [showPass, setShowPass] = useState(false);
   const [deviceValue, setDeviceValue] = useState<string | null>(null);
   const [deviceValueNote, setDeviceValueNote] = useState('');
-  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null; attemptedCount: number; failedCount: number; lastStatus: string | null; logTail: string[]; dnsRunning: boolean; dnsMode: string | null; dnsQueryCount: number; dnsSuccessCount: number; dnsFailedCount: number; dnsLastName: string | null; dnsLastStatus: string | null; dnsSelftestCount: number; dnsSelftestSuccessCount: number; dnsSelftestLastStatus: string | null; dnsGuestState: string | null; dnsBindAddr: string | null; dnsAdvertised: string | null }>({
+  const [forwarder, setForwarder] = useState<{ running: boolean; port: number | null; lastError: string | null; warning: string | null; logPath: string; successCount: number; lastTarget: string | null; attemptedCount: number; failedCount: number; lastStatus: string | null; logTail: string[]; dnsRunning: boolean; dnsMode: string | null; dnsQueryCount: number; dnsSuccessCount: number; dnsFailedCount: number; dnsLastName: string | null; dnsLastStatus: string | null; dnsSelftestCount: number; dnsSelftestSuccessCount: number; dnsSelftestLastStatus: string | null; dnsGuestState: string | null }>({
     running: false, port: null, lastError: null, warning: null, logPath: '', successCount: 0, lastTarget: null, attemptedCount: 0, failedCount: 0, lastStatus: null, logTail: [],
-    dnsRunning: false, dnsMode: null, dnsQueryCount: 0, dnsSuccessCount: 0, dnsFailedCount: 0, dnsLastName: null, dnsLastStatus: null, dnsSelftestCount: 0, dnsSelftestSuccessCount: 0, dnsSelftestLastStatus: null, dnsGuestState: null, dnsBindAddr: null, dnsAdvertised: null,
+    dnsRunning: false, dnsMode: null, dnsQueryCount: 0, dnsSuccessCount: 0, dnsFailedCount: 0, dnsLastName: null, dnsLastStatus: null, dnsSelftestCount: 0, dnsSelftestSuccessCount: 0, dnsSelftestLastStatus: null, dnsGuestState: null,
   });
   const [msg, setMsg] = useState('');
   const [msgState, setMsgState] = useState<ActionState>('idle');
@@ -97,8 +95,6 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       dnsSelftestSuccessCount: st.dns_selftest_success_count ?? 0,
       dnsSelftestLastStatus: st.dns_selftest_last_status ?? null,
       dnsGuestState: st.dns_guest_state ?? null,
-      dnsBindAddr: st.dns_bind_addr ?? null,
-      dnsAdvertised: st.dns_advertised ?? null,
     });
   };
 
@@ -364,7 +360,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
         <div className="proxy-card-row">
           <span className="proxy-hint">
             {forwarder.dnsRunning
-              ? `本地 DNS 转发运行中（监听 ${forwarder.dnsBindAddr || '0.0.0.0'}:53，手机 DNS 指向 ${forwarder.dnsAdvertised || '10.0.2.3（模拟器虚拟 DNS）'}，${forwarder.dnsMode || ''}解析），手机 DNS 查询 ${forwarder.dnsQueryCount} 次（成功 ${forwarder.dnsSuccessCount} / 失败 ${forwarder.dnsFailedCount}）${forwarder.dnsLastName ? `，最近查询 ${forwarder.dnsLastName}` : ''}${forwarder.dnsLastStatus ? `，最近状态：${forwarder.dnsLastStatus}` : ''}；转发器自测 ${forwarder.dnsSelftestCount} 次（成功 ${forwarder.dnsSelftestSuccessCount}${forwarder.dnsSelftestLastStatus ? `，最近：${forwarder.dnsSelftestLastStatus}` : ''}，自测不计入手机查询）${forwarder.dnsGuestState ? `；客机 DNS：${forwarder.dnsGuestState}` : '；客机 DNS 尚未应用（开机后自动应用）'}`
+              ? `本地 DNS 转发运行中（0.0.0.0:53，手机经 10.0.2.2 访问，${forwarder.dnsMode || ''}解析），手机 DNS 查询 ${forwarder.dnsQueryCount} 次（成功 ${forwarder.dnsSuccessCount} / 失败 ${forwarder.dnsFailedCount}）${forwarder.dnsLastName ? `，最近查询 ${forwarder.dnsLastName}` : ''}${forwarder.dnsLastStatus ? `，最近状态：${forwarder.dnsLastStatus}` : ''}；转发器自测 ${forwarder.dnsSelftestCount} 次（成功 ${forwarder.dnsSelftestSuccessCount}${forwarder.dnsSelftestLastStatus ? `，最近：${forwarder.dnsSelftestLastStatus}` : ''}，自测不计入手机查询）${forwarder.dnsGuestState ? `；客机 DNS：${forwarder.dnsGuestState}` : '；客机 DNS 尚未应用（开机后自动应用）'}`
               : `本地 DNS 转发未运行${forwarder.dnsMode ? `（${forwarder.dnsMode}）` : ''}${forwarder.dnsLastStatus ? `：${forwarder.dnsLastStatus}` : '：手机 DNS 仍走电脑默认解析，如网页报 DNS 错误请重启手机'}`}
           </span>
         </div>
