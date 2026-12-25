@@ -3956,7 +3956,6 @@ fn install_play_store_blocking(
 /// command, log each result, return the Chinese summary. See
 /// play_store::sign_in_fix_commands for the why. Never fatal.
 fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
-    let mut pin = play_store::PinOutcome::Failed;
     let mut webview_selected = false;
     for cmd in play_store::sign_in_fix_commands() {
         let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
@@ -3967,9 +3966,6 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
             ok,
             play_store::tail_lines(&out, 2).replace('\n', " | ")
         );
-        if cmd.starts_with("locksettings set-pin") {
-            pin = play_store::classify_pin_result(ok, &out);
-        }
         if cmd.contains("set-webview-implementation") && ok {
             webview_selected = true;
         }
@@ -3982,9 +3978,63 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     {
         webview_selected = true;
     }
+    let pin = ensure_fallback_pin(sdk_path, serial);
     let summary = play_store::sign_in_fix_summary(&pin, webview_selected);
     eprintln!("[Play登录修复] {}", summary);
     summary
+}
+
+/// beta.160 verify-first fallback PIN. Proof rules: verify
+/// --old 1234 success = PIN is 1234; set attempts each followed
+/// by verify; Existing only when dumpsys lock_settings states a
+/// real credential type; otherwise Failed with raw outputs.
+/// (beta.159 read set-pin failure text as "credential exists"
+/// when the user had never set one — 1234 was never set and the
+/// Play prompt had nothing to verify.)
+fn ensure_fallback_pin(sdk_path: &PathBuf, serial: &str) -> play_store::PinOutcome {
+    let verify = |sdk_path: &PathBuf, serial: &str| -> (bool, String) {
+        let (ok, out) = adb_bridge::shell_full(
+            sdk_path,
+            serial,
+            &play_store::pin_verify_command(),
+        )
+        .unwrap_or((false, String::new()));
+        (play_store::classify_pin_verify(ok, &out), out)
+    };
+    let (already, _) = verify(sdk_path, serial);
+    if already {
+        eprintln!("[Play登录修复] 锁屏 PIN 已校验为 {}", play_store::FALLBACK_LOCK_PIN);
+        return play_store::PinOutcome::AlreadyFallback;
+    }
+    let mut raws: Vec<String> = Vec::new();
+    for cmd in play_store::pin_set_attempt_commands() {
+        let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
+            .unwrap_or((false, String::new()));
+        eprintln!(
+            "[Play登录修复] {} -> ok={} {}",
+            cmd,
+            ok,
+            play_store::tail_lines(&out, 2).replace('\n', " | ")
+        );
+        if !out.trim().is_empty() {
+            raws.push(format!("{} => {}", cmd, play_store::tail_lines(&out, 2).replace('\n', " | ")));
+        }
+        let (verified, _) = verify(sdk_path, serial);
+        if verified {
+            eprintln!("[Play登录修复] 锁屏 PIN {} 已设置并校验通过", play_store::FALLBACK_LOCK_PIN);
+            return play_store::PinOutcome::SetByUs;
+        }
+    }
+    let dump = adb_bridge::shell(sdk_path, serial, "dumpsys lock_settings")
+        .unwrap_or_default();
+    if let Some(t) = play_store::parse_credential_type(&dump) {
+        if !play_store::credential_type_is_none(&t) {
+            eprintln!("[Play登录修复] lock_settings credentialType={}，已有自设凭据，未改动", t);
+            return play_store::PinOutcome::Existing;
+        }
+        raws.push(format!("credentialType={}", t));
+    }
+    play_store::PinOutcome::Failed(raws.join("；"))
 }
 
 /// beta.159 diagnostics button: apply the sign-in fix, then

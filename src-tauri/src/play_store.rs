@@ -719,9 +719,9 @@ pub fn sign_in_fix_commands() -> Vec<String> {
         // prompt to render at all.
         "settings put secure lockscreen.disabled 0".into(),
         "locksettings set-disabled false".into(),
-        // Ensure a lockscreen credential exists (no-op failure
-        // when one is already set; classified by the caller).
-        format!("locksettings set-pin {}", FALLBACK_LOCK_PIN),
+        // Lockscreen PIN ensured separately by the caller
+        // (verify-first flow, beta.160): set-pin failure text
+        // alone must never be read as "credential exists".
         // Google components enabled.
         "pm enable com.google.android.gms".into(),
         "pm enable com.google.android.gsf".into(),
@@ -740,44 +740,89 @@ pub fn sign_in_fix_commands() -> Vec<String> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PinOutcome {
-    /// We just set the fallback PIN (none existed).
+    /// We just set the fallback PIN and verified it.
     SetByUs,
-    /// A credential already existed; untouched.
+    /// PIN 1234 already was the credential (verified).
+    AlreadyFallback,
+    /// A different credential exists (lock_settings dump says
+    /// so); untouched.
     Existing,
-    Failed,
+    /// Setting failed; carries raw guest output for evidence.
+    Failed(String),
 }
 
-/// Classify `locksettings set-pin 1234` result. Success means no
-/// credential existed. Failure mentioning an existing/old
-/// credential means the user's own PIN/password is in place.
+/// beta.160: `locksettings set-pin` failure text is NOT proof a
+/// credential exists — beta.159 classified any failure mentioning
+/// "credential"/"old" as Existing, but the user had never set a
+/// lockscreen password, so PIN 1234 was never set and the Play
+/// credential prompt had nothing to verify (black/stuck). Only a
+/// successful `locksettings verify --old 1234` proves the
+/// fallback PIN, and only the lock_settings dump proves some
+/// other credential exists. Everything else is Failed(raw).
 pub fn classify_pin_result(ok: bool, output: &str) -> PinOutcome {
     if ok {
-        return PinOutcome::SetByUs;
-    }
-    let lower = output.to_lowercase();
-    if lower.contains("already")
-        || lower.contains("old")
-        || lower.contains("existing")
-        || lower.contains("credential")
-    {
-        PinOutcome::Existing
+        PinOutcome::SetByUs
     } else {
-        PinOutcome::Failed
+        PinOutcome::Failed(output.trim().to_string())
     }
+}
+
+/// Credential type from `dumpsys lock_settings`, when the dump
+/// states one. None = dump did not say (never guess).
+pub fn parse_credential_type(dumpsys_output: &str) -> Option<String> {
+    for line in dumpsys_output.lines() {
+        let t = line.trim();
+        let lower = t.to_lowercase();
+        for key in ["credentialtype", "credential type", "locktype", "password type"] {
+            if lower.contains(key) {
+                let v = t.rsplit(['=', ':']).next().unwrap_or("").trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A dump type meaning "no credential" (none/swipe/unspecified).
+pub fn credential_type_is_none(cred_type: &str) -> bool {
+    let t = cred_type.to_lowercase();
+    t.contains("none") || t.contains("swipe") || t.contains("unspecified") || t == "0" || t == "-1"
+}
+
+/// Commands tried, in order, to set the fallback PIN when
+/// verify shows it is not already the credential. The empty-old
+/// and clear variants cover images whose locksettings demands
+/// an explicit old credential even when none is set; clear with
+/// an empty old cannot remove a real user credential.
+pub fn pin_set_attempt_commands() -> Vec<String> {
+    vec![
+        format!("locksettings set-pin {}", FALLBACK_LOCK_PIN),
+        format!("locksettings set-pin --old '' {}", FALLBACK_LOCK_PIN),
+        "locksettings clear --old ''".into(),
+        format!("locksettings set-pin {}", FALLBACK_LOCK_PIN),
+    ]
 }
 
 /// Chinese one-line summary of a fix run for the UI card/modal.
 pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
     let pin_note = match pin {
         PinOutcome::SetByUs => format!(
-            "原手机无锁屏密码，已设置锁屏 PIN {}（Play「Use password」确认时输入它；可在手机设置里改）",
+            "原手机无锁屏密码，已设置并校验锁屏 PIN {}（Play「Use password」确认时输入它，或点「黑屏自动输入 PIN」；可在手机设置里改）",
             FALLBACK_LOCK_PIN
         ),
+        PinOutcome::AlreadyFallback => format!(
+            "锁屏 PIN 已校验为 {}（Play「Use password」黑屏时点「黑屏自动输入 PIN」，或盲打 {} 回车）",
+            FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN
+        ),
         PinOutcome::Existing => {
-            "手机已有锁屏凭据，未改动（Play「Use password」时输入你自己的锁屏密码/PIN）".into()
+            "手机已有你自己设的锁屏凭据，未改动（Play「Use password」时点「用模拟器窗口打开」，在模拟器窗口里输入你的锁屏密码/PIN）".into()
         }
-        PinOutcome::Failed => format!(
-            "锁屏 PIN 自动设置未成功：请在手机「设置→安全→屏幕锁定」手动设一个 PIN（如 {}），再回 Play 点 Use password",
+        PinOutcome::Failed(raw) => format!(
+            "锁屏 PIN {} 自动设置未成功（原始输出：{}）。请点「用模拟器窗口打开」，在手机「设置→安全→屏幕锁定」手动设 PIN {}，再回 Play 点 Use password",
+            FALLBACK_LOCK_PIN,
+            if raw.is_empty() { "无输出" } else { raw.as_str() },
             FALLBACK_LOCK_PIN
         ),
     };
@@ -939,6 +984,7 @@ pub fn diagnostics_commands() -> Vec<&'static str> {
         "dumpsys webviewupdate",
         "pm list packages | grep -i webview",
         "locksettings get-disabled",
+        "dumpsys lock_settings",
         "getprop debug.hwui.renderer",
         "dumpsys package com.android.vending | grep -m1 versionName",
         "pm list packages -d | grep googlequicksearchbox; dumpsys package com.google.android.googlequicksearchbox | grep -E -m2 'versionName|enabled='",
@@ -1182,7 +1228,7 @@ mod tests {
         assert!(cmds.contains("setprop debug.hwui.renderer skiagl"));
         assert!(cmds.contains("lockscreen.disabled 0"));
         assert!(cmds.contains("locksettings set-disabled false"));
-        assert!(cmds.contains(&format!("locksettings set-pin {}", FALLBACK_LOCK_PIN)));
+        assert!(!cmds.contains("locksettings set-pin"), "PIN set is verify-first flow, not a blind fix command");
         assert!(cmds.contains("pm enable com.google.android.gms"));
         assert!(cmds.contains("pm disable com.google.android.googlequicksearchbox"));
         // AOSP WebView selected before Google's so an absent
@@ -1195,14 +1241,36 @@ mod tests {
     #[test]
     fn pin_outcome_classification() {
         assert_eq!(classify_pin_result(true, "Pin set"), PinOutcome::SetByUs);
+        // beta.160 regression: failure mentioning credential/old
+        // is Failed(raw), never Existing — the user had no
+        // lockscreen password and 1234 was silently never set.
         assert_eq!(
-            classify_pin_result(false, "java.lang.IllegalStateException: credential already set"),
-            PinOutcome::Existing
+            classify_pin_result(false, "java.lang.IllegalStateException: Old credential required"),
+            PinOutcome::Failed("java.lang.IllegalStateException: Old credential required".into())
         );
-        assert_eq!(classify_pin_result(false, "unknown command"), PinOutcome::Failed);
+        assert_eq!(
+            classify_pin_result(false, "credential already set"),
+            PinOutcome::Failed("credential already set".into())
+        );
         let s = sign_in_fix_summary(&PinOutcome::SetByUs, true);
         assert!(s.contains(FALLBACK_LOCK_PIN) && s.contains("Use password"));
         assert!(sign_in_fix_summary(&PinOutcome::Existing, false).contains("未改动"));
+        assert!(sign_in_fix_summary(&PinOutcome::AlreadyFallback, true).contains("已校验"));
+        let f = sign_in_fix_summary(&PinOutcome::Failed("boom".into()), false);
+        assert!(f.contains("boom") && f.contains("手动设"));
+        // Credential-type parsing never guesses.
+        assert_eq!(
+            parse_credential_type("  credentialType=2\n").as_deref(),
+            Some("2")
+        );
+        assert_eq!(parse_credential_type("nothing here"), None);
+        assert!(credential_type_is_none("none"));
+        assert!(credential_type_is_none("0"));
+        assert!(!credential_type_is_none("2"));
+        let attempts = pin_set_attempt_commands().join("\n");
+        assert!(attempts.contains(&format!("locksettings set-pin {}", FALLBACK_LOCK_PIN)));
+        assert!(attempts.contains("--old ''"));
+        assert!(diagnostics_commands().iter().any(|c| c.contains("lock_settings")));
     }
 
     #[test]
