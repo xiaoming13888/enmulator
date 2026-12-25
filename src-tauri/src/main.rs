@@ -521,7 +521,7 @@ fn start_device_inner(
                 }
                 // beta.158: -dns-server alone never moved the
                 // guest resolver (0 queries in beta.157); force
-                // Private DNS off + resolver -> 10.0.2.2 too.
+                // Private DNS off + resolver -> 10.0.2.3 (virtual DNS, beta.161) too.
                 let guest = apply_guest_dns_live(&sdk, &serial, &id_boot, &device_dir_boot);
                 eprintln!("proxy guest DNS: {}", guest);
             }
@@ -687,7 +687,7 @@ fn hot_apply_proxy(
     device_dir: &std::path::Path,
 ) -> Result<String, String> {
     // beta.158: guest DNS is forced live too (Private DNS
-    // off + resolver -> 10.0.2.2), so even a phone launched
+    // off + resolver -> 10.0.2.3 (virtual DNS, beta.161)), so even a phone launched
     // without -dns-server can move its DNS path without a
     // restart. Report the applied state honestly.
     let guest_dns = apply_guest_dns_live(sdk_path, serial, id, device_dir);
@@ -790,7 +790,7 @@ fn watchdog_proxy(
 }
 
 /// beta.158: force guest DNS onto the local forwarder
-/// (Private DNS off + resolver -> 10.0.2.2 via ndc
+/// (Private DNS off + resolver -> 10.0.2.3 (virtual DNS, beta.161) via ndc
 /// setnetdns/setprop). Returns the card/log summary.
 fn apply_guest_dns_live(
     sdk_path: &PathBuf,
@@ -888,6 +888,9 @@ struct DeviceProxyState {
     dns_selftest_success_count: u64,
     dns_selftest_last_status: Option<String>,
     dns_guest_state: Option<String>,
+    /// beta.161 listener bind addr + guest-advertised DNS.
+    dns_bind_addr: Option<String>,
+    dns_advertised: Option<String>,
     proxy_log_tail: Vec<String>,
     proxy_log_path: String,
 }
@@ -982,6 +985,8 @@ fn get_device_proxy(
         dns_selftest_success_count: dns.selftest_success_count,
         dns_selftest_last_status: dns.selftest_last_status,
         dns_guest_state: dns.guest_state,
+        dns_bind_addr: dns.bind_addr,
+        dns_advertised: dns.advertised,
         proxy_log_tail: set_proxy::proxy_log_tail(&device_dir, 12),
         proxy_log_path: device_dir.join(set_proxy::PROXY_LOG_NAME).to_string_lossy().to_string(),
         has_password: saved

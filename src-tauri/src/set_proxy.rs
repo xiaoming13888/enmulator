@@ -754,9 +754,18 @@ pub const DNS_SERVER_ARG: &str = "127.0.0.1";
 /// non-loopback host interface and a loopback-only listener
 /// never sees it (beta.157: 0 phone queries).
 pub const DNS_BIND_ADDR: &str = "0.0.0.0";
-/// Host alias as seen from inside the guest; the guest
-/// resolver is pointed here so queries land on DNS_BIND_ADDR.
-pub const GUEST_DNS_HOST: &str = "10.0.2.2";
+/// beta.161: guest resolver target = the emulator VIRTUAL DNS
+/// 10.0.2.3, never the host alias 10.0.2.2. Evidence
+/// 2026-12-25 (beta.160): guest DNS forced to 10.0.2.2 got
+/// ZERO queries to the host forwarder and Chrome reported
+/// Offline/No internet — emulator NAT maps 10.0.2.2 to host
+/// loopback for TCP but does not deliver guest UDP/53 to a
+/// host listener. 10.0.2.3 is the one DNS address the
+/// emulator itself intercepts and forwards to the
+/// `-dns-server` value (127.0.0.1 = our forwarder); without
+/// `-dns-server` it forwards to the host default resolver,
+/// so advertising 10.0.2.3 can never be a dead DNS.
+pub const GUEST_DNS_HOST: &str = "10.0.2.3";
 /// Self-test query name: unique (cannot collide with a phone
 /// query) and under .invalid, so the upstream answer is a
 /// fast NXDOMAIN — any non-SERVFAIL response proves the
@@ -1597,6 +1606,10 @@ pub struct DnsStatus {
     pub selftest_last_status: Option<String>,
     /// beta.158 guest-side DNS applied state summary.
     pub guest_state: Option<String>,
+    /// beta.161 actual listener bind address (fallback chain).
+    pub bind_addr: Option<String>,
+    /// beta.161 DNS address advertised to the guest.
+    pub advertised: Option<String>,
 }
 
 pub fn dns_status(device_id: &str) -> DnsStatus {
@@ -1622,6 +1635,11 @@ pub fn dns_status(device_id: &str) -> DnsStatus {
                     selftest_success_count: st.selftest_success_count,
                     selftest_last_status: st.selftest_last_status.clone(),
                     guest_state,
+                    bind_addr: Some(svc.bind_addr.clone()),
+                    advertised: Some(format!(
+                        "{}（模拟器虚拟 DNS，经 -dns-server {} 转本地转发器）",
+                        GUEST_DNS_HOST, DNS_SERVER_ARG
+                    )),
                 };
             }
             return DnsStatus {
@@ -1767,13 +1785,35 @@ pub fn parse_net_ids(ndc_list: &str, dumpsys: &str) -> Vec<u32> {
     out
 }
 
-fn ndc_output_ok(out: &str) -> bool {
+/// beta.161: ndc success detection. beta.160 masked failure
+/// as success: guest log showed setnetdns "成功" while ndc
+/// actually printed "500 0 Command not recognised" (this
+/// Android build's ndc has no `resolver setnetdns`). ndc
+/// replies are "<code> <...>" lines; only 200 (or empty
+/// output from builds that print nothing on success) is OK.
+pub fn ndc_output_ok(out: &str) -> bool {
     let lower = out.to_ascii_lowercase();
-    !lower.contains("error")
-        && !lower.contains("unknown command")
-        && !lower.contains("usage:")
-        && !lower.contains("failed")
-        && !lower.contains("exception")
+    for bad in [
+        "error", "unknown command", "usage:", "failed",
+        "exception", "not recognised", "not recognized",
+        "command not", "no such", "invalid", "permission denied",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(code) = line.split_whitespace().next() {
+            if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+                return code == "200";
+            }
+        }
+    }
+    true
 }
 
 /// Apply guest DNS settings through `run` (adb shell in
@@ -1892,6 +1932,48 @@ pub fn apply_guest_dns<F: FnMut(&str) -> Result<String, String>>(
     log(format!("[客机DNS] net.dns1 回读「{}」", dns1));
     if dns1 == GUEST_DNS_HOST {
         parts.push(format!("net.dns1={}", GUEST_DNS_HOST));
+    }
+
+    // 4. beta.161 guest-perspective verification: trigger a
+    //    lookup of a unique .invalid name FROM the guest and
+    //    watch whether it arrives at the local forwarder.
+    //    Only then claim guest DNS rides the proxy. If it
+    //    does not arrive (phone launched without -dns-server,
+    //    or setnetdns unsupported on this build), 10.0.2.3
+    //    still resolves via the host default resolver — say
+    //    so honestly; never leave a dead DNS advertised.
+    let fwd = dns_status(device_id);
+    if fwd.running {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let check_name = format!("laiyu-guest-{:x}.invalid", nanos & 0xffff_ffff);
+        let before = fwd.query_count;
+        let _ = run(&format!("ping -c 1 -W 2 {}", check_name));
+        let mut arrived = false;
+        for _ in 0..6 {
+            let st = dns_status(device_id);
+            if st.query_count > before
+                && st.last_name.as_deref() == Some(check_name.as_str())
+            {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if arrived {
+            parts.push("客机 DNS 自测通过（查询已到达本地转发器，经代理解析）".into());
+            log(format!("[客机DNS] 客机自测 {} 已到达转发器", check_name));
+        } else {
+            parts.push("客机 DNS 自测未到达本地转发器：DNS 暂走电脑默认解析（网页仍经代理），重启手机后经 -dns-server 走代理 DNS".into());
+            log(format!("[客机DNS] 客机自测 {} 未到达转发器（查询计数 {} 未增）", check_name, before));
+        }
+    } else {
+        parts.push(format!(
+            "本地 DNS 转发器未运行，客机 DNS 保持模拟器默认 {}（电脑默认解析）",
+            GUEST_DNS_HOST
+        ));
     }
 
     let summary = parts.join("；");
@@ -4485,7 +4567,7 @@ mod tests {
         assert_eq!(tcp.local_addr().unwrap().ip().to_string(), "0.0.0.0");
         assert_eq!(udp.local_addr().unwrap().port(), port);
         assert_eq!(DNS_BIND_ADDR, "0.0.0.0");
-        assert_eq!(GUEST_DNS_HOST, "10.0.2.2");
+        assert_eq!(GUEST_DNS_HOST, "10.0.2.3");
         assert_eq!(DNS_SERVER_ARG, "127.0.0.1");
     }
 
@@ -4542,21 +4624,34 @@ mod tests {
                 "settings get global private_dns_mode" => "off\n".into(),
                 "ndc network list" => "100\n".into(),
                 c if c.starts_with("dumpsys") => "netId: 100".into(),
-                "getprop net.dns1" => "10.0.2.2\n".into(),
+                "getprop net.dns1" => "10.0.2.3\n".into(),
                 _ => String::new(),
             })
         };
         let summary = apply_guest_dns("guestdns1", None, &mut run);
         assert!(cmds.iter().any(|c| c == "settings put global private_dns_mode off"));
-        assert!(cmds.iter().any(|c| c == "ndc resolver setnetdns 100 \"\" 10.0.2.2"), "{:?}", cmds);
-        assert!(cmds.iter().any(|c| c == "setprop net.dns1 10.0.2.2"));
+        assert!(cmds.iter().any(|c| c == "ndc resolver setnetdns 100 \"\" 10.0.2.3"), "{:?}", cmds);
+        assert!(cmds.iter().any(|c| c == "setprop net.dns1 10.0.2.3"));
         assert!(summary.contains("Private DNS 已关"), "{}", summary);
         assert!(summary.contains("setnetdns netId=100"), "{}", summary);
-        assert!(summary.contains("net.dns1=10.0.2.2"), "{}", summary);
+        assert!(summary.contains("net.dns1=10.0.2.3"), "{}", summary);
         assert_eq!(guest_dns_state("guestdns1").as_deref(), Some(summary.as_str()));
         assert_eq!(dns_status("guestdns1").guest_state.as_deref(), Some(summary.as_str()));
         clear_guest_dns_state("guestdns1");
         assert!(guest_dns_state("guestdns1").is_none());
+    }
+
+    #[test]
+    fn ndc_output_ok_rejects_command_not_recognised() {
+        // beta.160 regression: this exact guest output was
+        // logged as setnetdns success.
+        assert!(!ndc_output_ok("500 0 Command not recognised"));
+        assert!(!ndc_output_ok("500 0 Command not recognized"));
+        assert!(!ndc_output_ok("400 0 Unknown command"));
+        assert!(!ndc_output_ok("Error: unknown"));
+        assert!(ndc_output_ok("200 0 Resolver command succeeded"));
+        assert!(ndc_output_ok(""));
+        assert!(ndc_output_ok("\n"));
     }
 
     #[test]
@@ -4567,14 +4662,17 @@ mod tests {
                 "ndc network list" => String::new(),
                 c if c.starts_with("dumpsys") => String::new(),
                 c if c.starts_with("ndc resolver") => "Error: unknown".into(),
-                "getprop net.dns1" => "10.0.2.2\n".into(),
+                "getprop net.dns1" => "10.0.2.3\n".into(),
                 _ => String::new(),
             })
         };
         let summary = apply_guest_dns("guestdns2", None, &mut run);
         // Fallback netId 100 was tried, refused; setprop carried it.
         assert!(summary.contains("setnetdns 未成功"), "{}", summary);
-        assert!(summary.contains("net.dns1=10.0.2.2"), "{}", summary);
+        // beta.161: no dead DNS advertised, honest fallback.
+        assert!(!summary.contains("10.0.2.2"), "{}", summary);
+        assert!(summary.contains("模拟器默认 10.0.2.3"), "{}", summary);
+        assert!(summary.contains("net.dns1=10.0.2.3"), "{}", summary);
         clear_guest_dns_state("guestdns2");
     }
 }
