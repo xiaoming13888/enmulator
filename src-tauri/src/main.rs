@@ -4140,7 +4140,8 @@ fn play_sign_in_diagnostics_blocking(
 /// beta.160: blind PIN entry for the FLAG_SECURE credential
 /// prompt. The mirror is black by Android rule, but input still
 /// reaches the window. Safety gates, in order: phone running,
-/// focus really is the credential confirmation, and
+/// focus is the credential confirmation, unknown (secure
+/// window reports none, beta.163), or FLAG_SECURE, and
 /// `locksettings verify` proves the fallback PIN is the current
 /// credential — a user's own different PIN is never guessed.
 #[tauri::command]
@@ -4180,19 +4181,52 @@ fn play_enter_fallback_pin_blocking(
             serial
         ));
     }
+    // beta.163: the FLAG_SECURE credential window often reports
+    // no focus at all (beta.162 user: 焦点：未知 on the black
+    // page), so also consult topResumedActivity and the focused
+    // window's FLAG_SECURE bit, and treat unknown focus as
+    // allowed for this explicit click — the PIN is still only
+    // typed after locksettings verify proves 1234 is current.
+    // Only a known non-credential, non-secure focus blocks.
     let focus_out = adb_bridge::shell(
         &sdk_path,
         &serial,
         "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
     )
     .unwrap_or_default();
-    let focus = play_store::parse_focus_activity(&focus_out).unwrap_or_default();
+    let mut focus = play_store::parse_focus_activity(&focus_out).unwrap_or_default();
+    let mut focused_secure: Option<bool> = None;
     if !play_store::is_credential_focus(&focus) {
+        let act_out = adb_bridge::shell(
+            &sdk_path,
+            &serial,
+            "dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'",
+        )
+        .unwrap_or_default();
+        if let Some(top) = play_store::parse_focus_activity(&act_out) {
+            if play_store::is_credential_focus(&top) || focus.is_empty() {
+                focus = top;
+            }
+        }
+    }
+    if !focus.is_empty() && !play_store::is_credential_focus(&focus) {
+        let win_out = adb_bridge::shell(&sdk_path, &serial, "dumpsys window windows")
+            .unwrap_or_default();
+        focused_secure = play_store::parse_focused_window_secure(&win_out);
+    }
+    if !play_store::pin_entry_allowed(&focus, focused_secure) {
         return Err(format!(
             "当前页面不是密码确认页（焦点：{}），未输入任何内容。请先在 Play 里点 Use password 到黑屏页，再点本按钮。",
-            if focus.is_empty() { "未知".into() } else { focus }
+            focus
         ));
     }
+    let focus_note = if focus.is_empty() {
+        "（焦点未知，安全窗口常见；已按你的点击在校验 PIN 后输入）"
+    } else if play_store::is_credential_focus(&focus) {
+        "（已确认密码确认页）"
+    } else {
+        "（焦点窗口带 FLAG_SECURE）"
+    };
     let (ok, out) = adb_bridge::shell_full(
         &sdk_path,
         &serial,
@@ -4220,8 +4254,8 @@ fn play_enter_fallback_pin_blocking(
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
     Ok(format!(
-        "已校验并自动输入 PIN {} + 回车。等几秒看投屏是否离开黑屏进入 Play；若仍黑屏，再点一次本按钮，或点「用模拟器窗口打开」在模拟器窗口里确认页面状态。",
-        play_store::FALLBACK_LOCK_PIN
+        "已校验并自动输入 PIN {} + 回车{}。等几秒看投屏是否离开黑屏进入 Play；若仍黑屏，再点一次本按钮，或点「用模拟器窗口打开」在模拟器窗口里确认页面状态。",
+        play_store::FALLBACK_LOCK_PIN, focus_note
     ))
 }
 

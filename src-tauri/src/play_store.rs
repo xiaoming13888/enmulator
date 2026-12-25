@@ -948,6 +948,24 @@ pub fn is_credential_focus(focus: &str) -> bool {
         || f.contains("credential")
 }
 
+/// beta.163: may the explicit "黑屏自动输入 PIN" click type the
+/// PIN? The secure credential window often reports NO focus at
+/// all (mCurrentFocus=null / unparseable — user beta.162:
+/// 焦点：未知 on the black Use-password page), so requiring a
+/// named credential focus blocked the exact case the button
+/// exists for. The click itself is the user's assertion that the
+/// black page is showing, and the PIN is still only typed after
+/// `locksettings verify` proves 1234 is the current credential.
+/// Allow: credential focus, unknown/empty focus, or a focused
+/// FLAG_SECURE window. Block only a known, non-credential,
+/// non-secure focus (e.g. the store/launcher), where typing
+/// 1234+Enter would land in the wrong place.
+pub fn pin_entry_allowed(focus: &str, focused_secure: Option<bool>) -> bool {
+    focus.trim().is_empty()
+        || is_credential_focus(focus)
+        || focused_secure == Some(true)
+}
+
 /// Verify-then-type commands for the fallback PIN. The PIN is
 /// only typed after `locksettings verify` proves 1234 is the
 /// phone's current credential, so a user's own different PIN is
@@ -1345,6 +1363,26 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         let entry = pin_entry_commands().join("\n");
         assert!(entry.contains(&format!("input text {}", FALLBACK_LOCK_PIN)));
         assert!(entry.contains("input keyevent 66"));
+        // beta.163: unknown focus (secure window reports null)
+        // must not block the explicit click; known wrong focus does.
+        assert!(pin_entry_allowed("", None));
+        assert!(pin_entry_allowed("  ", None));
+        assert!(pin_entry_allowed(
+            "Window{x u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}",
+            None
+        ));
+        assert!(pin_entry_allowed(
+            "Window{x u0 com.example/.Secure}",
+            Some(true)
+        ));
+        assert!(!pin_entry_allowed(
+            "Window{x u0 com.android.vending/com.android.vending.AssetBrowserActivity}",
+            Some(false)
+        ));
+        assert!(!pin_entry_allowed(
+            "Window{x u0 com.android.vending/com.android.vending.AssetBrowserActivity}",
+            None
+        ));
         let g = secure_window_guidance();
         assert!(g.contains("FLAG_SECURE") && g.contains("模拟器"));
         assert!(g.contains(FALLBACK_LOCK_PIN));

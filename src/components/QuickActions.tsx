@@ -295,7 +295,7 @@ export default function QuickActions({
           className={btnClass('play_pin')}
           onClick={handlePlayEnterPin}
           disabled={states['play_pin'] === 'loading'}
-          title="Play 点 Use password 后投屏黑屏时点这里：密码确认页是 Android 安全窗口（FLAG_SECURE），投屏只能显示黑色但输入能到达。本按钮先确认当前页是密码确认页、且 PIN 1234 是当前锁屏密码，才自动输入 1234 并回车；不是则不输入、不会猜错锁定。"
+          title="Play 点 Use password 后投屏黑屏时点这里：密码确认页是 Android 安全窗口（FLAG_SECURE），投屏只能显示黑色但输入能到达。本按钮先校验 PIN 1234 是当前锁屏密码，才自动输入 1234 并回车（安全窗口焦点未知时也输入，beta.163）；焦点是明确的非密码页时不输入、不会猜错锁定。"
         >
           <span className="qa-btn-icon">⌨️</span>
           {states['play_pin'] === 'loading' ? '输入 PIN 中…' : '黑屏自动输入 PIN'}
