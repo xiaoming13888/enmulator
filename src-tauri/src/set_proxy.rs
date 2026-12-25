@@ -1005,6 +1005,9 @@ struct DnsShared {
 
 struct DnsService {
     port: u16,
+    /// Address actually bound (beta.160 fallback may be
+    /// 127.0.0.1 or the primary interface, not 0.0.0.0).
+    bind_addr: String,
     shutdown: Arc<AtomicBool>,
     threads_alive: Arc<std::sync::atomic::AtomicUsize>,
     shared: Arc<Mutex<DnsShared>>,
@@ -1094,32 +1097,77 @@ fn dns_handle_query(
     }
 }
 
-/// Bind the UDP+TCP pair on one port. A specific port retries
-/// briefly (shutdown race when rebinding 53 after a stop);
-/// port 0 picks an ephemeral pair (tests).
-fn bind_dns_sockets(
-    port: u16,
-) -> Result<(std::net::UdpSocket, TcpListener, u16), String> {
-    let attempts = if port == 0 { 10 } else { 20 };
-    let mut last_err = String::new();
-    for attempt in 0..attempts {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let udp = match std::net::UdpSocket::bind((DNS_BIND_ADDR, port)) {
-            Ok(u) => u,
-            Err(e) => {
-                last_err = e.to_string();
-                continue;
-            }
-        };
-        let bound_port = udp.local_addr().map(|a| a.port()).unwrap_or(port);
-        match TcpListener::bind((DNS_BIND_ADDR, bound_port)) {
-            Ok(tcp) => return Ok((udp, tcp, bound_port)),
-            Err(e) => last_err = e.to_string(),
+/// beta.160 bind candidates, in order. Evidence 2026-12-25:
+/// 0.0.0.0:53 failed with os error 10048 (address in use) on the
+/// user's machine — some other program (or a stale LaiyuPhone
+/// instance) already holds 53 on one interface, which blocks the
+/// wildcard bind even though other interfaces are free. The
+/// guest reaches the host via 10.0.2.2, the emulator NAT alias
+/// for the host loopback, so a 127.0.0.1:53 listener still
+/// receives guest queries; the primary-interface address is the
+/// last resort. Each candidate is tried UDP+TCP on the same
+/// address so the pair never splits across interfaces.
+pub fn dns_bind_candidates() -> Vec<String> {
+    let mut out = vec![DNS_BIND_ADDR.to_string(), "127.0.0.1".to_string()];
+    if let Some(ip) = primary_interface_ip() {
+        if !out.contains(&ip) {
+            out.push(ip);
         }
     }
-    Err(last_err)
+    out
+}
+
+/// Primary outbound interface IPv4 via the UDP-connect trick
+/// (no packet is sent). None when there is no route.
+fn primary_interface_ip() -> Option<String> {
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    udp.connect("8.8.8.8:53").ok()?;
+    let ip = udp.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+/// Bind the UDP+TCP pair on one port. Tries each bind candidate
+/// (beta.160) with a brief retry per candidate (shutdown race
+/// when rebinding 53 after a stop, or a stale instance exiting);
+/// port 0 picks an ephemeral pair (tests, first candidate only).
+/// Returns the sockets, bound port, and the address actually
+/// bound so status/logs never claim 0.0.0.0 when it fell back.
+fn bind_dns_sockets(
+    port: u16,
+) -> Result<(std::net::UdpSocket, TcpListener, u16, String), String> {
+    let candidates = if port == 0 {
+        vec![DNS_BIND_ADDR.to_string()]
+    } else {
+        dns_bind_candidates()
+    };
+    let attempts = if port == 0 { 10 } else { 8 };
+    let mut errors: Vec<String> = Vec::new();
+    for addr in &candidates {
+        let mut last_err = String::new();
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let udp = match std::net::UdpSocket::bind((addr.as_str(), port)) {
+                Ok(u) => u,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            let bound_port = udp.local_addr().map(|a| a.port()).unwrap_or(port);
+            match TcpListener::bind((addr.as_str(), bound_port)) {
+                Ok(tcp) => return Ok((udp, tcp, bound_port, addr.clone())),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        errors.push(format!("{}:{} {}", addr, port, last_err));
+    }
+    Err(errors.join("；"))
 }
 
 /// Start/update the global DNS forwarder for `device_id` with
@@ -1169,7 +1217,7 @@ pub fn ensure_dns_forwarder_at(
                 if changed {
                     log_line = Some(format!(
                         "[DNS转发切换] {}:{} 改为{}解析（上游 {}:{}，账号{}；DNS 转发是全局单例，多台手机不同代理时以最后启动/应用的为准）",
-                        DNS_BIND_ADDR,
+                        svc.bind_addr,
                         bound_port,
                         dns_mode_label(cfg),
                         cfg.host.trim(),
@@ -1191,7 +1239,7 @@ pub fn ensure_dns_forwarder_at(
         } else {
             reg.service = None;
             match bind_dns_sockets(port) {
-                Ok((udp, tcp, bound_port)) => {
+                Ok((udp, tcp, bound_port, bound_addr)) => {
                     let _ = udp.set_nonblocking(true);
                     let _ = tcp.set_nonblocking(true);
                     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1340,6 +1388,7 @@ pub fn ensure_dns_forwarder_at(
                     selftest = Some((shared.clone(), stats.clone(), bound_port));
                     reg.service = Some(DnsService {
                         port: bound_port,
+                        bind_addr: bound_addr.clone(),
                         shutdown,
                         threads_alive,
                         shared,
@@ -1348,7 +1397,7 @@ pub fn ensure_dns_forwarder_at(
                     reg.last_error = None;
                     log_line = Some(format!(
                         "[DNS转发启动] {}:{} UDP+TCP（手机经 {} 访问）→ {} DNS-over-TCP {}:{} / {}:{}（上游 {}:{}，账号{}）",
-                        DNS_BIND_ADDR,
+                        bound_addr,
                         bound_port,
                         GUEST_DNS_HOST,
                         dns_mode_label(cfg),
@@ -1364,8 +1413,9 @@ pub fn ensure_dns_forwarder_at(
                 }
                 Err(e) => {
                     let msg = format!(
-                        "本地 DNS 转发器监听 {}:{} 失败：{}（53 端口可能被其他程序占用；手机将不带本地 DNS 启动，DNS 仍走电脑默认解析）",
-                        DNS_BIND_ADDR, port, e
+                        "本地 DNS 转发器监听失败（已依次试 {}，均被占用：{}）。多为其他程序或未退出的旧 LaiyuPhone 占着 53 端口：关掉占用程序/旧窗口后重启这台手机即可自动重试；本次手机不带本地 DNS 启动，DNS 仍走电脑默认解析。",
+                        dns_bind_candidates().iter().map(|a| format!("{}:{}", a, port)).collect::<Vec<_>>().join("、"),
+                        e
                     );
                     // Log only when the failure changes, so the
                     // 5s watchdog retry cannot flood proxy.log.
@@ -1577,7 +1627,7 @@ pub fn dns_status(device_id: &str) -> DnsStatus {
             return DnsStatus {
                 running: false,
                 mode: Some("其他手机占用".into()),
-                last_status: Some("本地 DNS 转发（0.0.0.0:53）正被另一台手机的代理占用；启动/重新应用这台手机的代理会切换过来".into()),
+                last_status: Some(format!("本地 DNS 转发（{}:{}）正被另一台手机的代理占用；启动/重新应用这台手机的代理会切换过来", svc.bind_addr, svc.port)),
                 guest_state,
                 ..DnsStatus::default()
             };
@@ -4429,13 +4479,29 @@ mod tests {
     fn dns_bind_is_all_interfaces() {
         // beta.157 bound 127.0.0.1 only and the guest NAT
         // query never arrived (0 phone queries).
-        let (udp, tcp, port) = bind_dns_sockets(0).unwrap();
+        let (udp, tcp, port, addr) = bind_dns_sockets(0).unwrap();
+        assert_eq!(addr, "0.0.0.0");
         assert_eq!(udp.local_addr().unwrap().ip().to_string(), "0.0.0.0");
         assert_eq!(tcp.local_addr().unwrap().ip().to_string(), "0.0.0.0");
         assert_eq!(udp.local_addr().unwrap().port(), port);
         assert_eq!(DNS_BIND_ADDR, "0.0.0.0");
         assert_eq!(GUEST_DNS_HOST, "10.0.2.2");
         assert_eq!(DNS_SERVER_ARG, "127.0.0.1");
+    }
+
+    #[test]
+    fn dns_bind_candidates_fallback_order() {
+        // beta.160: wildcard first, loopback second (guest
+        // 10.0.2.2 is the host loopback alias), primary
+        // interface last; no duplicates.
+        let c = dns_bind_candidates();
+        assert_eq!(c[0], "0.0.0.0");
+        assert_eq!(c[1], "127.0.0.1");
+        let mut dedup = c.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), c.len());
+        assert!(c.len() <= 3);
     }
 
     #[test]

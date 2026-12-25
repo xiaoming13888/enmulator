@@ -4033,11 +4033,31 @@ fn play_sign_in_diagnostics_blocking(
     report.push_str(&summary);
     report.push_str("\n\n");
     report.push_str(&play_store::gpu_hint(&dev.perf.gpu_mode));
-    report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password，应出现密码/PIN 输入框（PIN 见上）；若仍黑屏，把下面这份诊断截图发给开发者。\n");
+    report.push_str("\n\n");
+    report.push_str(&play_store::secure_window_guidance());
+    report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password；投屏黑屏时点「黑屏自动输入 PIN」，或点「用模拟器窗口打开」在模拟器窗口里输入。若自动输入后仍停在黑屏，把下面这份诊断截图发给开发者。\n");
     for cmd in play_store::diagnostics_commands() {
         let out = adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
         let shown = if cmd.starts_with("logcat") {
             play_store::filter_sign_in_logcat(&out, 60)
+        } else if *cmd == "dumpsys window windows" {
+            // beta.160: full dump is huge; report the FLAG_SECURE
+            // verdict for the focused window + its block lines.
+            let verdict = match play_store::parse_focused_window_secure(&out) {
+                Some(true) => "当前焦点窗口带 FLAG_SECURE（安全窗口）：投屏黑屏是 Android 规则，页面本身正常，用自动输入 PIN 或模拟器窗口过。".to_string(),
+                Some(false) => "当前焦点窗口不带 FLAG_SECURE：若此时投屏仍黑屏，不是安全窗口原因，请发这份诊断。".to_string(),
+                None => "未能从 dumpsys window 解析焦点窗口 FLAG_SECURE（格式未知），见下方焦点行。".to_string(),
+            };
+            let focus_lines: Vec<&str> = out
+                .lines()
+                .filter(|l| {
+                    l.contains("mCurrentFocus")
+                        || l.contains("mFocusedApp")
+                        || l.trim_start().starts_with("Window #")
+                        || l.contains("mAttrs=")
+                })
+                .collect();
+            format!("{}\n{}", verdict, play_store::tail_lines(&focus_lines.join("\n"), 40))
         } else if cmd.contains("mCurrentFocus") || cmd.contains("topResumedActivity") {
             match play_store::parse_focus_activity(&out) {
                 Some(f) => format!("当前焦点 Activity：{}\n{}", f, out.trim()),
@@ -4056,6 +4076,94 @@ fn play_sign_in_diagnostics_blocking(
         report.push_str(&format!("\n诊断已写入：{}", log_path.display()));
     }
     Ok(report)
+}
+
+/// beta.160: blind PIN entry for the FLAG_SECURE credential
+/// prompt. The mirror is black by Android rule, but input still
+/// reaches the window. Safety gates, in order: phone running,
+/// focus really is the credential confirmation, and
+/// `locksettings verify` proves the fallback PIN is the current
+/// credential — a user's own different PIN is never guessed.
+#[tauri::command]
+async fn play_enter_fallback_pin(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        play_enter_fallback_pin_blocking(&config, &store, &id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("自动输入 PIN 内部错误（已拦截）：{}", e)),
+    }
+}
+
+fn play_enter_fallback_pin_blocking(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    id: &str,
+) -> Result<String, String> {
+    let dev = store.get(id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，打开 Play 点 Use password 到黑屏页，再点「黑屏自动输入 PIN」".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
+        return Err(format!(
+            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。",
+            serial
+        ));
+    }
+    let focus_out = adb_bridge::shell(
+        &sdk_path,
+        &serial,
+        "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
+    )
+    .unwrap_or_default();
+    let focus = play_store::parse_focus_activity(&focus_out).unwrap_or_default();
+    if !play_store::is_credential_focus(&focus) {
+        return Err(format!(
+            "当前页面不是密码确认页（焦点：{}），未输入任何内容。请先在 Play 里点 Use password 到黑屏页，再点本按钮。",
+            if focus.is_empty() { "未知".into() } else { focus }
+        ));
+    }
+    let (ok, out) = adb_bridge::shell_full(
+        &sdk_path,
+        &serial,
+        &play_store::pin_verify_command(),
+    )
+    .unwrap_or((false, String::new()));
+    if !play_store::classify_pin_verify(ok, &out) {
+        return Err(format!(
+            "校验未通过：PIN {} 不是这台手机当前的锁屏密码，未输入（避免猜错触发锁定）。请点「用模拟器窗口打开」，在模拟器窗口里输入你自己的锁屏密码/PIN。校验输出：{}",
+            play_store::FALLBACK_LOCK_PIN,
+            play_store::tail_lines(&out, 3)
+        ));
+    }
+    for cmd in play_store::pin_entry_commands() {
+        let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+            .unwrap_or((false, String::new()));
+        eprintln!("[Play自动PIN] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+        if !ok {
+            return Err(format!(
+                "输入 PIN 时命令失败（{}）：{}。可改点「用模拟器窗口打开」手动输入。",
+                cmd,
+                play_store::tail_lines(&out, 3)
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    Ok(format!(
+        "已校验并自动输入 PIN {} + 回车。等几秒看投屏是否离开黑屏进入 Play；若仍黑屏，再点一次本按钮，或点「用模拟器窗口打开」在模拟器窗口里确认页面状态。",
+        play_store::FALLBACK_LOCK_PIN
+    ))
 }
 
 /// Windows system proxy (WinINET) as a curl --proxy URL, when set.
@@ -4503,6 +4611,7 @@ fn main() {
             install_imei_module,
             install_play_store,
             play_sign_in_diagnostics,
+            play_enter_fallback_pin,
             take_screenshot,
             bypass_detection,
             install_cert,

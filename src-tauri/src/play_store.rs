@@ -840,10 +840,101 @@ pub fn filter_sign_in_logcat(logcat: &str, max_lines: usize) -> String {
     kept[from..].join("\n")
 }
 
+/// WindowManager.LayoutParams.FLAG_SECURE (0x2000): the window is
+/// excluded from screenshots / screen recording / mirroring on
+/// non-secure displays, so scrcpy-style mirroring renders it
+/// black while the emulator's own window shows it normally.
+/// beta.160: the Play "Use password" device-credential prompt
+/// (BiometricPrompt / ConfirmDeviceCredential / keyguard bouncer)
+/// is such a secure window — that is why beta.159's WebView/
+/// renderer/keyguard fixes did not change the black mirror. There
+/// is no adb/scrcpy setting that lifts FLAG_SECURE; the working
+/// routes are (a) type the PIN blind — input still reaches the
+/// secure window — or (b) use the emulator's own window, whose
+/// display output does not apply the flag.
+pub const FLAG_SECURE: u32 = 0x2000;
+
+/// Parse the focused window's flags from full `dumpsys window
+/// windows` output and report whether FLAG_SECURE is set.
+/// Returns None when the focus/flags cannot be found (older/newer
+/// dump formats), never a guessed verdict.
+pub fn parse_focused_window_secure(dumpsys_output: &str) -> Option<bool> {
+    let focus = parse_focus_activity(dumpsys_output)?;
+    // Focus looks like Window{hash u0 pkg/Activity}; match window
+    // blocks by the activity component after the hash/user part.
+    let component = focus.rsplit(' ').next().unwrap_or("").trim();
+    if component.is_empty() {
+        return None;
+    }
+    let mut in_focus_block = false;
+    for line in dumpsys_output.lines() {
+        let t = line.trim();
+        if t.starts_with("Window #") {
+            in_focus_block = t.contains(component);
+            continue;
+        }
+        if !in_focus_block {
+            continue;
+        }
+        // mAttrs={... fl=0x...} (Android 12+) or flags=0x...
+        for key in ["fl=0x", "flags=0x"] {
+            if let Some(rest) = t.split(key).nth(1) {
+                let hex: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if let Ok(flags) = u32::from_str_radix(&hex, 16) {
+                    return Some(flags & FLAG_SECURE != 0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Is this focus/top activity the device-credential confirmation
+/// (the black secure window after Play "Use password")?
+pub fn is_credential_focus(focus: &str) -> bool {
+    let f = focus.to_lowercase();
+    f.contains("biometricprompt")
+        || f.contains("confirmdevicecredential")
+        || f.contains("keyguard")
+        || f.contains("bouncer")
+        || f.contains("credential")
+}
+
+/// Verify-then-type commands for the fallback PIN. The PIN is
+/// only typed after `locksettings verify` proves 1234 is the
+/// phone's current credential, so a user's own different PIN is
+/// never guessed at (wrong attempts can trigger lockout timers).
+pub fn pin_verify_command() -> String {
+    format!("locksettings verify --old {}", FALLBACK_LOCK_PIN)
+}
+
+pub fn pin_entry_commands() -> Vec<String> {
+    vec![
+        format!("input text {}", FALLBACK_LOCK_PIN),
+        "input keyevent 66".into(), // KEYCODE_ENTER
+    ]
+}
+
+pub fn classify_pin_verify(ok: bool, output: &str) -> bool {
+    ok && output.to_lowercase().contains("verified")
+}
+
+/// User guidance for the secure-window black mirror (beta.160).
+pub fn secure_window_guidance() -> String {
+    format!(
+        "黑屏原因（beta.160 确认）：Play「Use password」的密码确认页是 Android 安全窗口（FLAG_SECURE），投屏/镜像按系统规则只能显示黑色，模拟器自己的窗口则正常显示。这不是手机卡死，输入仍能到达该页面。两种过法：①黑屏时点「黑屏自动输入 PIN」按钮（先校验 PIN {} 是当前锁屏密码才输入并回车），或在投屏画面里直接用键盘盲打 {} 后按回车；②点「用模拟器窗口打开」重启手机，在模拟器自身窗口里看得到 PIN 键盘再输入。PIN 若是你自己设的其它密码，请用第②种在模拟器窗口里输入。",
+        FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN
+    )
+}
+
 /// Guest commands captured by the diagnostics button.
 pub fn diagnostics_commands() -> Vec<&'static str> {
     vec![
         "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
+        "dumpsys window windows",
         "dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'",
         "dumpsys webviewupdate",
         "pm list packages | grep -i webview",
@@ -1129,5 +1220,65 @@ mod tests {
         assert!(gpu_hint("software").contains("软件渲染"));
         assert!(diagnostics_commands().iter().any(|c| c.contains("webviewupdate")));
         assert!(diagnostics_commands().iter().any(|c| c.contains("mCurrentFocus")));
+        // beta.160: full window dump captured for FLAG_SECURE parse.
+        assert!(diagnostics_commands()
+            .iter()
+            .any(|c| *c == "dumpsys window windows"));
+    }
+
+    #[test]
+    fn focused_window_secure_flag_parsing() {
+        // Secure credential window (fl has 0x2000 bit).
+        let secure = "\
+Window #0 Window{aaa u0 com.android.vending/com.android.vending.AssetBrowserActivity}:
+  mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=0x81810100}
+Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}:
+  mAttrs={(0,0)(fillxfill) ty=APPLICATION fl=0x2008}
+  mCurrentFocus=Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}
+";
+        assert_eq!(parse_focused_window_secure(secure), Some(true));
+        // Same dump, focus on the non-secure store window.
+        let plain = secure.replace(
+            "mCurrentFocus=Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}",
+            "mCurrentFocus=Window{aaa u0 com.android.vending/com.android.vending.AssetBrowserActivity}",
+        );
+        assert_eq!(parse_focused_window_secure(&plain), Some(false));
+        // Unknown formats never guess.
+        assert_eq!(parse_focused_window_secure(""), None);
+        assert_eq!(parse_focused_window_secure("mCurrentFocus=null"), None);
+        assert_eq!(
+            parse_focused_window_secure(
+                "mCurrentFocus=Window{x u0 com.example/.Main}\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn credential_focus_and_pin_entry_safety() {
+        assert!(is_credential_focus(
+            "Window{x u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}"
+        ));
+        assert!(is_credential_focus(
+            "com.android.settings/.password.ConfirmDeviceCredentialActivity"
+        ));
+        assert!(!is_credential_focus(
+            "Window{x u0 com.android.vending/com.android.vending.AssetBrowserActivity}"
+        ));
+        // PIN is verified before it is ever typed.
+        assert!(pin_verify_command().contains("locksettings verify"));
+        assert!(pin_verify_command().contains(FALLBACK_LOCK_PIN));
+        assert!(classify_pin_verify(
+            true,
+            "Lock credential verified successfully"
+        ));
+        assert!(!classify_pin_verify(false, "Lock credential verified"));
+        assert!(!classify_pin_verify(true, "Failed to verify"));
+        let entry = pin_entry_commands().join("\n");
+        assert!(entry.contains(&format!("input text {}", FALLBACK_LOCK_PIN)));
+        assert!(entry.contains("input keyevent 66"));
+        let g = secure_window_guidance();
+        assert!(g.contains("FLAG_SECURE") && g.contains("模拟器"));
+        assert!(g.contains(FALLBACK_LOCK_PIN));
     }
 }

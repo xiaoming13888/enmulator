@@ -128,6 +128,35 @@ export default function QuickActions({
     }
   };
 
+  // beta.160: the Play "Use password" prompt is a FLAG_SECURE
+  // window — mirroring shows black by Android rule, input still
+  // reaches it. Blind-enter the verified fallback PIN, or restart
+  // with the emulator's own window where the PIN pad is visible.
+  const handlePlayEnterPin = async () => {
+    mark('play_pin', 'loading');
+    try {
+      const result = await invoke<string>('play_enter_fallback_pin', { id: device_id });
+      setPlayResult(result);
+      mark('play_pin', 'done');
+    } catch (e: any) {
+      setPlayResult(`自动输入 PIN 未执行：${e?.message ?? String(e)}`);
+      mark('play_pin', 'error');
+    }
+  };
+
+  const handleWindowedRestart = async () => {
+    mark('windowed', 'loading');
+    setPlayResult('正在用模拟器窗口重启手机…开机后在模拟器自身窗口里打开 Play，密码确认页（PIN 键盘）在该窗口可见（投屏里仍是黑的，这是 Android 安全窗口规则）。');
+    try {
+      await invoke('restart_device', { id: device_id, headless: false });
+      setPlayResult('已用模拟器窗口重启。等手机开机后，在模拟器自身窗口里打开 Play → Verify your purchases → Use password，输入锁屏 PIN（无自设密码时为 1234）。完成后可停机再按平常方式启动回到投屏。');
+      mark('windowed', 'done');
+    } catch (e: any) {
+      setPlayResult(`模拟器窗口重启失败：${e?.message ?? String(e)}`);
+      mark('windowed', 'error');
+    }
+  };
+
   const btnClass = (key: string, activeClass = '') => {
     const s = states[key] || 'idle';
     return [
@@ -259,6 +288,28 @@ export default function QuickActions({
         >
           <span className="qa-btn-icon">🩺</span>
           {states['play_diag'] === 'loading' ? '修复诊断中…' : 'Play 登录黑屏修复/诊断'}
+        </button>
+
+        {/* Blind PIN entry on the FLAG_SECURE prompt (beta.160) */}
+        <button
+          className={btnClass('play_pin')}
+          onClick={handlePlayEnterPin}
+          disabled={states['play_pin'] === 'loading'}
+          title="Play 点 Use password 后投屏黑屏时点这里：密码确认页是 Android 安全窗口（FLAG_SECURE），投屏只能显示黑色但输入能到达。本按钮先确认当前页是密码确认页、且 PIN 1234 是当前锁屏密码，才自动输入 1234 并回车；不是则不输入、不会猜错锁定。"
+        >
+          <span className="qa-btn-icon">⌨️</span>
+          {states['play_pin'] === 'loading' ? '输入 PIN 中…' : '黑屏自动输入 PIN'}
+        </button>
+
+        {/* Restart with emulator window (beta.160) */}
+        <button
+          className={btnClass('windowed')}
+          onClick={handleWindowedRestart}
+          disabled={states['windowed'] === 'loading'}
+          title="重启这台手机并打开模拟器自身窗口：Play 密码确认页等安全窗口在投屏里是黑的，在模拟器窗口里正常可见，可在那里输入你自己的锁屏密码/PIN。"
+        >
+          <span className="qa-btn-icon">🪟</span>
+          {states['windowed'] === 'loading' ? '窗口重启中…' : '用模拟器窗口打开'}
         </button>
 
         {/* Hide Root (Magisk DenyList) */}
