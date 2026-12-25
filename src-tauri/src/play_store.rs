@@ -925,8 +925,8 @@ pub fn classify_pin_verify(ok: bool, output: &str) -> bool {
 /// User guidance for the secure-window black mirror (beta.160).
 pub fn secure_window_guidance() -> String {
     format!(
-        "黑屏原因（beta.160 确认）：Play「Use password」的密码确认页是 Android 安全窗口（FLAG_SECURE），投屏/镜像按系统规则只能显示黑色，模拟器自己的窗口则正常显示。这不是手机卡死，输入仍能到达该页面。两种过法：①黑屏时点「黑屏自动输入 PIN」按钮（先校验 PIN {} 是当前锁屏密码才输入并回车），或在投屏画面里直接用键盘盲打 {} 后按回车；②点「用模拟器窗口打开」重启手机，在模拟器自身窗口里看得到 PIN 键盘再输入。PIN 若是你自己设的其它密码，请用第②种在模拟器窗口里输入。",
-        FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN
+        "黑屏原因（beta.160 确认）：Play「Use password」的密码确认页是 Android 安全窗口（FLAG_SECURE），投屏/镜像按系统规则只能显示黑色，模拟器自己的窗口则正常显示。这不是手机卡死，输入仍能到达该页面。两种过法：①点「用模拟器窗口打开」重启手机，在模拟器自身窗口里看得到 PIN 键盘，输入你自己的锁屏密码/PIN（自设密码用这种）；②锁屏 PIN 正好是 {} 时，黑屏时点「黑屏自动输入 PIN」（先校验 {} 是当前锁屏密码才输入并回车，不会猜错），或在投屏画面里直接用键盘盲打 {} 后按回车。",
+        FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN
     )
 }
 

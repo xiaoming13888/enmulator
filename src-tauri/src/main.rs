@@ -4028,14 +4028,14 @@ fn play_sign_in_diagnostics_blocking(
             serial
         ));
     }
-    let summary = apply_play_sign_in_fix(&sdk_path, &serial);
-    let mut report = String::new();
-    report.push_str(&summary);
-    report.push_str("\n\n");
-    report.push_str(&play_store::gpu_hint(&dev.perf.gpu_mode));
-    report.push_str("\n\n");
-    report.push_str(&play_store::secure_window_guidance());
-    report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password；投屏黑屏时点「黑屏自动输入 PIN」，或点「用模拟器窗口打开」在模拟器窗口里输入。若自动输入后仍停在黑屏，把下面这份诊断截图发给开发者。\n");
+    // beta.160: capture the black-screen scene BEFORE applying
+    // the fix — the fix force-stops vending, and beta.159's
+    // diagnostic therefore only saw the launcher (user log
+    // 2026-12-25: SheetUiBuilderHostActivity was top until the
+    // diagnostic itself killed it). Best captured while the
+    // black screen is actually showing.
+    let mut scene = String::new();
+    scene.push_str("\n\n=== 黑屏现场快照（修复前抓取，未 force-stop 任何应用）===\n");
     for cmd in play_store::diagnostics_commands() {
         let out = adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
         let shown = if cmd.starts_with("logcat") {
@@ -4066,8 +4066,17 @@ fn play_sign_in_diagnostics_blocking(
         } else {
             play_store::tail_lines(&out, 25)
         };
-        report.push_str(&format!("\n--- {} ---\n{}\n", cmd, shown.trim()));
+        scene.push_str(&format!("\n--- {} ---\n{}\n", cmd, shown.trim()));
     }
+    let summary = apply_play_sign_in_fix(&sdk_path, &serial);
+    let mut report = String::new();
+    report.push_str(&summary);
+    report.push_str("\n\n");
+    report.push_str(&play_store::gpu_hint(&dev.perf.gpu_mode));
+    report.push_str("\n\n");
+    report.push_str(&play_store::secure_window_guidance());
+    report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password；锁屏密码是你自己设的时，点「用模拟器窗口打开」在模拟器窗口里输入（投屏黑屏是安全窗口规则）；只有锁屏 PIN 正好是 1234 时「黑屏自动输入 PIN」才会输入。若仍停在黑屏，先保持黑屏页面别返回，再点本诊断按钮抓现场。\n");
+    report.push_str(&scene);
     // Persist next to the device so the log survives the modal.
     let device_dir = store.devices_dir.join(id);
     let _ = std::fs::create_dir_all(&device_dir);
