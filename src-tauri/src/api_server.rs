@@ -143,6 +143,7 @@ async fn start_device(
         state.proxy_store.get(&id).as_ref(),
         Some(&device_dir),
     );
+    let device_dir_boot = device_dir.clone();
     let opts = crate::emulator::LaunchOptions {
         headless: true,
         ramdisk: ramdisk.as_ref(),
@@ -161,7 +162,6 @@ async fn start_device(
             if proxy_enabled {
                 let sdk = sdk_path.clone();
                 let id_boot = id.clone();
-                let device_dir_boot = device_dir.clone();
                 std::thread::spawn(move || {
                     let serial = format!("emulator-{}", port);
                     for _ in 0..45 {

@@ -1686,7 +1686,7 @@ pub fn clear_guest_dns_state(device_id: &str) {
 /// it as a fallback candidate.
 pub fn parse_net_ids(ndc_list: &str, dumpsys: &str) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
-    let mut push = |id: u32, out: &mut Vec<u32>| {
+    let push = |id: u32, out: &mut Vec<u32>| {
         if id >= 100 && id < 100000 && !out.contains(&id) {
             out.push(id);
         }
