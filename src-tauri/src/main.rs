@@ -4089,12 +4089,14 @@ fn play_sign_in_diagnostics_blocking(
     // scene dump below goes only to play-signin-diagnostics.log.
     let mut diag_focus = String::new();
     let mut diag_secure: Option<bool> = None;
+    let mut diag_windows = String::new();
     scene.push_str("\n\n=== 黑屏现场快照（修复前抓取，未 force-stop 任何应用）===\n");
     for cmd in play_store::diagnostics_commands() {
         let out = adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
         let shown = if cmd.starts_with("logcat") {
             play_store::filter_sign_in_logcat(&out, 60)
         } else if cmd == "dumpsys window windows" {
+            diag_windows = out.clone();
             // beta.160: full dump is huge; report the FLAG_SECURE
             // verdict for the focused window + its block lines.
             diag_secure = play_store::parse_focused_window_secure(&out);
@@ -4128,6 +4130,38 @@ fn play_sign_in_diagnostics_blocking(
         };
         scene.push_str(&format!("\n--- {} ---\n{}\n", cmd, shown.trim()));
     }
+    // beta.165: prompt never launched (transparent stuck
+    // SheetUiBuilderHostActivity, no credential window — user
+    // log 2026-12-26): recover instead of only diagnosing.
+    // Dismiss sheet + clear Play cache, and re-register the
+    // lock PIN (clear only after verify proves 1234 current;
+    // apply_play_sign_in_fix below sets it again) so the
+    // device-credential prompt can launch next tap.
+    let stuck = play_store::prompt_not_launched(&diag_focus, &diag_windows);
+    if stuck {
+        eprintln!("[Play诊断] 密码窗未拉起（卡住的透明 Sheet），执行恢复");
+        for cmd in play_store::stuck_sheet_recovery_commands() {
+            let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+                .unwrap_or((false, String::new()));
+            eprintln!("[Play诊断] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        let (ok, out) = adb_bridge::shell_full(
+            &sdk_path,
+            &serial,
+            &play_store::pin_verify_command(),
+        )
+        .unwrap_or((false, String::new()));
+        if play_store::classify_pin_verify(ok, &out) {
+            let (ok, out) = adb_bridge::shell_full(
+                &sdk_path,
+                &serial,
+                &play_store::pin_reregister_clear_command(),
+            )
+            .unwrap_or((false, String::new()));
+            eprintln!("[Play诊断] PIN 重注册 clear -> ok={} {}", ok, play_store::tail_lines(&out, 1));
+        }
+    }
     let summary = apply_play_sign_in_fix(&sdk_path, &serial);
     let mut report = String::new();
     report.push_str(&summary);
@@ -4148,6 +4182,7 @@ fn play_sign_in_diagnostics_blocking(
     Ok(play_store::diagnostics_summary(
         &diag_focus,
         diag_secure,
+        stuck,
         &summary,
         &if written {
             log_path.display().to_string()
@@ -4226,10 +4261,28 @@ fn play_enter_fallback_pin_blocking(
             }
         }
     }
+    let win_out = adb_bridge::shell(&sdk_path, &serial, "dumpsys window windows")
+        .unwrap_or_default();
     if !focus.is_empty() && !play_store::is_credential_focus(&focus) {
-        let win_out = adb_bridge::shell(&sdk_path, &serial, "dumpsys window windows")
-            .unwrap_or_default();
         focused_secure = play_store::parse_focused_window_secure(&win_out);
+    }
+    // beta.165: if the credential prompt never launched
+    // (transparent stuck SheetUiBuilderHostActivity, no
+    // credential window — 2026-12-26 diagnostic log), typing
+    // the PIN is typing into nothing. Recover instead: close
+    // the stuck sheet, clear Play cache, tell the user to tap
+    // Use password again (then this button inputs for real).
+    if play_store::prompt_not_launched(&focus, &win_out) {
+        eprintln!("[Play自动PIN] 密码窗未拉起（卡住的透明 Sheet），执行恢复而非盲打");
+        for cmd in play_store::stuck_sheet_recovery_commands() {
+            let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+                .unwrap_or((false, String::new()));
+            eprintln!("[Play自动PIN] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        return Ok(
+            "检测到密码确认窗未拉起：Play 的透明页面卡住了（不是安全窗口黑屏，盲打 PIN 无效）。已关闭卡住页面并清除 Play 缓存。请重新打开 Play 商店 → Verify your purchases → Use password；若出现黑屏再点「黑屏自动输入 PIN」。若反复卡住，请点「Play 登录黑屏修复/诊断」（会重注册锁屏 PIN），或点「用模拟器窗口打开」手动输入。".into(),
+        );
     }
     // beta.164: focus never blocks the explicit click (blocked
     // three releases running: 焦点未知 beta.162, Play billing

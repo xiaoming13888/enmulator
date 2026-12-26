@@ -869,10 +869,11 @@ pub fn parse_focus_activity(dumpsys_output: &str) -> Option<String> {
 /// Keep only sign-in-relevant logcat lines (GMS/WebView/Chromium/
 /// biometric/keyguard/crash), tail-capped for the UI card.
 pub fn filter_sign_in_logcat(logcat: &str, max_lines: usize) -> String {
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 15] = [
         "biometric", "keyguard", "confirmdevicecredential", "webview",
         "chromium", "androidruntime", "fatal", "com.google.android.gms",
         "com.android.vending", "credential", "vulkan", "egl",
+        "sheetuibuilder", "invalid_argument", "authenticator",
     ];
     let kept: Vec<&str> = logcat
         .lines()
@@ -973,6 +974,56 @@ pub fn pin_verify_command() -> String {
     format!("locksettings verify --old {}", FALLBACK_LOCK_PIN)
 }
 
+/// beta.165 (2026-12-26 user diagnostic log): the black screen
+/// is NOT always a FLAG_SECURE credential prompt. In that log
+/// topResumedActivity was Play's transparent
+/// SheetUiBuilderHostActivity, the window list had NO
+/// BiometricPrompt/ConfirmDeviceCredential/keyguard window at
+/// all (InputMethod present, mCurrentFocus empty,
+/// locksettings disabled=false, SeparateChallenge true, PIN
+/// 1234 verified, GMS Auth INVALID_ARGUMENT credential-header
+/// errors) — the credential prompt never launched and the
+/// transparent sheet sat over a black mirror. Typing a PIN
+/// into that is typing into nothing; it needs recovery, not
+/// blind input.
+pub fn is_stuck_sheet_focus(focus: &str) -> bool {
+    focus.to_lowercase().contains("sheetuibuilderhostactivity")
+}
+
+pub fn credential_window_present(windows_dump: &str) -> bool {
+    let d = windows_dump.to_lowercase();
+    d.contains("biometricprompt")
+        || d.contains("confirmdevicecredential")
+        || d.contains("bouncer")
+}
+
+pub fn prompt_not_launched(focus: &str, windows_dump: &str) -> bool {
+    is_stuck_sheet_focus(focus) && !credential_window_present(windows_dump)
+}
+
+/// Recovery for a prompt that never launched: dismiss the
+/// stuck transparent sheet, restart Play and clear its cache
+/// (cache only — account/app data untouched), so the next
+/// "Use password" tap re-runs the purchase-verification flow
+/// from a clean sheet. The caller additionally re-registers
+/// the lock PIN (clear --old 1234 only after verify proves
+/// 1234 current, then the ensure-PIN flow sets it again) so
+/// BiometricPrompt DEVICE_CREDENTIAL has a fresh credential
+/// to launch against. If it still blacks out, the emulator
+/// window / software-render restart is the fallback (the log
+/// also showed ~500ms EGL frames on host GPU).
+pub fn stuck_sheet_recovery_commands() -> Vec<String> {
+    vec![
+        "input keyevent 4".into(), // KEYCODE_BACK: dismiss stuck sheet
+        "am force-stop com.android.vending".into(),
+        "pm clear --cache-only com.android.vending".into(),
+    ]
+}
+
+pub fn pin_reregister_clear_command() -> String {
+    format!("locksettings clear --old {}", FALLBACK_LOCK_PIN)
+}
+
 /// beta.165: wake + dismiss keyguard before PIN entry. The
 /// black FLAG_SECURE page can sit behind a sleeping display /
 /// keyguard bouncer where injected text never lands; WAKEUP
@@ -1020,6 +1071,7 @@ pub fn pin_entry_fallback_commands() -> Vec<String> {
 pub fn diagnostics_summary(
     focus: &str,
     focused_secure: Option<bool>,
+    prompt_not_launched: bool,
     fix_summary: &str,
     log_path: &str,
 ) -> String {
@@ -1035,9 +1087,14 @@ pub fn diagnostics_summary(
         None => "安全窗口：未知（未能解析，见诊断日志）",
     };
     let fix: String = fix_summary.trim().chars().take(300).collect();
+    let prompt_line = if prompt_not_launched {
+        "\n密码窗：未拉起（透明 Sheet 卡住、无密码确认窗，不是 FLAG_SECURE；已关卡住页面、清 Play 缓存并重注册锁屏 PIN，请重新打开 Play 点 Use password）"
+    } else {
+        ""
+    };
     format!(
-        "Play 登录诊断完成（摘要，完整日志见文件）。\n{}\n{}\n修复：{}\n下一步：Play 点 Use password 黑屏时点「黑屏自动输入 PIN」；自设密码点「用模拟器窗口打开」手动输入。\n诊断日志：{}",
-        focus_line, secure_line, fix, log_path
+        "Play 登录诊断完成（摘要，完整日志见文件）。\n{}\n{}{}\n修复：{}\n下一步：Play 点 Use password 黑屏时点「黑屏自动输入 PIN」；仍黑屏点「用模拟器窗口打开」手动输入，或性能卡改软件渲染后重启。\n诊断日志：{}",
+        focus_line, secure_line, prompt_line, fix, log_path
     )
 }
 
@@ -1062,6 +1119,12 @@ pub fn diagnostics_commands() -> Vec<&'static str> {
         "dumpsys webviewupdate",
         "pm list packages | grep -i webview",
         "locksettings get-disabled",
+        // beta.165: is a biometric/credential prompt even able
+        // to launch? (2026-12-26 log: no credential window at
+        // all, transparent SheetUiBuilderHostActivity on top.)
+        "dumpsys biometric",
+        "dumpsys fingerprint",
+        "dumpsys face",
         "dumpsys lock_settings",
         "getprop debug.hwui.renderer",
         "dumpsys package com.android.vending | grep -m1 versionName",
@@ -1448,13 +1511,30 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         let sum = diagnostics_summary(
             &"com.android.vending/.billing.acquire ".repeat(50),
             Some(true),
+            true,
             &"修复说明".repeat(500),
             "F:\\device\\delta_station\\play-signin-diagnostics.log",
         );
         assert!(sum.contains("摘要") && sum.contains("FLAG_SECURE"));
         assert!(sum.contains("play-signin-diagnostics.log"));
         assert!(sum.chars().count() < 800, "summary must stay short: {}", sum.chars().count());
-        assert!(diagnostics_summary("", None, "ok", "/tmp/x.log").contains("焦点：未知"));
+        assert!(diagnostics_summary("", None, false, "ok", "/tmp/x.log").contains("焦点：未知"));
+        assert!(sum.contains("密码窗：未拉起"));
+        // beta.165 stuck-sheet classification from the real log
+        // shape: transparent SheetUiBuilderHostActivity on top,
+        // no credential window anywhere in the window list.
+        let sheet_focus = "ActivityRecord{7507168 u0 com.android.vending/com.google.android.finsky.billing.acquire.SheetUiBuilderHostActivity t126}";
+        let windows_no_cred = "Window #7 Window{x u0 InputMethod}:\nWindow #8 Window{y u0 com.android.vending/com.google.android.finsky.billing.acquire.SheetUiBuilderHostActivity}:\n    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fmt=TRANSPARENT";
+        assert!(prompt_not_launched(sheet_focus, windows_no_cred));
+        let windows_cred = format!("{}\nWindow #9 Window{{z u0 com.android.systemui/com.android.systemui.biometrics.ui.BiometricPromptActivity}}:", windows_no_cred);
+        assert!(!prompt_not_launched(sheet_focus, &windows_cred));
+        assert!(!prompt_not_launched("com.android.vending/.AssetBrowserActivity", windows_no_cred));
+        let rec = stuck_sheet_recovery_commands().join("\n");
+        assert!(rec.contains("input keyevent 4"));
+        assert!(rec.contains("am force-stop com.android.vending"));
+        assert!(rec.contains("pm clear --cache-only com.android.vending"));
+        assert!(!rec.contains("pm clear com.android.vending"), "cache only, never wipe Play data");
+        assert!(pin_reregister_clear_command().contains("locksettings clear --old"));
         // beta.164: the explicit click always inputs (after PIN
         // verify). Focus must never block: unknown focus
         // (beta.162 焦点：未知), Play billing acquire activity
