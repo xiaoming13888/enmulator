@@ -1397,6 +1397,11 @@ pub fn decide_enroll_action(
     if all.contains("touch the sensor")
         || all.contains("place your finger")
         || all.contains("lift your finger")
+        || all.contains("touch and hold")
+        || all.contains("lift, then touch")
+        || all.contains("move your finger")
+        || all.contains("find the sensor")
+        || all.contains("触摸并按住")
         || all.contains("触摸传感器")
         || all.contains("将手指")
         || all.contains("手指放在")
@@ -1407,11 +1412,14 @@ pub fn decide_enroll_action(
     let pin_page = all.contains("enter your pin")
         || all.contains("enter pin")
         || all.contains("confirm your pin")
+        || all.contains("confirm pin")
+        || all.contains("re-enter your pin")
         || all.contains("输入 pin")
         || all.contains("输入您的 pin")
         || all.contains("enter your password")
         || all.contains("输入密码")
         || ids.contains("pin_entry")
+        || ids.contains("pinentry")
         || ids.contains("password_entry");
     if pin_page {
         if pin_attempts < 2 {
@@ -1432,6 +1440,12 @@ pub fn decide_enroll_action(
         &["next", "start", "continue", "get started", "下一步", "继续", "开始"],
     ) {
         return EnrollAction::Tap(n.center.0, n.center.1, "下一步".into());
+    }
+    if let Some(n) = find_label(
+        nodes,
+        &["fingerprint unlock", "use fingerprint", "指纹解锁", "使用指纹"],
+    ) {
+        return EnrollAction::Tap(n.center.0, n.center.1, "指纹解锁".into());
     }
     if let Some(n) = find_label(nodes, &["done", "完成", "ok", "确定"]) {
         return EnrollAction::Tap(n.center.0, n.center.1, "完成".into());
