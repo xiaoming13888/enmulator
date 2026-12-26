@@ -146,6 +146,22 @@ export default function QuickActions({
     }
   };
 
+  // beta.166: 关闭锁屏PIN — clear lockscreen PIN 1234
+  // (locksettings clear --old 1234, verified cleared) so
+  // Play purchase verification may skip password/biometrics.
+  const handleClearLockPin = async () => {
+    mark('clear_pin', 'loading');
+    setPlayResult('正在关闭锁屏 PIN（清除 PIN 1234 并校验）…');
+    try {
+      const result = await invoke<string>('play_clear_lock_credential', { id: device_id });
+      setPlayResult(result);
+      mark('clear_pin', 'done');
+    } catch (e: any) {
+      setPlayResult(`关闭锁屏PIN未成功：${e?.message ?? String(e)}`);
+      mark('clear_pin', 'error');
+    }
+  };
+
   const handleWindowedRestart = async () => {
     mark('windowed', 'loading');
     setPlayResult('正在用模拟器窗口重启手机…开机后在模拟器自身窗口里打开 Play，在该窗口里输入谷歌账号密码（Use password 要的不是锁屏 PIN）。');
@@ -301,6 +317,17 @@ export default function QuickActions({
         >
           <span className="qa-btn-icon">👆</span>
           {states['play_finger'] === 'loading' ? '指纹验证中…' : '指纹验证'}
+        </button>
+
+        {/* Clear lockscreen PIN (beta.166) */}
+        <button
+          className={btnClass('clear_pin')}
+          onClick={handleClearLockPin}
+          disabled={states['clear_pin'] === 'loading'}
+          title="关闭这台手机的锁屏 PIN（执行 locksettings clear --old 1234 并校验已清除、关闭锁屏、清除 Play 缓存并重新打开 Play）。关闭后 Play 购买验证可能直接跳过密码/指纹；若仍弹验证，改走「指纹验证」。开机不会再自动设置 PIN。手机需运行中。"
+        >
+          <span className="qa-btn-icon">🔓</span>
+          {states['clear_pin'] === 'loading' ? '关闭锁屏PIN中…' : '关闭锁屏PIN'}
         </button>
 
         {/* Restart with emulator window (beta.160) */}

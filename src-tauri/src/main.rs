@@ -3956,8 +3956,24 @@ fn install_play_store_blocking(
 /// command, log each result, return the Chinese summary. See
 /// play_store::sign_in_fix_commands for the why. Never fatal.
 fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
+    // beta.166: 关闭锁屏PIN marker — user cleared the PIN on
+    // purpose (Play verification-skip route); do not re-set
+    // PIN 1234 or re-enable the lockscreen on boot.
+    let pin_cleared = adb_bridge::shell(
+        sdk_path,
+        serial,
+        &format!("settings get global {}", play_store::LOCK_PIN_CLEARED_MARKER),
+    )
+    .map(|v| v.trim() == "1")
+    .unwrap_or(false);
     let mut webview_selected = false;
     for cmd in play_store::sign_in_fix_commands() {
+        if pin_cleared
+            && (cmd.contains("lockscreen.disabled 0")
+                || cmd.contains("locksettings set-disabled false"))
+        {
+            continue;
+        }
         let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
             .unwrap_or((false, String::new()));
         eprintln!(
@@ -3978,7 +3994,11 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     {
         webview_selected = true;
     }
-    let pin = ensure_fallback_pin(sdk_path, serial);
+    let pin = if pin_cleared {
+        play_store::PinOutcome::ClearedByUser
+    } else {
+        ensure_fallback_pin(sdk_path, serial)
+    };
     let summary = play_store::sign_in_fix_summary(&pin, webview_selected);
     eprintln!("[Play登录修复] {}", summary);
     summary
@@ -4385,7 +4405,7 @@ async fn play_clear_lock_credential(
     .await
     {
         Ok(result) => result,
-        Err(e) => Err(format!("解除锁屏密码内部错误（已拦截）：{}", e)),
+        Err(e) => Err(format!("关闭锁屏PIN内部错误（已拦截）：{}", e)),
     }
 }
 
@@ -4396,7 +4416,7 @@ fn play_clear_lock_credential_blocking(
 ) -> Result<String, String> {
     let dev = store.get(id).ok_or("未找到这台手机")?;
     if dev.status != "running" || dev.port == 0 {
-        return Err("请先启动手机，再点「解除锁屏密码让Play跳过验证」".into());
+        return Err("请先启动手机，再点「关闭锁屏PIN」".into());
     }
     let sdk_path = PathBuf::from(
         config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
@@ -4429,7 +4449,7 @@ fn play_clear_lock_credential_blocking(
             let _ = adb_bridge::shell_full(&sdk_path, &serial, &cmd);
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
-        return Ok("这台手机本来就没有锁屏密码，已关闭锁屏并重新打开 Play。Play 验证应直接跳过密码；若仍弹黑屏，请点「Play 登录黑屏修复/诊断」发日志。".into());
+        return Ok("关闭锁屏PIN完成：这台手机本来就没有锁屏密码，已关闭锁屏并重新打开 Play。请看 Play 验证页是否已消失；若仍弹验证，改走「指纹验证」。".into());
     }
     let verified = verify_fallback(&sdk_path, &serial);
     let mut raws: Vec<String> = Vec::new();
@@ -4448,13 +4468,11 @@ fn play_clear_lock_credential_blocking(
                 eprintln!("[Play解除锁屏] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            return Ok("已解除锁屏密码并关闭锁屏，已清除 Play 缓存并重新打开 Play。现在 Play 验证应跳过密码直接进入。注意：这台手机现在没有锁屏密码，之后可在手机「设置→安全」重新设置；解除后不要再点「Play 登录黑屏修复/诊断」，它会重新设置 PIN 1234。".into());
+            return Ok("关闭锁屏PIN成功（已校验凭据已清除），已关闭锁屏、清除 Play 缓存并重新打开 Play。请看 Play 验证页是否已消失、能直接进入；若仍弹验证，改走「指纹验证」。这台手机现在没有锁屏密码，开机也不会再自动设置 PIN。".into());
         }
     }
-    Err(format!(
-        "未能解除锁屏密码（原始输出：{}）。若锁屏密码是你自己设的且 Root 未生效，请先在手机「设置→安全→屏幕锁定」手动改为无，再回 Play 验证；或点「用模拟器窗口打开」处理。",
-        if raws.is_empty() { "无输出".to_string() } else { raws.join("；") }
-    ))
+    eprintln!("[关闭锁屏PIN] 未能清除，原始输出：{}", raws.join("；"));
+    Err("关闭锁屏PIN未成功：当前锁屏密码可能不是 1234，或 Root 未生效。请确认锁屏 PIN 是 1234 后重试；是你自己设的密码时，先在手机「设置→安全→屏幕锁定」手动改为无。".into())
 }
 
 /// beta.165: one-click 指纹验证. Play "Use password" asks for
@@ -4587,7 +4605,21 @@ fn auto_enroll_fingerprint(sdk_path: &PathBuf, serial: &str) -> Result<String, S
     let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &play_store::pin_verify_command())
         .unwrap_or((false, String::new()));
     if !play_store::classify_pin_verify(ok, &out) {
-        return Ok("尚未录入指纹，且锁屏 PIN 不是 1234（自动录入只在校验通过后才输入 PIN，不会猜你的密码）。请点「用模拟器窗口打开」重启，在模拟器窗口里手动录入指纹（设置→安全→指纹，确认你自己的锁屏密码）；或先把锁屏 PIN 改为 1234，再点「指纹验证」自动录入。".into());
+        // beta.166: PIN may have been cleared via 关闭锁屏PIN.
+        // Fingerprint enrollment needs a credential, so clear
+        // the marker and re-set the fallback PIN, then retry.
+        let _ = adb_bridge::shell_full(
+            sdk_path,
+            serial,
+            &format!("settings put global {} 0", play_store::LOCK_PIN_CLEARED_MARKER),
+        );
+        let _ = ensure_fallback_pin(sdk_path, serial);
+        let (ok2, out2) =
+            adb_bridge::shell_full(sdk_path, serial, &play_store::pin_verify_command())
+                .unwrap_or((false, String::new()));
+        if !play_store::classify_pin_verify(ok2, &out2) {
+            return Ok("尚未录入指纹，且锁屏 PIN 不是 1234（自动录入只在校验通过后才输入 PIN，不会猜你的密码）。请点「用模拟器窗口打开」重启，在模拟器窗口里手动录入指纹（设置→安全→指纹，确认你自己的锁屏密码）；或先把锁屏 PIN 改为 1234，再点「指纹验证」自动录入。".into());
+        }
     }
     for intent in play_store::fingerprint_enroll_intents() {
         let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &intent)

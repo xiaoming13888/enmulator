@@ -757,6 +757,9 @@ pub enum PinOutcome {
     Existing,
     /// Setting failed; carries raw guest output for evidence.
     Failed(String),
+    /// beta.166: user clicked 关闭锁屏PIN; marker setting is
+    /// on, so the fix must not re-set PIN 1234 on boot.
+    ClearedByUser,
 }
 
 /// beta.160: `locksettings set-pin` failure text is NOT proof a
@@ -826,6 +829,9 @@ pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
         ),
         PinOutcome::Existing => {
             "手机已有你自己设的锁屏凭据，未改动（录入指纹时用它确认；Play「Use password」要的是谷歌账号密码）".into()
+        }
+        PinOutcome::ClearedByUser => {
+            "锁屏 PIN 已按你的要求关闭（「关闭锁屏PIN」），开机修复不会再自动设置 PIN；Play 验证可能直接跳过，若仍弹验证请走「指纹验证」".into()
         }
         PinOutcome::Failed(raw) => format!(
             "锁屏 PIN {} 自动设置未成功（原始输出：{}）。请点「用模拟器窗口打开」，在手机「设置→安全→屏幕锁定」手动设 PIN {}，再回 Play 点 Use password",
@@ -1066,8 +1072,16 @@ pub fn clear_credential_commands(verified_fallback: bool) -> Vec<String> {
 /// Play with a clean cache and relaunch it to its main
 /// activity (exiting the black verification dropped the user
 /// to the launcher, unable to reach Play settings/avatar).
+/// Guest marker set by 关闭锁屏PIN (beta.166): while on, the
+/// boot sign-in fix must not re-set PIN 1234 or re-enable the
+/// lockscreen, or clearing the PIN would undo itself at the
+/// next stop/start. Stored in guest settings (survives
+/// reboot, no data wipe). Fingerprint enrollment clears it.
+pub const LOCK_PIN_CLEARED_MARKER: &str = "laiyu_lock_pin_cleared";
+
 pub fn after_clear_credential_commands() -> Vec<String> {
     vec![
+        format!("settings put global {} 1", LOCK_PIN_CLEARED_MARKER),
         "locksettings set-disabled true".into(),
         "settings put secure lockscreen.disabled 1".into(),
         "am force-stop com.android.vending".into(),
@@ -1893,6 +1907,7 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         assert!(!cc2.contains("--old 1234"), "never guess a user PIN: {}", cc2);
         let after = after_clear_credential_commands().join("\n");
         assert!(after.contains("locksettings set-disabled true"));
+        assert!(after.contains("laiyu_lock_pin_cleared 1"));
         assert!(after.contains("AssetBrowserActivity"));
         assert!(credential_cleared("credentialType=none", false));
         assert!(!credential_cleared("credentialType=2", false));
