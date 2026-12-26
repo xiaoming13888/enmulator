@@ -4363,6 +4363,100 @@ fn play_enter_fallback_pin_blocking(
     ))
 }
 
+/// beta.165: one-click 解除锁屏密码让Play跳过验证. The
+/// password/biometric activity itself renders black even in
+/// the emulator window (user 2026-12-26), so remove the
+/// lockscreen credential: Play purchase verification then
+/// has no password to ask for. Fallback PIN cleared only
+/// after verify; root clear variants for a user's own PIN;
+/// never guesses. On success disables lockscreen, clears
+/// Play cache and relaunches Play main activity.
+#[tauri::command]
+async fn play_clear_lock_credential(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        play_clear_lock_credential_blocking(&config, &store, &id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("解除锁屏密码内部错误（已拦截）：{}", e)),
+    }
+}
+
+fn play_clear_lock_credential_blocking(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    id: &str,
+) -> Result<String, String> {
+    let dev = store.get(id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再点「解除锁屏密码让Play跳过验证」".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
+        return Err(format!(
+            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。",
+            serial
+        ));
+    }
+    let verify_fallback = |sdk_path: &PathBuf, serial: &str| -> bool {
+        let (ok, out) = adb_bridge::shell_full(
+            sdk_path,
+            serial,
+            &play_store::pin_verify_command(),
+        )
+        .unwrap_or((false, String::new()));
+        play_store::classify_pin_verify(ok, &out)
+    };
+    let cleared_now = |sdk_path: &PathBuf, serial: &str| -> bool {
+        let dump = adb_bridge::shell(sdk_path, serial, "dumpsys lock_settings")
+            .unwrap_or_default();
+        play_store::credential_cleared(&dump, verify_fallback(sdk_path, serial))
+    };
+    if cleared_now(&sdk_path, &serial) {
+        // Already no credential: still disable lockscreen +
+        // relaunch Play so verification skips cleanly.
+        for cmd in play_store::after_clear_credential_commands() {
+            let _ = adb_bridge::shell_full(&sdk_path, &serial, &cmd);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        return Ok("这台手机本来就没有锁屏密码，已关闭锁屏并重新打开 Play。Play 验证应直接跳过密码；若仍弹黑屏，请点「Play 登录黑屏修复/诊断」发日志。".into());
+    }
+    let verified = verify_fallback(&sdk_path, &serial);
+    let mut raws: Vec<String> = Vec::new();
+    for cmd in play_store::clear_credential_commands(verified) {
+        let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+            .unwrap_or((false, String::new()));
+        eprintln!("[Play解除锁屏] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+        if !out.trim().is_empty() {
+            raws.push(format!("{} => {}", cmd, play_store::tail_lines(&out, 2).replace('\n', " | ")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if cleared_now(&sdk_path, &serial) {
+            for cmd in play_store::after_clear_credential_commands() {
+                let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+                    .unwrap_or((false, String::new()));
+                eprintln!("[Play解除锁屏] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            return Ok("已解除锁屏密码并关闭锁屏，已清除 Play 缓存并重新打开 Play。现在 Play 验证应跳过密码直接进入。注意：这台手机现在没有锁屏密码，之后可在手机「设置→安全」重新设置；解除后不要再点「Play 登录黑屏修复/诊断」，它会重新设置 PIN 1234。".into());
+        }
+    }
+    Err(format!(
+        "未能解除锁屏密码（原始输出：{}）。若锁屏密码是你自己设的且 Root 未生效，请先在手机「设置→安全→屏幕锁定」手动改为无，再回 Play 验证；或点「用模拟器窗口打开」处理。",
+        if raws.is_empty() { "无输出".to_string() } else { raws.join("；") }
+    ))
+}
+
 /// Windows system proxy (WinINET) as a curl --proxy URL, when set.
 /// curl does not read it by itself.
 fn windows_system_proxy() -> Option<String> {
@@ -4809,6 +4903,7 @@ fn main() {
             install_play_store,
             play_sign_in_diagnostics,
             play_enter_fallback_pin,
+            play_clear_lock_credential,
             take_screenshot,
             bypass_detection,
             install_cert,

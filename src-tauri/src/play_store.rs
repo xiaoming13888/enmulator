@@ -1024,6 +1024,62 @@ pub fn pin_reregister_clear_command() -> String {
     format!("locksettings clear --old {}", FALLBACK_LOCK_PIN)
 }
 
+/// beta.165 (user update 2026-12-26): the emulator's own
+/// window is ALSO black and exiting verification drops to the
+/// launcher — the biometric/password activity itself renders
+/// black (GPU/WebView/credential-manager), not just the
+/// mirror. Simplest bypass the user chose: remove the
+/// lockscreen credential entirely so Play purchase
+/// verification has no password to ask for. Attempts, in
+/// order: clear with the fallback PIN only when verify proved
+/// it current (never guess a user's own PIN — wrong attempts
+/// throttle), then root clear variants (Magisk su) which can
+/// remove a credential without knowing it on these images.
+pub fn clear_credential_commands(verified_fallback: bool) -> Vec<String> {
+    let mut cmds = Vec::new();
+    if verified_fallback {
+        cmds.push(format!("locksettings clear --old {}", FALLBACK_LOCK_PIN));
+        cmds.push(format!(
+            "su -c 'locksettings clear --old {}'",
+            FALLBACK_LOCK_PIN
+        ));
+    }
+    cmds.push("su -c 'locksettings clear'".into());
+    cmds.push("su -c \"locksettings clear --old ''\"".into());
+    cmds
+}
+
+/// After a successful clear: disable the lockscreen, restart
+/// Play with a clean cache and relaunch it to its main
+/// activity (exiting the black verification dropped the user
+/// to the launcher, unable to reach Play settings/avatar).
+pub fn after_clear_credential_commands() -> Vec<String> {
+    vec![
+        "locksettings set-disabled true".into(),
+        "settings put secure lockscreen.disabled 1".into(),
+        "am force-stop com.android.vending".into(),
+        "pm clear --cache-only com.android.vending".into(),
+        "am start -n com.android.vending/com.android.vending.AssetBrowserActivity".into(),
+    ]
+}
+
+/// Is the lock credential gone? True only on positive
+/// evidence: credentialType none/swipe in the dump, or
+/// verify of the fallback PIN no longer succeeds AND the
+/// dump shows no synthetic-password credential. Never guess.
+pub fn credential_cleared(lock_settings_dump: &str, fallback_verify_ok: bool) -> bool {
+    if fallback_verify_ok {
+        return false;
+    }
+    match parse_credential_type(lock_settings_dump) {
+        Some(t) => credential_type_is_none(&t),
+        None => {
+            !lock_settings_dump.contains("synthetic_password_")
+                && !lock_settings_dump.contains(".spblob")
+        }
+    }
+}
+
 /// beta.165: wake + dismiss keyguard before PIN entry. The
 /// black FLAG_SECURE page can sit behind a sleeping display /
 /// keyguard bouncer where injected text never lands; WAKEUP
@@ -1535,6 +1591,21 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         assert!(rec.contains("pm clear --cache-only com.android.vending"));
         assert!(!rec.contains("pm clear com.android.vending"), "cache only, never wipe Play data");
         assert!(pin_reregister_clear_command().contains("locksettings clear --old"));
+        // beta.165 clear-credential bypass: fallback PIN only
+        // when verified, root variants after, never guess.
+        let cc = clear_credential_commands(true).join("\n");
+        assert!(cc.contains("locksettings clear --old 1234"));
+        assert!(cc.contains("su -c 'locksettings clear'"));
+        let cc2 = clear_credential_commands(false).join("\n");
+        assert!(!cc2.contains("--old 1234"), "never guess a user PIN: {}", cc2);
+        let after = after_clear_credential_commands().join("\n");
+        assert!(after.contains("locksettings set-disabled true"));
+        assert!(after.contains("AssetBrowserActivity"));
+        assert!(credential_cleared("credentialType=none", false));
+        assert!(!credential_cleared("credentialType=2", false));
+        assert!(!credential_cleared("credentialType=none", true));
+        assert!(credential_cleared("SeparateChallenge: false", false));
+        assert!(!credential_cleared("synthetic_password_abc .spblob", false));
         // beta.164: the explicit click always inputs (after PIN
         // verify). Focus must never block: unknown focus
         // (beta.162 焦点：未知), Play billing acquire activity

@@ -144,6 +144,21 @@ export default function QuickActions({
     }
   };
 
+  // beta.165: password activity itself renders black even in
+  // the emulator window; remove the lockscreen credential so
+  // Play verification skips the password entirely.
+  const handleClearLockCredential = async () => {
+    mark('play_clear_lock', 'loading');
+    try {
+      const result = await invoke<string>('play_clear_lock_credential', { id: device_id });
+      setPlayResult(result);
+      mark('play_clear_lock', 'done');
+    } catch (e: any) {
+      setPlayResult(`解除锁屏密码未成功：${e?.message ?? String(e)}`);
+      mark('play_clear_lock', 'error');
+    }
+  };
+
   const handleWindowedRestart = async () => {
     mark('windowed', 'loading');
     setPlayResult('正在用模拟器窗口重启手机…开机后在模拟器自身窗口里打开 Play，密码确认页（PIN 键盘）在该窗口可见（投屏里仍是黑的，这是 Android 安全窗口规则）。');
@@ -299,6 +314,17 @@ export default function QuickActions({
         >
           <span className="qa-btn-icon">⌨️</span>
           {states['play_pin'] === 'loading' ? '输入 PIN 中…' : '黑屏自动输入 PIN'}
+        </button>
+
+        {/* Clear lockscreen credential so Play skips password (beta.165) */}
+        <button
+          className={btnClass('play_clear_lock')}
+          onClick={handleClearLockCredential}
+          disabled={states['play_clear_lock'] === 'loading'}
+          title="Play 验证密码页黑屏（投屏和模拟器窗口都黑）时点这里：解除这台手机的锁屏密码并关闭锁屏，Play 验证就不用输密码、直接跳过。解除后手机没有锁屏密码，之后可在设置里重新设置；解除后不要再点诊断按钮（会重新设置 PIN 1234）。"
+        >
+          <span className="qa-btn-icon">🔓</span>
+          {states['play_clear_lock'] === 'loading' ? '解除锁屏密码中…' : '解除锁屏密码让Play跳过验证'}
         </button>
 
         {/* Restart with emulator window (beta.160) */}
