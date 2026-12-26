@@ -4137,13 +4137,13 @@ fn play_sign_in_diagnostics_blocking(
     Ok(report)
 }
 
-/// beta.160: blind PIN entry for the FLAG_SECURE credential
+/// beta.160/164: blind PIN entry for the FLAG_SECURE credential
 /// prompt. The mirror is black by Android rule, but input still
 /// reaches the window. Safety gates, in order: phone running,
-/// focus is the credential confirmation, unknown (secure
-/// window reports none, beta.163), or FLAG_SECURE, and
-/// `locksettings verify` proves the fallback PIN is the current
-/// credential — a user's own different PIN is never guessed.
+/// and `locksettings verify` proves the fallback PIN is the
+/// current credential — a user's own different PIN is never
+/// guessed. Focus is recorded for the success note only and
+/// never blocks (beta.164: 点击即确认，校验后直接输入).
 #[tauri::command]
 async fn play_enter_fallback_pin(
     config: tauri::State<'_, Arc<Mutex<Config>>>,
@@ -4181,13 +4181,10 @@ fn play_enter_fallback_pin_blocking(
             serial
         ));
     }
-    // beta.163: the FLAG_SECURE credential window often reports
-    // no focus at all (beta.162 user: 焦点：未知 on the black
-    // page), so also consult topResumedActivity and the focused
-    // window's FLAG_SECURE bit, and treat unknown focus as
-    // allowed for this explicit click — the PIN is still only
-    // typed after locksettings verify proves 1234 is current.
-    // Only a known non-credential, non-secure focus blocks.
+    // beta.164: capture focus/topResumedActivity/FLAG_SECURE
+    // only for the success note. It never blocks: the explicit
+    // click is the consent and the PIN is still only typed
+    // after locksettings verify proves 1234 is current.
     let focus_out = adb_bridge::shell(
         &sdk_path,
         &serial,
@@ -4214,18 +4211,22 @@ fn play_enter_fallback_pin_blocking(
             .unwrap_or_default();
         focused_secure = play_store::parse_focused_window_secure(&win_out);
     }
-    if !play_store::pin_entry_allowed(&focus, focused_secure) {
-        return Err(format!(
-            "当前页面不是密码确认页（焦点：{}），未输入任何内容。请先在 Play 里点 Use password 到黑屏页，再点本按钮。",
-            focus
-        ));
-    }
+    // beta.164: focus never blocks the explicit click (blocked
+    // three releases running: 焦点未知 beta.162, Play billing
+    // acquire activity beta.163). 点击即确认，校验后直接输入；
+    // focus is only noted in the success message below.
+    let _ = play_store::pin_entry_allowed(&focus, focused_secure);
     let focus_note = if focus.is_empty() {
-        "（焦点未知，安全窗口常见；已按你的点击在校验 PIN 后输入）"
+        "（焦点未知，安全窗口常见；已按你的点击在校验 PIN 后输入）".to_string()
     } else if play_store::is_credential_focus(&focus) {
-        "（已确认密码确认页）"
+        "（已确认密码确认页）".to_string()
+    } else if focused_secure == Some(true) {
+        "（焦点窗口带 FLAG_SECURE；已按你的点击在校验 PIN 后输入）".to_string()
     } else {
-        "（焦点窗口带 FLAG_SECURE）"
+        format!(
+            "（焦点：{}；已按你的点击在校验 PIN 后直接输入，不再按焦点拦截）",
+            focus
+        )
     };
     let (ok, out) = adb_bridge::shell_full(
         &sdk_path,

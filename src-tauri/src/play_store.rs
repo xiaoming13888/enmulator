@@ -948,22 +948,21 @@ pub fn is_credential_focus(focus: &str) -> bool {
         || f.contains("credential")
 }
 
-/// beta.163: may the explicit "黑屏自动输入 PIN" click type the
-/// PIN? The secure credential window often reports NO focus at
-/// all (mCurrentFocus=null / unparseable — user beta.162:
-/// 焦点：未知 on the black Use-password page), so requiring a
-/// named credential focus blocked the exact case the button
-/// exists for. The click itself is the user's assertion that the
-/// black page is showing, and the PIN is still only typed after
-/// `locksettings verify` proves 1234 is the current credential.
-/// Allow: credential focus, unknown/empty focus, or a focused
-/// FLAG_SECURE window. Block only a known, non-credential,
-/// non-secure focus (e.g. the store/launcher), where typing
-/// 1234+Enter would land in the wrong place.
-pub fn pin_entry_allowed(focus: &str, focused_secure: Option<bool>) -> bool {
-    focus.trim().is_empty()
-        || is_credential_focus(focus)
-        || focused_secure == Some(true)
+/// beta.164: may the explicit "黑屏自动输入 PIN" click type the
+/// PIN? Always yes. Focus detection blocked this button three
+/// releases in a row on the exact black page it exists for:
+/// beta.162 焦点：未知 (secure window reports mCurrentFocus=null),
+/// beta.163 the top activity was Play's own billing acquire
+/// activity (com.android.vending/...billing.acquire...) — neither
+/// a named credential window nor FLAG_SECURE. The button is only
+/// ever pressed by the user looking at the black screen, so the
+/// explicit click IS the consent; focus is now only recorded in
+/// the success note, never a gate. The one remaining safety gate
+/// is unchanged: the PIN is only typed after `locksettings
+/// verify` proves 1234 is the current credential, so a user's
+/// own different PIN is never guessed at.
+pub fn pin_entry_allowed(_focus: &str, _focused_secure: Option<bool>) -> bool {
+    true
 }
 
 /// Verify-then-type commands for the fallback PIN. The PIN is
@@ -1363,8 +1362,11 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         let entry = pin_entry_commands().join("\n");
         assert!(entry.contains(&format!("input text {}", FALLBACK_LOCK_PIN)));
         assert!(entry.contains("input keyevent 66"));
-        // beta.163: unknown focus (secure window reports null)
-        // must not block the explicit click; known wrong focus does.
+        // beta.164: the explicit click always inputs (after PIN
+        // verify). Focus must never block: unknown focus
+        // (beta.162 焦点：未知), Play billing acquire activity
+        // (beta.163 user screenshot), and even the store page
+        // are all allowed on explicit click.
         assert!(pin_entry_allowed("", None));
         assert!(pin_entry_allowed("  ", None));
         assert!(pin_entry_allowed(
@@ -1375,11 +1377,15 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
             "Window{x u0 com.example/.Secure}",
             Some(true)
         ));
-        assert!(!pin_entry_allowed(
+        assert!(pin_entry_allowed(
+            "ActivityRecord{a63d5a7 u0 com.android.vending/com.google.android.finsky.billing.acquire.Sh t124}",
+            Some(false)
+        ));
+        assert!(pin_entry_allowed(
             "Window{x u0 com.android.vending/com.android.vending.AssetBrowserActivity}",
             Some(false)
         ));
-        assert!(!pin_entry_allowed(
+        assert!(pin_entry_allowed(
             "Window{x u0 com.android.vending/com.android.vending.AssetBrowserActivity}",
             None
         ));
