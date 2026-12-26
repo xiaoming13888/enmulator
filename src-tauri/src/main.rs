@@ -4085,6 +4085,10 @@ fn play_sign_in_diagnostics_blocking(
     // diagnostic itself killed it). Best captured while the
     // black screen is actually showing.
     let mut scene = String::new();
+    // beta.165: key findings for the summary dialog; the full
+    // scene dump below goes only to play-signin-diagnostics.log.
+    let mut diag_focus = String::new();
+    let mut diag_secure: Option<bool> = None;
     scene.push_str("\n\n=== 黑屏现场快照（修复前抓取，未 force-stop 任何应用）===\n");
     for cmd in play_store::diagnostics_commands() {
         let out = adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
@@ -4093,7 +4097,8 @@ fn play_sign_in_diagnostics_blocking(
         } else if cmd == "dumpsys window windows" {
             // beta.160: full dump is huge; report the FLAG_SECURE
             // verdict for the focused window + its block lines.
-            let verdict = match play_store::parse_focused_window_secure(&out) {
+            diag_secure = play_store::parse_focused_window_secure(&out);
+            let verdict = match diag_secure {
                 Some(true) => "当前焦点窗口带 FLAG_SECURE（安全窗口）：投屏黑屏是 Android 规则，页面本身正常，用自动输入 PIN 或模拟器窗口过。".to_string(),
                 Some(false) => "当前焦点窗口不带 FLAG_SECURE：若此时投屏仍黑屏，不是安全窗口原因，请发这份诊断。".to_string(),
                 None => "未能从 dumpsys window 解析焦点窗口 FLAG_SECURE（格式未知），见下方焦点行。".to_string(),
@@ -4110,7 +4115,12 @@ fn play_sign_in_diagnostics_blocking(
             format!("{}\n{}", verdict, play_store::tail_lines(&focus_lines.join("\n"), 40))
         } else if cmd.contains("mCurrentFocus") || cmd.contains("topResumedActivity") {
             match play_store::parse_focus_activity(&out) {
-                Some(f) => format!("当前焦点 Activity：{}\n{}", f, out.trim()),
+                Some(f) => {
+                    if diag_focus.is_empty() {
+                        diag_focus = f.clone();
+                    }
+                    format!("当前焦点 Activity：{}\n{}", f, out.trim())
+                }
                 None => out.trim().to_string(),
             }
         } else {
@@ -4127,14 +4137,24 @@ fn play_sign_in_diagnostics_blocking(
     report.push_str(&play_store::secure_window_guidance());
     report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password；锁屏密码是你自己设的时，点「用模拟器窗口打开」在模拟器窗口里输入（投屏黑屏是安全窗口规则）；只有锁屏 PIN 正好是 1234 时「黑屏自动输入 PIN」才会输入。若仍停在黑屏，先保持黑屏页面别返回，再点本诊断按钮抓现场。\n");
     report.push_str(&scene);
-    // Persist next to the device so the log survives the modal.
+    // Persist the FULL report next to the device (beta.165:
+    // full dump in the file only).
     let device_dir = store.devices_dir.join(id);
     let _ = std::fs::create_dir_all(&device_dir);
     let log_path = device_dir.join("play-signin-diagnostics.log");
-    if std::fs::write(&log_path, &report).is_ok() {
-        report.push_str(&format!("\n诊断已写入：{}", log_path.display()));
-    }
-    Ok(report)
+    let written = std::fs::write(&log_path, &report).is_ok();
+    // beta.165: dialog gets a short summary (key findings),
+    // never the artd/dumpsys/logcat dump.
+    Ok(play_store::diagnostics_summary(
+        &diag_focus,
+        diag_secure,
+        &summary,
+        &if written {
+            log_path.display().to_string()
+        } else {
+            format!("{}（写入失败）", log_path.display())
+        },
+    ))
 }
 
 /// beta.160/164: blind PIN entry for the FLAG_SECURE credential
@@ -4241,18 +4261,48 @@ fn play_enter_fallback_pin_blocking(
             play_store::tail_lines(&out, 3)
         ));
     }
+    // beta.165: wake the display and dismiss the keyguard
+    // first (a sleeping display / bouncer swallows injected
+    // input), then type the PIN as digit keyevents 8/9/10/11
+    // + enter 66 with delays — `input text` goes through the
+    // IME path, which the FLAG_SECURE PIN pad can ignore.
+    // Best-effort wake: a wake failure must not block entry.
+    for cmd in play_store::pin_wake_commands() {
+        let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+            .unwrap_or((false, String::new()));
+        eprintln!("[Play自动PIN] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let mut entry_ok = true;
+    let mut entry_err = String::new();
     for cmd in play_store::pin_entry_commands() {
         let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
             .unwrap_or((false, String::new()));
         eprintln!("[Play自动PIN] {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
         if !ok {
-            return Err(format!(
-                "输入 PIN 时命令失败（{}）：{}。可改点「用模拟器窗口打开」手动输入。",
-                cmd,
-                play_store::tail_lines(&out, 3)
-            ));
+            entry_ok = false;
+            entry_err = format!("{}：{}", cmd, play_store::tail_lines(&out, 3));
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+    if !entry_ok {
+        // Fallback: old text injection, then enter.
+        eprintln!("[Play自动PIN] digit keyevents failed ({}), falling back to input text", entry_err);
+        for cmd in play_store::pin_entry_fallback_commands() {
+            let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+                .unwrap_or((false, String::new()));
+            eprintln!("[Play自动PIN] fallback {} -> ok={} {}", cmd, ok, play_store::tail_lines(&out, 1));
+            if !ok {
+                return Err(format!(
+                    "输入 PIN 时命令失败（{}；备用输入也失败 {}：{}）。可改点「用模拟器窗口打开」手动输入。",
+                    entry_err,
+                    cmd,
+                    play_store::tail_lines(&out, 3)
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
     }
     Ok(format!(
         "已校验并自动输入 PIN {} + 回车{}。等几秒看投屏是否离开黑屏进入 Play；若仍黑屏，再点一次本按钮，或点「用模拟器窗口打开」在模拟器窗口里确认页面状态。",

@@ -377,7 +377,7 @@ export default function QuickActions({
       {/* Play Store result modal */}
       {playResult && (
         <div className="modal-overlay" onClick={() => setPlayResult(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480 }}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480, maxHeight: '85vh', overflowY: 'auto' }}>
             <h2>Play 商店</h2>
             <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 16 }}>
               {playResult}

@@ -200,6 +200,61 @@ pub fn emulator_args(
     args
 }
 
+/// beta.165: one-line human startup failure for the UI. The raw
+/// emulator stdout/stderr (pages of FATAL/artd-style dump, e.g.
+/// the 2026-12-26 screenshot whose root cause was one disk-space
+/// FATAL line buried in a huge red log) goes ONLY to
+/// emulator.log; the user sees the reason and what to do.
+/// Pure, unit-tested. Never echoes the raw detail.
+pub fn human_startup_failure(detail: &str) -> String {
+    let d = detail.to_ascii_lowercase();
+    let reason = if d.contains("enough disk space")
+        || d.contains("no space left")
+        || d.contains("disk full")
+        || d.contains("not enough space")
+        || d.contains("insufficient storage")
+        || d.contains("insufficient space")
+    {
+        "磁盘空间不足，请清理磁盘后重试"
+    } else if d.contains("address already in use")
+        || d.contains("could not bind")
+        || d.contains("failed to bind")
+        || (d.contains("port") && d.contains("in use"))
+    {
+        "端口被占用，请关闭占用程序或停止其他手机后重试"
+    } else if d.contains("lock file")
+        || d.contains("already running")
+        || d.contains("another emulator")
+    {
+        "这台手机可能已在运行或残留锁定，请先停止后重试"
+    } else if d.contains("hypervisor")
+        || d.contains("whpx")
+        || d.contains("kvm")
+        || d.contains("hvf")
+        || d.contains("virtualization")
+        || d.contains("acceleration")
+    {
+        "硬件加速不可用，请开启虚拟化/WHPX 后重试"
+    } else if d.contains("permission denied") || d.contains("access denied") {
+        "没有权限访问手机文件，请检查文件权限后重试"
+    } else if d.contains("no such file")
+        || d.contains("cannot find")
+        || d.contains("not found")
+        || d.contains("missing")
+    {
+        "系统镜像或文件缺失，请修复/重新下载后重试"
+    } else if d.contains("corrupt") {
+        "手机数据可能已损坏，请备份后重建这台手机"
+    } else if d.contains("cpu architecture") || d.contains("not supported by the qemu") {
+        "手机镜像架构与这台电脑不匹配，请换 x86_64 镜像后重试"
+    } else if d.contains("panic") {
+        "模拟器内部错误（panic），请重试"
+    } else {
+        "模拟器未能启动，请重试"
+    };
+    format!("{}。（详情见设备目录 emulator.log）", reason)
+}
+
 pub struct EmulatorStore {
     pub processes: Mutex<HashMap<String, Child>>,
     next_port: Mutex<u16>,
@@ -339,15 +394,11 @@ impl EmulatorStore {
                     status
                 ));
             }
-            // Keep the message readable: the emulator can dump pages of
-            // output, the decisive lines are usually at the end.
-            const MAX_ERR_CHARS: usize = 2000;
-            let shown: String = if detail.chars().count() > MAX_ERR_CHARS {
-                detail.chars().skip(detail.chars().count() - MAX_ERR_CHARS).collect()
-            } else {
-                detail.to_string()
-            };
-            return Err(format!("模拟器启动失败：{}", shown));
+            // beta.165: UI gets a one-line human reason only
+            // (disk space -> 磁盘空间不足请清理后重试); the full
+            // raw dump is already in emulator.log above, never
+            // shown as a huge red log in the UI.
+            return Err(human_startup_failure(detail));
         }
 
         // Still alive past the grace period: drain stderr on a
@@ -631,6 +682,26 @@ mod tests {
     }
 
     #[test]
+    fn human_startup_failure_disk_space_one_line_no_dump() {
+        // beta.165 user screenshot: huge red dump, root cause one
+        // FATAL disk-space line for avd laiyu_delta_station.
+        let dump = format!(
+            "{}\nFATAL | Your device does not have enough disk space to run avd laiyu_delta_station\n{}",
+            "INFO noise line\n".repeat(200),
+            "ERROR more noise\n".repeat(200)
+        );
+        let msg = human_startup_failure(&dump);
+        assert_eq!(msg, "磁盘空间不足，请清理磁盘后重试。（详情见设备目录 emulator.log）");
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains("FATAL") && !msg.contains("laiyu_delta_station"));
+        assert!(human_startup_failure("No space left on device").contains("磁盘空间不足"));
+        // Generic failure: still one short line, raw dump not echoed.
+        let g = human_startup_failure(&"x".repeat(5000));
+        assert!(!g.contains('\n') && g.chars().count() < 80);
+        assert!(human_startup_failure("bind: Address already in use").contains("端口被占用"));
+    }
+
+    #[test]
     fn discover_running_with_nonexistent_sdk_returns_empty_map() {
         let running =
             EmulatorStore::discover_running(&PathBuf::from("/nonexistent/sdk/does/not/exist"));
@@ -727,9 +798,14 @@ mod tests {
             "echo \"PANIC: Avd's CPU Architecture 'arm64' is not supported by the QEMU2 emulator on x86_64 host\" >&2; exit 1",
         );
         let store = EmulatorStore::new(&[]);
-        let err = store.start(&sdk, "enmulator_gamma_instance", &LaunchOptions { headless: false, ..Default::default() }).unwrap_err();
-        assert!(err.contains("PANIC"), "stderr is surfaced: {}", err);
-        assert!(err.contains("arm64"), "stderr names the bad ABI: {}", err);
+        let device_dir = dir.join("device");
+        let err = store.start(&sdk, "enmulator_gamma_instance", &LaunchOptions { headless: false, device_dir: Some(device_dir.clone()), ..Default::default() }).unwrap_err();
+        // beta.165: UI error is a one-line human reason, no raw
+        // dump; the full stderr lives in emulator.log only.
+        assert!(!err.contains('\n') && !err.contains("PANIC"), "one-line human error: {}", err);
+        assert!(err.contains("架构"), "reason named: {}", err);
+        let log = std::fs::read_to_string(device_dir.join("emulator.log")).unwrap();
+        assert!(log.contains("PANIC") && log.contains("arm64"), "full detail in log: {}", log);
         assert!(!store.processes.lock().unwrap().contains_key("enmulator_gamma_instance"));
         let _ = std::fs::remove_dir_all(&dir);
     }

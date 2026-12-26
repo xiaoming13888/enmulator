@@ -973,11 +973,72 @@ pub fn pin_verify_command() -> String {
     format!("locksettings verify --old {}", FALLBACK_LOCK_PIN)
 }
 
+/// beta.165: wake + dismiss keyguard before PIN entry. The
+/// black FLAG_SECURE page can sit behind a sleeping display /
+/// keyguard bouncer where injected text never lands; WAKEUP
+/// (224) + wm dismiss-keyguard bring the credential prompt to
+/// the front. Dismissing the keyguard does not cancel Play's
+/// BiometricPrompt; with a secure lock it shows the bouncer,
+/// which is exactly where the PIN digits must go.
+pub fn pin_wake_commands() -> Vec<String> {
+    vec![
+        "input keyevent 224".into(), // KEYCODE_WAKEUP
+        "wm dismiss-keyguard".into(),
+    ]
+}
+
+/// beta.165: type the PIN as individual digit keyevents
+/// (1=8, 2=9, 3=10, 4=11, 0=7) + ENTER (66), with delays
+/// between keys in the caller. `input text 1234` (beta.160-164)
+/// injects via the IME/text path, which the secure credential
+/// window / PIN pad can ignore — the black screen stayed.
+/// Hardware-style keyevents reach FLAG_SECURE windows.
 pub fn pin_entry_commands() -> Vec<String> {
+    let mut cmds: Vec<String> = FALLBACK_LOCK_PIN
+        .chars()
+        .filter_map(|c| c.to_digit(10))
+        .map(|d| format!("input keyevent {}", 7 + d))
+        .collect();
+    cmds.push("input keyevent 66".into()); // KEYCODE_ENTER
+    cmds
+}
+
+/// Fallback if digit keyevents fail: the old text injection.
+pub fn pin_entry_fallback_commands() -> Vec<String> {
     vec![
         format!("input text {}", FALLBACK_LOCK_PIN),
         "input keyevent 66".into(), // KEYCODE_ENTER
     ]
+}
+
+/// beta.165: diagnostics dialog shows a short summary only
+/// (key findings + next step + log path). The full scene dump
+/// (dumpsys/logcat/artd lines) goes ONLY to
+/// play-signin-diagnostics.log — beta.164 dumped it all into
+/// the modal (2026-12-26 screenshot). Pure, unit-tested:
+/// output is bounded no matter how long the inputs are.
+pub fn diagnostics_summary(
+    focus: &str,
+    focused_secure: Option<bool>,
+    fix_summary: &str,
+    log_path: &str,
+) -> String {
+    let focus_line = if focus.trim().is_empty() {
+        "焦点：未知（安全窗口常见）".to_string()
+    } else {
+        let f: String = focus.trim().chars().take(120).collect();
+        format!("焦点：{}", f)
+    };
+    let secure_line = match focused_secure {
+        Some(true) => "安全窗口：是（FLAG_SECURE，投屏黑屏是 Android 规则，页面本身正常）",
+        Some(false) => "安全窗口：否（若投屏仍黑屏，不是安全窗口原因，请发诊断日志）",
+        None => "安全窗口：未知（未能解析，见诊断日志）",
+    };
+    let fix: String = fix_summary.trim().chars().take(300).collect();
+    format!(
+        "Play 登录诊断完成（摘要，完整日志见文件）。\n{}\n{}\n修复：{}\n下一步：Play 点 Use password 黑屏时点「黑屏自动输入 PIN」；自设密码点「用模拟器窗口打开」手动输入。\n诊断日志：{}",
+        focus_line, secure_line, fix, log_path
+    )
 }
 
 pub fn classify_pin_verify(ok: bool, output: &str) -> bool {
@@ -1359,9 +1420,41 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         ));
         assert!(!classify_pin_verify(false, "Lock credential verified"));
         assert!(!classify_pin_verify(true, "Failed to verify"));
-        let entry = pin_entry_commands().join("\n");
-        assert!(entry.contains(&format!("input text {}", FALLBACK_LOCK_PIN)));
-        assert!(entry.contains("input keyevent 66"));
+        // beta.165: digit keyevents 8/9/10/11 + enter 66, in
+        // order, NOT input text (IME path ignored by the secure
+        // PIN pad); wake+dismiss-keyguard first; input text is
+        // only the fallback.
+        assert_eq!(
+            pin_entry_commands(),
+            vec![
+                "input keyevent 8".to_string(),
+                "input keyevent 9".to_string(),
+                "input keyevent 10".to_string(),
+                "input keyevent 11".to_string(),
+                "input keyevent 66".to_string(),
+            ]
+        );
+        assert_eq!(
+            pin_wake_commands(),
+            vec![
+                "input keyevent 224".to_string(),
+                "wm dismiss-keyguard".to_string(),
+            ]
+        );
+        let fb = pin_entry_fallback_commands().join("\n");
+        assert!(fb.contains(&format!("input text {}", FALLBACK_LOCK_PIN)));
+        assert!(fb.contains("input keyevent 66"));
+        // beta.165 diagnostics summary is bounded, no dump.
+        let sum = diagnostics_summary(
+            &"com.android.vending/.billing.acquire ".repeat(50),
+            Some(true),
+            &"修复说明".repeat(500),
+            "F:\\device\\delta_station\\play-signin-diagnostics.log",
+        );
+        assert!(sum.contains("摘要") && sum.contains("FLAG_SECURE"));
+        assert!(sum.contains("play-signin-diagnostics.log"));
+        assert!(sum.chars().count() < 800, "summary must stay short: {}", sum.chars().count());
+        assert!(diagnostics_summary("", None, "ok", "/tmp/x.log").contains("焦点：未知"));
         // beta.164: the explicit click always inputs (after PIN
         // verify). Focus must never block: unknown focus
         // (beta.162 焦点：未知), Play billing acquire activity
