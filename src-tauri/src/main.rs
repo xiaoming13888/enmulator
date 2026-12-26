@@ -4169,7 +4169,7 @@ fn play_sign_in_diagnostics_blocking(
     report.push_str(&play_store::gpu_hint(&dev.perf.gpu_mode));
     report.push_str("\n\n");
     report.push_str(&play_store::secure_window_guidance());
-    report.push_str("\n\n下一步：打开 Play 商店 → Verify your purchases → Use password；锁屏密码是你自己设的时，点「用模拟器窗口打开」在模拟器窗口里输入（投屏黑屏是安全窗口规则）；只有锁屏 PIN 正好是 1234 时「黑屏自动输入 PIN」才会输入。若仍停在黑屏，先保持黑屏页面别返回，再点本诊断按钮抓现场。\n");
+    report.push_str("\n\n下一步：点「指纹验证」录入模拟器指纹，再回 Play 选 Use biometrics 并点「指纹验证」完成；Use password 要的是谷歌账号密码（不是锁屏 PIN），可点「用模拟器窗口打开」输入。若仍黑屏，保持页面别返回，再点本诊断按钮抓现场。\n");
     report.push_str(&scene);
     // Persist the FULL report next to the device (beta.165:
     // full dump in the file only).
@@ -4281,7 +4281,7 @@ fn play_enter_fallback_pin_blocking(
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
         return Ok(
-            "检测到密码确认窗未拉起：Play 的透明页面卡住了（不是安全窗口黑屏，盲打 PIN 无效）。已关闭卡住页面并清除 Play 缓存。请重新打开 Play 商店 → Verify your purchases → Use password；若出现黑屏再点「黑屏自动输入 PIN」。若反复卡住，请点「Play 登录黑屏修复/诊断」（会重注册锁屏 PIN），或点「用模拟器窗口打开」手动输入。".into(),
+            "检测到密码确认窗未拉起：Play 的透明页面卡住了（不是安全窗口黑屏，盲打 PIN 无效）。已关闭卡住页面并清除 Play 缓存。请重新打开 Play 商店，选 Use biometrics 后点「指纹验证」；Use password 要的是谷歌账号密码。若反复卡住，请点「Play 登录黑屏修复/诊断」（会重注册锁屏 PIN），或点「用模拟器窗口打开」手动输入。".into(),
         );
     }
     // beta.164: focus never blocks the explicit click (blocked
@@ -4455,6 +4455,136 @@ fn play_clear_lock_credential_blocking(
         "未能解除锁屏密码（原始输出：{}）。若锁屏密码是你自己设的且 Root 未生效，请先在手机「设置→安全→屏幕锁定」手动改为无，再回 Play 验证；或点「用模拟器窗口打开」处理。",
         if raws.is_empty() { "无输出".to_string() } else { raws.join("；") }
     ))
+}
+
+/// beta.165: one-click 指纹验证. Play "Use password" asks for
+/// the Google Account password (not lockscreen PIN) and that
+/// activity renders black even in the emulator window, so
+/// authenticate with the emulator fingerprint instead:
+/// `adb emu finger touch 1` during the biometric prompt.
+/// Not enrolled yet: open fingerprint enrollment settings and
+/// guide the user (confirm lock PIN 1234, then tap this
+/// button repeatedly on the enrollment page to inject
+/// touches). Sensor absent: hw.fingerprint is enabled in AVD
+/// config at preflight, so stop+start the phone once.
+#[tauri::command]
+async fn play_fingerprint_auth(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        play_fingerprint_auth_blocking(&config, &store, &id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("指纹验证内部错误（已拦截）：{}", e)),
+    }
+}
+
+fn emu_finger(sdk_path: &PathBuf, serial: &str, action: &str) -> (bool, String) {
+    let adb = sdk::get_adb_path(sdk_path);
+    match sdk::new_command(&adb)
+        .args(["-s", serial, "emu", "finger", action, "1"])
+        .output()
+    {
+        Ok(out) => (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn play_fingerprint_auth_blocking(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    id: &str,
+) -> Result<String, String> {
+    let dev = store.get(id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再点「指纹验证」".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
+        return Err(format!(
+            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。",
+            serial
+        ));
+    }
+    let fp_dump = adb_bridge::shell(&sdk_path, &serial, "dumpsys fingerprint")
+        .unwrap_or_default();
+    let sensor = play_store::fingerprint_sensor_present(&fp_dump);
+    let enrolled = play_store::fingerprint_enrolled(&fp_dump);
+    eprintln!(
+        "[Play指纹] sensor={} enrolled={} dump_tail={}",
+        sensor,
+        enrolled,
+        play_store::tail_lines(&fp_dump, 3).replace('\n', " | ")
+    );
+    if !sensor {
+        return Ok("这台手机当前没有指纹传感器（dumpsys fingerprint 无服务）。已在 AVD 配置启用 hw.fingerprint=yes，请停止再启动这台手机后，再点「指纹验证」录入指纹。".into());
+    }
+    if !enrolled {
+        // Open enrollment; touches are injected by tapping this
+        // button again on the enrollment page.
+        for intent in play_store::fingerprint_enroll_intents() {
+            let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &intent)
+                .unwrap_or((false, String::new()));
+            eprintln!("[Play指纹] {} -> ok={} {}", intent, ok, play_store::tail_lines(&out, 1));
+            if ok && !out.to_lowercase().contains("error") {
+                break;
+            }
+        }
+        // Inject a few touches in case enrollment is already
+        // waiting for a finger.
+        for _ in 0..3 {
+            let _ = emu_finger(&sdk_path, &serial, "touch");
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let _ = emu_finger(&sdk_path, &serial, "remove");
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        return Ok("尚未录入指纹，已打开指纹录入设置。按页面提示确认锁屏 PIN（无自设密码时为 1234），到「触摸传感器」录入页后反复点「指纹验证」按钮注入指纹触摸，直到录入完成。然后回 Play 商店选「Use biometrics」，出现指纹提示时点「指纹验证」完成验证。".into());
+    }
+    // Enrolled: inject touches until the prompt leaves or
+    // attempts run out (enrollment-style repeats are harmless
+    // on an auth prompt; first accepted touch completes it).
+    for attempt in 1..=3 {
+        let (ok, out) = emu_finger(&sdk_path, &serial, "touch");
+        eprintln!("[Play指纹] emu finger touch 1 attempt={} ok={} {}", attempt, ok, play_store::tail_lines(&out, 1));
+        if !ok {
+            return Err(format!(
+                "指纹触摸注入失败：{}。请停止再启动手机（指纹传感器配置本次启动生效）后重试。",
+                play_store::tail_lines(&out, 3)
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let _ = emu_finger(&sdk_path, &serial, "remove");
+        let focus_out = adb_bridge::shell(
+            &sdk_path,
+            &serial,
+            "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
+        )
+        .unwrap_or_default();
+        let focus = play_store::parse_focus_activity(&focus_out).unwrap_or_default();
+        if !play_store::is_credential_focus(&focus)
+            && !play_store::is_stuck_sheet_focus(&focus)
+        {
+            return Ok("已注入指纹触摸（emu finger touch 1），验证页面已离开。若 Play 已进入，验证完成；若仍停在验证页，选「Use biometrics」后再点一次「指纹验证」。".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Ok("已注入 3 次指纹触摸（emu finger touch 1）。若 Play 仍停在验证页：确认选的是「Use biometrics」而不是 Use password（那要谷歌账号密码），再点一次「指纹验证」；仍不行点「Play 登录黑屏修复/诊断」发日志。".into())
 }
 
 /// Windows system proxy (WinINET) as a curl --proxy URL, when set.
@@ -4904,6 +5034,7 @@ fn main() {
             play_sign_in_diagnostics,
             play_enter_fallback_pin,
             play_clear_lock_credential,
+            play_fingerprint_auth,
             take_screenshot,
             bypass_detection,
             install_cert,

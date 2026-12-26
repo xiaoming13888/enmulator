@@ -809,15 +809,15 @@ pub fn pin_set_attempt_commands() -> Vec<String> {
 pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
     let pin_note = match pin {
         PinOutcome::SetByUs => format!(
-            "原手机无锁屏密码，已设置并校验锁屏 PIN {}（Play「Use password」确认时输入它，或点「黑屏自动输入 PIN」；可在手机设置里改）",
+            "原手机无锁屏密码，已设置并校验锁屏 PIN {}（录入指纹时确认用它；Play「Use password」要的是谷歌账号密码、不是锁屏 PIN）",
             FALLBACK_LOCK_PIN
         ),
         PinOutcome::AlreadyFallback => format!(
-            "锁屏 PIN 已校验为 {}（Play「Use password」黑屏时点「黑屏自动输入 PIN」，或盲打 {} 回车）",
-            FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN
+            "锁屏 PIN 已校验为 {}（录入指纹时确认用它；Play「Use password」要的是谷歌账号密码、不是锁屏 PIN）",
+            FALLBACK_LOCK_PIN
         ),
         PinOutcome::Existing => {
-            "手机已有你自己设的锁屏凭据，未改动（Play「Use password」时点「用模拟器窗口打开」，在模拟器窗口里输入你的锁屏密码/PIN）".into()
+            "手机已有你自己设的锁屏凭据，未改动（录入指纹时用它确认；Play「Use password」要的是谷歌账号密码）".into()
         }
         PinOutcome::Failed(raw) => format!(
             "锁屏 PIN {} 自动设置未成功（原始输出：{}）。请点「用模拟器窗口打开」，在手机「设置→安全→屏幕锁定」手动设 PIN {}，再回 Play 点 Use password",
@@ -1149,7 +1149,7 @@ pub fn diagnostics_summary(
         ""
     };
     format!(
-        "Play 登录诊断完成（摘要，完整日志见文件）。\n{}\n{}{}\n修复：{}\n下一步：Play 点 Use password 黑屏时点「黑屏自动输入 PIN」；仍黑屏点「用模拟器窗口打开」手动输入，或性能卡改软件渲染后重启。\n诊断日志：{}",
+        "Play 登录诊断完成（摘要，完整日志见文件）。\n{}\n{}{}\n修复：{}\n下一步：点「指纹验证」录入/使用模拟器指纹（Play 选 Use biometrics）；Use password 要的是谷歌账号密码，可点「用模拟器窗口打开」输入。\n诊断日志：{}",
         focus_line, secure_line, prompt_line, fix, log_path
     )
 }
@@ -1160,10 +1160,59 @@ pub fn classify_pin_verify(ok: bool, output: &str) -> bool {
 
 /// User guidance for the secure-window black mirror (beta.160).
 pub fn secure_window_guidance() -> String {
-    format!(
-        "黑屏原因（beta.160 确认）：Play「Use password」的密码确认页是 Android 安全窗口（FLAG_SECURE），投屏/镜像按系统规则只能显示黑色，模拟器自己的窗口则正常显示。这不是手机卡死，输入仍能到达该页面。两种过法：①点「用模拟器窗口打开」重启手机，在模拟器自身窗口里看得到 PIN 键盘，输入你自己的锁屏密码/PIN（自设密码用这种）；②锁屏 PIN 正好是 {} 时，黑屏时点「黑屏自动输入 PIN」（先校验 {} 是当前锁屏密码才输入并回车，不会猜错），或在投屏画面里直接用键盘盲打 {} 后按回车。",
-        FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN, FALLBACK_LOCK_PIN
-    )
+    // beta.165 correction: Play "Use password" asks for the
+    // GOOGLE ACCOUNT password, not the lockscreen PIN — the
+    // beta.160-164 auto-PIN premise was wrong and that button
+    // is removed. The password activity also renders black in
+    // the emulator window itself (user 2026-12-26), so the
+    // working routes are biometrics (emulator fingerprint) or
+    // entering the Google password in the emulator window.
+    "黑屏说明（beta.165 更正）：Play「Use password」要输入的是谷歌账号密码，不是锁屏 PIN，旧版自动输入 PIN 的前提错了、按钮已移除；且密码页在模拟器窗口里也黑。推荐走指纹：先点「指纹验证」按提示录入模拟器指纹，再回 Play 选「Use biometrics」，出现指纹提示时点「指纹验证」完成。或点「用模拟器窗口打开」，在模拟器窗口里输入谷歌账号密码。".to_string()
+}
+
+/// beta.165 fingerprint route. Emulator fingerprint sensor:
+/// AVD config hw.fingerprint=yes (enabled at preflight, takes
+/// effect on that start) + fingerprint HAL in google_apis
+/// images; authentication/enrollment touches are injected
+/// with `adb emu finger touch <id>` / `finger remove`.
+pub fn fingerprint_sensor_present(dumpsys_fingerprint: &str) -> bool {
+    let d = dumpsys_fingerprint.to_lowercase();
+    if d.trim().is_empty()
+        || d.contains("no fingerprint")
+        || d.contains("not available")
+        || d.contains("hardware not present")
+        || d.contains("can't find service")
+        || d.contains("cannot find service")
+    {
+        return false;
+    }
+    d.contains("fingerprint")
+}
+
+pub fn fingerprint_enrolled(dumpsys_fingerprint: &str) -> bool {
+    for line in dumpsys_fingerprint.lines() {
+        let l = line.to_lowercase();
+        if l.contains("fingerprint{") {
+            return true;
+        }
+        if l.contains("enrolled") {
+            // "enrolledFingerprints: [...]" / "count: 1" shapes;
+            // any digit >=1 on an enrolled line counts, 0 does not.
+            if l.chars().any(|c| ('1'..='9').contains(&c)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Settings intents to open fingerprint enrollment, in order.
+pub fn fingerprint_enroll_intents() -> Vec<String> {
+    vec![
+        "am start -a android.settings.FINGERPRINT_ENROLL".into(),
+        "am start -a android.settings.BIOMETRIC_ENROLL".into(),
+        "am start -a android.settings.SECURITY_SETTINGS".into(),
+    ]
 }
 
 /// Guest commands captured by the diagnostics button.
@@ -1606,6 +1655,14 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         assert!(!credential_cleared("credentialType=none", true));
         assert!(credential_cleared("SeparateChallenge: false", false));
         assert!(!credential_cleared("synthetic_password_abc .spblob", false));
+        // beta.165 fingerprint route parsing.
+        assert!(fingerprint_sensor_present("FingerprintService:\n  mDaemon: ok"));
+        assert!(!fingerprint_sensor_present(""));
+        assert!(!fingerprint_sensor_present("No fingerprint hardware not present"));
+        assert!(fingerprint_enrolled("enrolledFingerprints: [Fingerprint{1}]"));
+        assert!(fingerprint_enrolled("User 0 enrolled count: 1"));
+        assert!(!fingerprint_enrolled("enrolledFingerprints: [] count: 0"));
+        assert!(fingerprint_enroll_intents()[0].contains("FINGERPRINT_ENROLL"));
         // beta.164: the explicit click always inputs (after PIN
         // verify). Focus must never block: unknown focus
         // (beta.162 焦点：未知), Play billing acquire activity
@@ -1634,7 +1691,7 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
             None
         ));
         let g = secure_window_guidance();
-        assert!(g.contains("FLAG_SECURE") && g.contains("模拟器"));
-        assert!(g.contains(FALLBACK_LOCK_PIN));
+        assert!(g.contains("谷歌账号密码") && g.contains("指纹验证"));
+        assert!(g.contains("前提错了"), "auto-PIN premise corrected");
     }
 }

@@ -499,11 +499,46 @@ pub fn validate_config_ini(avd_path: &PathBuf, avd_name: &str, expect_gb: Option
 /// Pre-start checks (beta.141): AVD ini pointer, config.ini,
 /// image.sysdir exists, stale *.lock cleanup, disk-space warning.
 /// Returns warning strings; Err blocks the start with a clear reason.
+/// beta.165: ensure the emulator fingerprint sensor is enabled
+/// in config.ini (hw.fingerprint=yes) so Play "Use biometrics"
+/// can work with `adb emu finger touch`. Pure: returns
+/// (new_content, changed). Unknown keys are preserved.
+pub fn ensure_fingerprint_config(content: &str) -> (String, bool) {
+    let mut found = false;
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let key = line.split('=').next().unwrap_or("").trim();
+        if key == "hw.fingerprint" {
+            found = true;
+            if line.trim() != "hw.fingerprint=yes" {
+                changed = true;
+            }
+            lines.push("hw.fingerprint=yes".to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        lines.push("hw.fingerprint=yes".to_string());
+        changed = true;
+    }
+    (lines.join("\n"), changed)
+}
+
 pub fn preflight_start(sdk_path: &PathBuf, avd_name: &str, device_dir: &PathBuf) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     let config_path = device_dir.join("config.ini");
     let content = fs::read_to_string(&config_path).map_err(|e| format!(
         "启动前检查失败：读不到 {}（{}）。手机数据目录可能已损坏或被移动。", config_path.display(), e))?;
+    // beta.165: fingerprint sensor on for Play biometrics;
+    // preflight runs before spawn, so it applies this start.
+    let (fp_content, fp_changed) = ensure_fingerprint_config(&content);
+    if fp_changed {
+        let eol = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
+        let _ = fs::write(&config_path, fp_content.replace('\n', eol));
+        warnings.push("已启用指纹传感器（hw.fingerprint=yes），本次启动生效".to_string());
+    }
     // AVD ini pointer: auto-repair if missing/stale.
     if let Some(home) = dirs::home_dir() {
         let ini = home.join(".android").join("avd").join(format!("{}.ini", avd_name));
@@ -559,6 +594,16 @@ pub fn preflight_start(sdk_path: &PathBuf, avd_name: &str, device_dir: &PathBuf)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_fingerprint_config_enables_sensor() {
+        let (out, changed) = ensure_fingerprint_config("AvdId=x\nhw.ramSize=4096\n");
+        assert!(changed && out.contains("hw.fingerprint=yes"));
+        let (out, changed) = ensure_fingerprint_config("hw.fingerprint=no\nAvdId=x\n");
+        assert!(changed && out.contains("hw.fingerprint=yes") && !out.contains("hw.fingerprint=no"));
+        let (_, changed) = ensure_fingerprint_config("hw.fingerprint=yes\n");
+        assert!(!changed);
+    }
 
     #[test]
     fn host_abi_check_accepts_host_abi_and_rejects_arm_on_x86_64() {

@@ -128,43 +128,27 @@ export default function QuickActions({
     }
   };
 
-  // beta.160: the Play "Use password" prompt is a FLAG_SECURE
-  // window — mirroring shows black by Android rule, input still
-  // reaches it. Blind-enter the verified fallback PIN, or restart
-  // with the emulator's own window where the PIN pad is visible.
-  const handlePlayEnterPin = async () => {
-    mark('play_pin', 'loading');
+  // beta.165: Use password = Google Account password (not
+  // lockscreen PIN) and that page renders black; authenticate
+  // with the emulator fingerprint instead (emu finger touch).
+  const handleFingerprintAuth = async () => {
+    mark('play_finger', 'loading');
     try {
-      const result = await invoke<string>('play_enter_fallback_pin', { id: device_id });
+      const result = await invoke<string>('play_fingerprint_auth', { id: device_id });
       setPlayResult(result);
-      mark('play_pin', 'done');
+      mark('play_finger', 'done');
     } catch (e: any) {
-      setPlayResult(`自动输入 PIN 未执行：${e?.message ?? String(e)}`);
-      mark('play_pin', 'error');
-    }
-  };
-
-  // beta.165: password activity itself renders black even in
-  // the emulator window; remove the lockscreen credential so
-  // Play verification skips the password entirely.
-  const handleClearLockCredential = async () => {
-    mark('play_clear_lock', 'loading');
-    try {
-      const result = await invoke<string>('play_clear_lock_credential', { id: device_id });
-      setPlayResult(result);
-      mark('play_clear_lock', 'done');
-    } catch (e: any) {
-      setPlayResult(`解除锁屏密码未成功：${e?.message ?? String(e)}`);
-      mark('play_clear_lock', 'error');
+      setPlayResult(`指纹验证未成功：${e?.message ?? String(e)}`);
+      mark('play_finger', 'error');
     }
   };
 
   const handleWindowedRestart = async () => {
     mark('windowed', 'loading');
-    setPlayResult('正在用模拟器窗口重启手机…开机后在模拟器自身窗口里打开 Play，密码确认页（PIN 键盘）在该窗口可见（投屏里仍是黑的，这是 Android 安全窗口规则）。');
+    setPlayResult('正在用模拟器窗口重启手机…开机后在模拟器自身窗口里打开 Play，在该窗口里输入谷歌账号密码（Use password 要的不是锁屏 PIN）。');
     try {
       await invoke('restart_device', { id: device_id, headless: false });
-      setPlayResult('已用模拟器窗口重启。等手机开机后，在模拟器自身窗口里打开 Play → Verify your purchases → Use password，输入锁屏 PIN（无自设密码时为 1234）。完成后可停机再按平常方式启动回到投屏。');
+      setPlayResult('已用模拟器窗口重启。等手机开机后，在模拟器自身窗口里打开 Play → Verify your purchases → Use password，输入谷歌账号密码。完成后可停机再按平常方式启动回到投屏。');
       mark('windowed', 'done');
     } catch (e: any) {
       setPlayResult(`模拟器窗口重启失败：${e?.message ?? String(e)}`);
@@ -305,26 +289,15 @@ export default function QuickActions({
           {states['play_diag'] === 'loading' ? '修复诊断中…' : 'Play 登录黑屏修复/诊断'}
         </button>
 
-        {/* Blind PIN entry on the FLAG_SECURE prompt (beta.160) */}
+        {/* Fingerprint auth via emu finger touch (beta.165) */}
         <button
-          className={btnClass('play_pin')}
-          onClick={handlePlayEnterPin}
-          disabled={states['play_pin'] === 'loading'}
-          title="Play 点 Use password 后投屏黑屏时点这里：密码确认页是 Android 安全窗口（FLAG_SECURE），投屏只能显示黑色但输入能到达。本按钮先校验 PIN 1234 是当前锁屏密码，校验通过就直接自动输入 1234 并回车（beta.164 起点击即确认，不再按焦点拦截）；不会猜错锁定。"
+          className={btnClass('play_finger')}
+          onClick={handleFingerprintAuth}
+          disabled={states['play_finger'] === 'loading'}
+          title="Play 验证走指纹：Use password 要的是谷歌账号密码（不是锁屏 PIN）且密码页黑屏。未录入指纹时点这里打开录入设置（确认锁屏 PIN 1234 后反复点本按钮注入触摸完成录入）；已录入时在 Play 选 Use biometrics、出现指纹提示时点这里完成验证。"
         >
-          <span className="qa-btn-icon">⌨️</span>
-          {states['play_pin'] === 'loading' ? '输入 PIN 中…' : '黑屏自动输入 PIN'}
-        </button>
-
-        {/* Clear lockscreen credential so Play skips password (beta.165) */}
-        <button
-          className={btnClass('play_clear_lock')}
-          onClick={handleClearLockCredential}
-          disabled={states['play_clear_lock'] === 'loading'}
-          title="Play 验证密码页黑屏（投屏和模拟器窗口都黑）时点这里：解除这台手机的锁屏密码并关闭锁屏，Play 验证就不用输密码、直接跳过。解除后手机没有锁屏密码，之后可在设置里重新设置；解除后不要再点诊断按钮（会重新设置 PIN 1234）。"
-        >
-          <span className="qa-btn-icon">🔓</span>
-          {states['play_clear_lock'] === 'loading' ? '解除锁屏密码中…' : '解除锁屏密码让Play跳过验证'}
+          <span className="qa-btn-icon">👆</span>
+          {states['play_finger'] === 'loading' ? '指纹验证中…' : '指纹验证'}
         </button>
 
         {/* Restart with emulator window (beta.160) */}
