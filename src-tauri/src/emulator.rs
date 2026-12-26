@@ -191,6 +191,23 @@ pub fn emulator_args(
     // IMEI Unknown).
     args.push("-feature".into());
     args.push("ModemSimulator".into());
+    // beta.166: disable guest Vulkan at launch (official
+    // `-feature -Vulkan`). Evidence: Play credential page and
+    // fingerprint-enrollment Settings render black on host GPU
+    // even with debug.hwui.renderer=skiagl (that prop only
+    // reaches processes started after it is set; Settings/
+    // SystemUI may already run skiavk), and software rendering
+    // (swiftshader) was already tried 2026-12-25 and was also
+    // black in mirroring, so defaulting to swiftshader would
+    // only slow the phone without fixing secure pages.
+    // Vulkan-off keeps host GL acceleration (gfxstream GL);
+    // HWUI/WebView fall back to GL from process start.
+    // Tradeoff: apps that require Vulkan fall back or may not
+    // run; ordinary apps/Play/Chrome use GL. Takes effect on
+    // next stop/start, no data wipe. Repeated -feature (not a
+    // comma list) so ModemSimulator above stays explicit.
+    args.push("-feature".into());
+    args.push("-Vulkan".into());
     // Enable KVM hardware acceleration on Linux
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/dev/kvm").exists() {
@@ -980,6 +997,9 @@ mod tests {
         assert!(joined.contains("-memory 4096"), "{}", joined);
         assert!(joined.contains("-cores 4"), "{}", joined);
         assert!(joined.contains("-no-snapshot-load"), "quickboot stays off: {}", joined);
+        // beta.166: Vulkan off, modem simulator still on.
+        assert!(joined.contains("-feature ModemSimulator"), "{}", joined);
+        assert!(joined.contains("-feature -Vulkan"), "{}", joined);
         // Redacted form never carries credentials.
         let redacted = redacted_args(&args).join(" ");
         assert!(redacted.contains("-http-proxy http://***@10.0.2.2:8080"), "{}", redacted);

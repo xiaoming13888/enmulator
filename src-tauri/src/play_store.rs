@@ -735,6 +735,14 @@ pub fn sign_in_fix_commands() -> Vec<String> {
         "pm disable com.google.android.googlequicksearchbox".into(),
         // Restart the store so renderer/WebView changes apply.
         "am force-stop com.android.vending".into(),
+        // beta.166: same for Settings — fingerprint enrollment
+        // lives there, and debug.hwui.renderer is read once at
+        // process start, so a Settings process started before
+        // skiagl was set keeps rendering with Vulkan (black
+        // secure pages). Force-stop makes the next Settings
+        // start pick up skiagl; guest Vulkan is also disabled
+        // at emulator launch (-feature -Vulkan).
+        "am force-stop com.android.settings".into(),
     ]
 }
 
@@ -840,10 +848,15 @@ pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
 /// GPU hint for diagnostics: host acceleration is the remaining
 /// suspect if the prompt still renders black.
 pub fn gpu_hint(gpu_mode: &str) -> String {
+    // beta.166: software rendering was already tried on the
+    // real device (2026-12-25) and secure pages were still
+    // black in mirroring (FLAG_SECURE), so it is no longer
+    // suggested as the fix. Guest Vulkan is now disabled at
+    // launch (-feature -Vulkan, stop+start to take effect)
+    // while host GL acceleration stays on.
     match gpu_mode {
-        "software" => "GPU 模式：软件渲染（swiftshader）——已是最稳的渲染路径，若仍黑屏请发诊断日志。".into(),
-        "auto" => "GPU 模式：自动。若「Use password」仍黑屏，可在性能卡把 GPU 改为「软件渲染」后重启手机再试。".into(),
-        _ => "GPU 模式：主机加速。若「Use password」仍黑屏，可在性能卡把 GPU 改为「软件渲染」（慢但最稳）后重启手机再试。".into(),
+        "software" => "GPU 模式：软件渲染（swiftshader，较慢）。beta.166 起启动已禁用客机 Vulkan（-feature -Vulkan），可把 GPU 改回「主机加速」后停止再启动，速度更快且安全页走 GL 渲染；投屏里安全页仍黑是 FLAG_SECURE 规则，指纹录入已改为自动完成、无需看见页面。".into(),
+        _ => "GPU 模式：主机加速（GL），beta.166 起启动禁用客机 Vulkan（-feature -Vulkan，停止再启动后生效），安全页不再走 Vulkan 黑屏路径。投屏里安全页仍可能黑（FLAG_SECURE 规则），指纹录入已改为自动完成、无需看见页面。".into(),
     }
 }
 
@@ -1160,14 +1173,17 @@ pub fn classify_pin_verify(ok: bool, output: &str) -> bool {
 
 /// User guidance for the secure-window black mirror (beta.160).
 pub fn secure_window_guidance() -> String {
-    // beta.165 correction: Play "Use password" asks for the
-    // GOOGLE ACCOUNT password, not the lockscreen PIN — the
-    // beta.160-164 auto-PIN premise was wrong and that button
-    // is removed. The password activity also renders black in
-    // the emulator window itself (user 2026-12-26), so the
-    // working routes are biometrics (emulator fingerprint) or
-    // entering the Google password in the emulator window.
-    "黑屏说明（beta.165 更正）：Play「Use password」要输入的是谷歌账号密码，不是锁屏 PIN，旧版自动输入 PIN 的前提错了、按钮已移除；且密码页在模拟器窗口里也黑。推荐走指纹：先点「指纹验证」按提示录入模拟器指纹，再回 Play 选「Use biometrics」，出现指纹提示时点「指纹验证」完成。或点「用模拟器窗口打开」，在模拟器窗口里输入谷歌账号密码。".to_string()
+    // beta.166: fingerprint enrollment Settings is itself a
+    // secure window (status bar visible, content black in
+    // mirroring — user screenshot 2026-12-26), and software
+    // rendering was already black too, so neither mirroring
+    // nor swiftshader can show it. Enrollment is now driven
+    // automatically via uiautomator (not blocked by
+    // FLAG_SECURE) + emu finger touches; the user does not
+    // need to see the page. Guest Vulkan is disabled at
+    // launch so secure pages render via GL in the emulator
+    // window as well.
+    "黑屏说明（beta.166）：Play「Use password」要输入的是谷歌账号密码，不是锁屏 PIN，旧版自动输入 PIN 的前提错了、按钮已移除。指纹录入页本身是 Android 安全窗口，投屏里只显示状态栏+黑屏是系统规则（软件渲染也一样黑，已实测），不是手机卡死。beta.166 起点「指纹验证」会自动完成录入（自动确认 PIN 1234、点同意、注入指纹触摸），全程不用看见录入页；录入完成后回 Play 选「Use biometrics」，出现指纹提示时再点「指纹验证」完成。启动时已禁用客机 Vulkan（停止再启动后生效），模拟器窗口里安全页走 GL 渲染。".to_string()
 }
 
 /// beta.165 fingerprint route. Emulator fingerprint sensor:
@@ -1213,6 +1229,220 @@ pub fn fingerprint_enroll_intents() -> Vec<String> {
         "am start -a android.settings.BIOMETRIC_ENROLL".into(),
         "am start -a android.settings.SECURITY_SETTINGS".into(),
     ]
+}
+
+// ── beta.166 automatic fingerprint enrollment ──
+//
+// The enrollment wizard (confirm PIN -> consent -> touch
+// sensor) is a FLAG_SECURE window: mirroring shows only the
+// status bar on black (user screenshot 2026-12-26), and
+// software rendering was already black too (2026-12-25), so
+// asking the user to walk the wizard by eye cannot work.
+// `uiautomator dump` is NOT blocked by FLAG_SECURE, so the
+// wizard is driven blind: dump the hierarchy, tap the
+// labelled buttons, enter the verified fallback PIN, and
+// inject `emu finger touch` pairs on the touch-sensor page.
+// Pure parsing/decision helpers below; main.rs orchestrates.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiNode {
+    pub text: String,
+    pub desc: String,
+    pub resource_id: String,
+    pub clickable: bool,
+    /// Center of bounds="[x1,y1][x2,y2]"; (0,0) when absent.
+    pub center: (i32, i32),
+}
+
+fn xml_attr(node: &str, name: &str) -> String {
+    let key = format!("{}=\"", name);
+    match node.find(&key) {
+        Some(i) => {
+            let rest = &node[i + key.len()..];
+            match rest.find('"') {
+                Some(j) => rest[..j]
+                    .replace("&quot;", "\"")
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">"),
+                None => String::new(),
+            }
+        }
+        None => String::new(),
+    }
+}
+
+fn parse_bounds_center(bounds: &str) -> (i32, i32) {
+    let nums: Vec<i32> = bounds
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<i32>().ok())
+        .collect();
+    if nums.len() >= 4 {
+        ((nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Parse `uiautomator dump` XML into nodes (no XML dependency;
+/// attribute order in the dump is stable enough for this).
+pub fn parse_uiautomator_nodes(xml: &str) -> Vec<UiNode> {
+    let mut out = Vec::new();
+    for chunk in xml.split("<node ").skip(1) {
+        let node = match chunk.find('>') {
+            Some(i) => &chunk[..i],
+            None => chunk,
+        };
+        out.push(UiNode {
+            text: xml_attr(node, "text"),
+            desc: xml_attr(node, "content-desc"),
+            resource_id: xml_attr(node, "resource-id"),
+            clickable: xml_attr(node, "clickable") == "true",
+            center: parse_bounds_center(&xml_attr(node, "bounds")),
+        });
+    }
+    out
+}
+
+/// One-line summary of visible labels, for honest failure
+/// messages (the user cannot see the secure page, but its
+/// labels tell us exactly where automation stopped).
+pub fn screen_text_summary(nodes: &[UiNode]) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    for n in nodes {
+        for label in [&n.text, &n.desc] {
+            let t = label.trim();
+            if !t.is_empty() && !labels.iter().any(|l| l == t) {
+                labels.push(t.to_string());
+            }
+        }
+    }
+    let joined = labels.join(" / ");
+    if joined.chars().count() > 300 {
+        format!("{}…", joined.chars().take(300).collect::<String>())
+    } else {
+        joined
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnrollAction {
+    /// Tap a labelled button at (x, y).
+    Tap(i32, i32, String),
+    /// Credential-confirm page: enter the verified PIN.
+    EnterPin,
+    /// Touch-sensor page: inject emu finger touch pairs.
+    FingerTouch,
+    /// Enrollment finished page.
+    Done,
+    /// Nothing actionable yet; wait and dump again.
+    Wait,
+}
+
+fn find_label<'a>(nodes: &'a [UiNode], labels: &[&str]) -> Option<&'a UiNode> {
+    // Prefer clickable exact-label matches, then any exact,
+    // then clickable contains. Titles must not be tapped.
+    for want_clickable in [true, false] {
+        for n in nodes {
+            if want_clickable && !n.clickable {
+                continue;
+            }
+            if n.center == (0, 0) {
+                continue;
+            }
+            for label in [&n.text, &n.desc] {
+                let t = label.trim().to_lowercase();
+                if labels.iter().any(|l| t == *l) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    for n in nodes {
+        if !n.clickable || n.center == (0, 0) {
+            continue;
+        }
+        for label in [&n.text, &n.desc] {
+            let t = label.trim().to_lowercase();
+            if labels.iter().any(|l| t.contains(l)) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Decide the next enrollment step from one hierarchy dump.
+/// `pin_attempts` caps PIN re-entry; `more_tapped` walks the
+/// consent screen (More -> I agree) exactly once.
+pub fn decide_enroll_action(
+    nodes: &[UiNode],
+    pin_attempts: u32,
+    more_tapped: bool,
+) -> EnrollAction {
+    let all = screen_text_summary(nodes).to_lowercase();
+    let ids = nodes
+        .iter()
+        .map(|n| n.resource_id.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if all.contains("fingerprint added")
+        || all.contains("指纹已添加")
+        || all.contains("enrollment complete")
+        || all.contains("录入完成")
+    {
+        return EnrollAction::Done;
+    }
+    if all.contains("touch the sensor")
+        || all.contains("place your finger")
+        || all.contains("lift your finger")
+        || all.contains("触摸传感器")
+        || all.contains("将手指")
+        || all.contains("手指放在")
+        || all.contains("放在传感器")
+    {
+        return EnrollAction::FingerTouch;
+    }
+    let pin_page = all.contains("enter your pin")
+        || all.contains("enter pin")
+        || all.contains("confirm your pin")
+        || all.contains("输入 pin")
+        || all.contains("输入您的 pin")
+        || all.contains("enter your password")
+        || all.contains("输入密码")
+        || ids.contains("pin_entry")
+        || ids.contains("password_entry");
+    if pin_page {
+        if pin_attempts < 2 {
+            return EnrollAction::EnterPin;
+        }
+        return EnrollAction::Wait;
+    }
+    if let Some(n) = find_label(nodes, &["i agree", "agree", "我同意", "同意"]) {
+        return EnrollAction::Tap(n.center.0, n.center.1, "同意".into());
+    }
+    if !more_tapped {
+        if let Some(n) = find_label(nodes, &["more", "更多"]) {
+            return EnrollAction::Tap(n.center.0, n.center.1, "更多".into());
+        }
+    }
+    if let Some(n) = find_label(
+        nodes,
+        &["next", "start", "continue", "get started", "下一步", "继续", "开始"],
+    ) {
+        return EnrollAction::Tap(n.center.0, n.center.1, "下一步".into());
+    }
+    if let Some(n) = find_label(nodes, &["done", "完成", "ok", "确定"]) {
+        return EnrollAction::Tap(n.center.0, n.center.1, "完成".into());
+    }
+    EnrollAction::Wait
+}
+
+/// Tap target for a keypad digit / enter key on the PIN page,
+/// when the dump exposes them; caller falls back to keyevents.
+pub fn keypad_tap(nodes: &[UiNode], label: &str) -> Option<(i32, i32)> {
+    find_label(nodes, &[label]).map(|n| n.center)
 }
 
 /// Guest commands captured by the diagnostics button.
@@ -1530,7 +1760,7 @@ mod tests {
         let log = "I noise line\nE AndroidRuntime: FATAL EXCEPTION\nI Keyguard: showing\nI other\n";
         let f = filter_sign_in_logcat(log, 10);
         assert!(f.contains("FATAL") && f.contains("Keyguard") && !f.contains("noise"));
-        assert!(gpu_hint("host").contains("软件渲染"));
+        assert!(gpu_hint("host").contains("-Vulkan"));
         assert!(gpu_hint("software").contains("软件渲染"));
         assert!(diagnostics_commands().iter().any(|c| c.contains("webviewupdate")));
         assert!(diagnostics_commands().iter().any(|c| c.contains("mCurrentFocus")));
@@ -1693,5 +1923,37 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         let g = secure_window_guidance();
         assert!(g.contains("谷歌账号密码") && g.contains("指纹验证"));
         assert!(g.contains("前提错了"), "auto-PIN premise corrected");
+    }
+    #[test]
+    fn auto_enroll_decisions_from_uiautomator() {
+        // beta.166: enrollment wizard is FLAG_SECURE (black in
+        // mirroring) but uiautomator dump still returns labels.
+        let pin = parse_uiautomator_nodes(
+            "<hierarchy><node text=\"Enter your PIN\" resource-id=\"com.android.settings:id/pin_entry\" clickable=\"false\" bounds=\"[0,100][1080,200]\" /><node text=\"1\" clickable=\"true\" bounds=\"[0,1000][360,1200]\" /><node text=\"2\" clickable=\"true\" bounds=\"[360,1000][720,1200]\" /></hierarchy>",
+        );
+        assert_eq!(decide_enroll_action(&pin, 0, false), EnrollAction::EnterPin);
+        assert_eq!(decide_enroll_action(&pin, 2, false), EnrollAction::Wait);
+        assert_eq!(keypad_tap(&pin, "1"), Some((180, 1100)));
+        let consent = parse_uiautomator_nodes(
+            "<hierarchy><node text=\"More\" clickable=\"true\" bounds=\"[800,2200][1080,2400]\" /></hierarchy>",
+        );
+        assert!(matches!(decide_enroll_action(&consent, 1, false), EnrollAction::Tap(940, 2300, _)));
+        assert_eq!(decide_enroll_action(&consent, 1, true), EnrollAction::Wait);
+        let agree = parse_uiautomator_nodes(
+            "<hierarchy><node text=\"I agree\" clickable=\"true\" bounds=\"[800,2200][1080,2400]\" /></hierarchy>",
+        );
+        assert!(matches!(decide_enroll_action(&agree, 1, true), EnrollAction::Tap(..)));
+        let touch = parse_uiautomator_nodes(
+            "<hierarchy><node text=\"Touch the sensor\" clickable=\"false\" bounds=\"[0,100][1080,200]\" /></hierarchy>",
+        );
+        assert_eq!(decide_enroll_action(&touch, 1, true), EnrollAction::FingerTouch);
+        let done = parse_uiautomator_nodes(
+            "<hierarchy><node text=\"Fingerprint added\" clickable=\"false\" bounds=\"[0,100][1080,200]\" /></hierarchy>",
+        );
+        assert_eq!(decide_enroll_action(&done, 1, true), EnrollAction::Done);
+        assert!(screen_text_summary(&done).contains("Fingerprint added"));
+        assert_eq!(decide_enroll_action(&[], 0, false), EnrollAction::Wait);
+        // Sign-in fix restarts Settings so skiagl applies there.
+        assert!(sign_in_fix_commands().iter().any(|c| c == "am force-stop com.android.settings"));
     }
 }

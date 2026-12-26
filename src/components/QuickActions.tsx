@@ -128,11 +128,14 @@ export default function QuickActions({
     }
   };
 
-  // beta.165: Use password = Google Account password (not
-  // lockscreen PIN) and that page renders black; authenticate
-  // with the emulator fingerprint instead (emu finger touch).
+  // beta.165/166: Use password = Google Account password
+  // (not lockscreen PIN) and that page renders black;
+  // authenticate with the emulator fingerprint instead.
+  // Enrollment is a FLAG_SECURE page (black in mirroring),
+  // so beta.166 drives it automatically via uiautomator.
   const handleFingerprintAuth = async () => {
     mark('play_finger', 'loading');
+    setPlayResult('指纹处理中：未录入会自动录入（录入页投屏黑屏是安全窗口规则，全程自动、约需半分钟，请勿关手机）；已录入会注入指纹触摸完成验证…');
     try {
       const result = await invoke<string>('play_fingerprint_auth', { id: device_id });
       setPlayResult(result);
@@ -294,7 +297,7 @@ export default function QuickActions({
           className={btnClass('play_finger')}
           onClick={handleFingerprintAuth}
           disabled={states['play_finger'] === 'loading'}
-          title="Play 验证走指纹：Use password 要的是谷歌账号密码（不是锁屏 PIN）且密码页黑屏。未录入指纹时点这里打开录入设置（确认锁屏 PIN 1234 后反复点本按钮注入触摸完成录入）；已录入时在 Play 选 Use biometrics、出现指纹提示时点这里完成验证。"
+          title="Play 验证走指纹：Use password 要的是谷歌账号密码（不是锁屏 PIN）且密码页黑屏。未录入指纹时点这里自动录入（录入页是安全窗口、投屏黑屏属正常，全程自动确认 PIN 1234 并注入触摸，无需看见页面）；已录入时在 Play 选 Use biometrics、出现指纹提示时点这里完成验证。"
         >
           <span className="qa-btn-icon">👆</span>
           {states['play_finger'] === 'loading' ? '指纹验证中…' : '指纹验证'}
