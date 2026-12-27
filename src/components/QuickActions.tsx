@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -33,6 +33,22 @@ export default function QuickActions({
   const [magiskResult, setMagiskResult] = useState<string | null>(null);
   const [playResult, setPlayResult] = useState<string | null>(null);
 
+  // beta.167: result modals are always closable (Esc / overlay /
+  // × / button), including while the operation is still running
+  // or after a failure. Closing never cancels the operation;
+  // the result modal reopens when it finishes.
+  useEffect(() => {
+    if (!magiskResult && !playResult) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMagiskResult(null);
+        setPlayResult(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [magiskResult, playResult]);
+
   const mark = (key: string, s: ActionState, msg = '') => {
     setStates((prev) => ({ ...prev, [key]: s }));
     setStateMsg((prev) => ({ ...prev, [key]: msg }));
@@ -66,7 +82,7 @@ export default function QuickActions({
 
   const handleResumeMagisk = async () => {
     mark('magisk_resume', 'loading');
-    setMagiskResult('正在继续验证 Magisk Root：冷启动（带补丁 ramdisk）→ 四探针验证 → 开启 Zygisk，不重新打补丁，可能需要几分钟…');
+    setMagiskResult('正在继续验证 Magisk Root：冷启动（带补丁 ramdisk）→ 四探针验证 → 开启 Zygisk，不重新打补丁，可能需要几分钟。此窗口可以关闭，不会中断操作，完成后会再次弹出结果。');
     try {
       const result = await invoke<string>('resume_magisk_verification', { id: device_id });
       setMagiskResult(result);
@@ -79,7 +95,7 @@ export default function QuickActions({
 
   const handleMagiskRoot = async () => {
     mark('magisk', 'loading');
-    setMagiskResult('正在执行 Magisk Root：手机运行中打补丁 → 自动冷启动 → 验证 Magisk/Zygisk，可能需要几分钟，请勿关闭 LaiyuPhone 或停止手机…');
+    setMagiskResult('正在执行 Magisk Root：手机运行中打补丁 → 自动冷启动 → 验证 Magisk/Zygisk，可能需要几分钟，请勿关闭 LaiyuPhone 或停止手机。此窗口可以关闭（Esc/✕/点空白处），不会中断操作，完成后会再次弹出结果。');
     try {
       const result = await invoke<string>('root_with_magisk', { id: device_id });
       setMagiskResult(result);
@@ -391,13 +407,14 @@ export default function QuickActions({
       {/* Magisk result modal */}
       {magiskResult && (
         <div className="modal-overlay" onClick={() => setMagiskResult(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480 }}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480, maxHeight: '85vh', overflowY: 'auto', position: 'relative' }}>
+            <button aria-label="关闭" title="关闭（不会中断正在进行的操作，完成后会再次弹出结果）" onClick={() => setMagiskResult(null)} style={{ position: 'absolute', top: 12, right: 12, background: 'none', border: 'none', fontSize: '1.1rem', cursor: 'pointer', color: 'var(--text-secondary)' }}>✕</button>
             <h2>Magisk Root</h2>
             <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 16 }}>
               {magiskResult}
             </pre>
-            <div className="modal-actions">
-              <button className="btn-primary" onClick={() => setMagiskResult(null)}>OK</button>
+            <div className="modal-actions" style={{ position: 'sticky', bottom: -32, background: 'var(--bg-card)', padding: '12px 0 4px' }}>
+              <button className="btn-primary" onClick={() => setMagiskResult(null)}>关闭</button>
             </div>
           </div>
         </div>
@@ -406,13 +423,14 @@ export default function QuickActions({
       {/* Play Store result modal */}
       {playResult && (
         <div className="modal-overlay" onClick={() => setPlayResult(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480, maxHeight: '85vh', overflowY: 'auto' }}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480, maxHeight: '85vh', overflowY: 'auto', position: 'relative' }}>
+            <button aria-label="关闭" title="关闭（不会中断正在进行的操作，完成后会再次弹出结果）" onClick={() => setPlayResult(null)} style={{ position: 'absolute', top: 12, right: 12, background: 'none', border: 'none', fontSize: '1.1rem', cursor: 'pointer', color: 'var(--text-secondary)' }}>✕</button>
             <h2>Play 商店</h2>
             <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 16 }}>
               {playResult}
             </pre>
-            <div className="modal-actions">
-              <button className="btn-primary" onClick={() => setPlayResult(null)}>OK</button>
+            <div className="modal-actions" style={{ position: 'sticky', bottom: -32, background: 'var(--bg-card)', padding: '12px 0 4px' }}>
+              <button className="btn-primary" onClick={() => setPlayResult(null)}>关闭</button>
             </div>
           </div>
         </div>

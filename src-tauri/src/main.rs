@@ -474,6 +474,11 @@ fn start_device_inner(
 
     let ramdisk = patched_ramdisk_for(&store, &dev);
     let device_dir = store.devices_dir.join(&dev.id);
+    // beta.167: sync config.ini perf (hw.gpu.mode/ramSize/cores)
+    // with the launch args on every start, API 34 and 35 alike,
+    // so a stale AVD config (gpu auto / low RAM from creation)
+    // cannot make one phone laggier than another. Best-effort.
+    let _ = avd_manager::write_perf_config(&device_dir, &dev.perf);
     let proxy_cfg_saved = proxy_store.get(&id);
     let launch_proxy =
         set_proxy::launch_proxy_url(&id, proxy_cfg_saved.as_ref(), Some(&device_dir));
@@ -2569,13 +2574,19 @@ fn finish_root_after_verified(
 /// Every step is logged to `<device dir>/magisk-root.log`; any
 /// failure is a Chinese error with the log tail.
 #[tauri::command]
-fn root_with_magisk(
-    config: tauri::State<Arc<Mutex<Config>>>,
-    store: tauri::State<Arc<DeviceStore>>,
-    emu_store: tauri::State<Arc<EmulatorStore>>,
-    proxy_store: tauri::State<Arc<ProxyStore>>,
+async fn root_with_magisk(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    emu_store: tauri::State<'_, Arc<EmulatorStore>>,
+    proxy_store: tauri::State<'_, Arc<ProxyStore>>,
     id: String,
 ) -> Result<String, String> {
+    // beta.167: run off the main thread like Play install. As a
+    // synchronous command this minutes-long flow froze the whole
+    // window — the Magisk modal could not be closed and the UI
+    // looked hung (user api34 report). Closing the modal now
+    // never blocks or cancels the operation; the result modal
+    // reopens when the flow finishes or fails.
     let (sdk_path, headless) = {
         let cfg = config.lock().unwrap();
         (
@@ -2583,7 +2594,47 @@ fn root_with_magisk(
             cfg.default_headless,
         )
     };
-    root_with_magisk_inner(sdk_path, headless, &store, &emu_store, &proxy_store, id)
+    let store = store.inner().clone();
+    let emu_store = emu_store.inner().clone();
+    let proxy_store = proxy_store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        root_with_magisk_inner(sdk_path, headless, &store, &emu_store, &proxy_store, id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!(
+            "Magisk Root 时内部错误（已拦截，未崩溃）：{}。请重试，仍失败请把这条发给开发者。",
+            e
+        )),
+    }
+}
+
+/// beta.167: after Root verifies, apply the attached profile's
+/// Model identity immediately (resetprop + identity module +
+/// readback, beta.151 path) so About phone shows e.g. SM-A556B
+/// instead of sdk_gphone64_x86_64 without a separate manual
+/// 应用身份 step. Best-effort note, never fails the Root result.
+fn apply_profile_model_note(
+    sdk_path: &PathBuf,
+    store: &DeviceStore,
+    id: &str,
+) -> Option<String> {
+    let dev = store.get(id)?;
+    if dev.port == 0 {
+        return None;
+    }
+    let profile = dev.fingerprint_profile.as_ref().and_then(|name| {
+        fingerprint::list_profiles(&paths::profiles_dir())
+            .into_iter()
+            .find(|p| &p.name == name)
+    })?;
+    let serial = format!("emulator-{}", dev.port);
+    Some(format!(
+        "Model 身份（{}）{}",
+        profile.model,
+        fingerprint::apply_model_identity(sdk_path, &serial, &profile)
+    ))
 }
 
 /// Full patch flow, callable from resume for the one automatic
@@ -3177,6 +3228,12 @@ fn root_with_magisk_inner(
         }
     }
 
+    // beta.167: Model identity right after Root verifies
+    // (SM-A556B etc. instead of sdk_gphone64_x86_64).
+    if let Some(note) = apply_profile_model_note(&sdk_path, store, &id) {
+        magisk_root::log_line(&log_path, &format!("[step] {}", note));
+        notes.push(note);
+    }
     // Only now — verification passed — may the UI claim Root.
     store.set_magisk_state(&id, device::MAGISK_STATE_VERIFIED, None);
     let _ = std::fs::remove_dir_all(&host_tmp);
@@ -3212,11 +3269,37 @@ fn root_with_magisk_inner(
 ///   (fresh patch + cold start + verify). Never instructs
 ///   additional setup without daemon evidence.
 #[tauri::command]
-fn resume_magisk_verification(
-    config: tauri::State<Arc<Mutex<Config>>>,
-    store: tauri::State<Arc<DeviceStore>>,
-    emu_store: tauri::State<Arc<EmulatorStore>>,
-    proxy_store: tauri::State<Arc<ProxyStore>>,
+async fn resume_magisk_verification(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    emu_store: tauri::State<'_, Arc<EmulatorStore>>,
+    proxy_store: tauri::State<'_, Arc<ProxyStore>>,
+    id: String,
+) -> Result<String, String> {
+    // beta.167: off the main thread (see root_with_magisk) so
+    // the modal stays closable and the UI never freezes.
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    let emu_store = emu_store.inner().clone();
+    let proxy_store = proxy_store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        resume_magisk_verification_inner(&config, &store, &emu_store, &proxy_store, id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!(
+            "继续验证 Magisk Root 时内部错误（已拦截，未崩溃）：{}。请重试，仍失败请把这条发给开发者。",
+            e
+        )),
+    }
+}
+
+fn resume_magisk_verification_inner(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    emu_store: &Arc<EmulatorStore>,
+    proxy_store: &Arc<ProxyStore>,
     id: String,
 ) -> Result<String, String> {
     let dev = store.get(&id).ok_or("未找到这台手机")?;
@@ -3360,6 +3443,12 @@ fn resume_magisk_verification(
             return Err(fail(format!("{}\n\n{}", summary, e)));
         }
     };
+    // beta.167: Model identity right after verification.
+    let mut notes = notes;
+    if let Some(note) = apply_profile_model_note(&sdk_path, store, &id) {
+        magisk_root::log_line(&log_path, &format!("[step] {}", note));
+        notes.push(note);
+    }
     store.set_magisk_state(&id, device::MAGISK_STATE_VERIFIED, None);
     let _ = std::fs::remove_dir_all(&host_tmp);
     magisk_root::log_line(&log_path, "[成功] 继续验证通过，Magisk Root 已确认");
