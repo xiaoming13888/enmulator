@@ -4083,25 +4083,14 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     )
     .map(|v| v.trim() == "1")
     .unwrap_or(false);
-    // beta.168: Gmail installed -> Google app stays enabled
-    // (beta.159 disabling it is a Gmail flash-exit suspect).
-    let gmail_installed = adb_bridge::shell(
-        sdk_path,
-        serial,
-        &format!("pm path {}", play_store::GMAIL_PACKAGE),
-    )
-    .map(|v| v.contains("package:"))
-    .unwrap_or(false);
+    // beta.169: Google app always disabled (beta.168 Gmail-
+    // aware re-enable regressed: repeated "Google keeps
+    // stopping", Gmail still crashed). Marker-aware lock
+    // commands re-assert lockscreen disabled when cleared.
     let mut webview_selected = false;
-    let mut fix_commands = play_store::sign_in_fix_commands();
-    fix_commands.extend(play_store::velvet_fix_commands(gmail_installed));
+    let mut fix_commands = play_store::sign_in_fix_commands(pin_cleared);
+    fix_commands.extend(play_store::velvet_fix_commands());
     for cmd in fix_commands {
-        if pin_cleared
-            && (cmd.contains("lockscreen.disabled 0")
-                || cmd.contains("locksettings set-disabled false"))
-        {
-            continue;
-        }
         let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
             .unwrap_or((false, String::new()));
         eprintln!(
@@ -4123,11 +4112,28 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
         webview_selected = true;
     }
     let pin = if pin_cleared {
+        // beta.169: if a fallback PIN 1234 was restored by any
+        // path (e.g. fingerprint enroll in older builds) while
+        // the cleared marker is on, clear it again (verified
+        // only, never guess) so Play verification stays gone.
+        let (ok, out) = adb_bridge::shell_full(
+            sdk_path, serial, &play_store::pin_verify_command(),
+        ).unwrap_or((false, String::new()));
+        if play_store::classify_pin_verify(ok, &out) {
+            eprintln!("[Play登录修复] marker=1 但 PIN 1234 已恢复，清除之");
+            let _ = adb_bridge::shell_full(
+                sdk_path, serial,
+                &format!("locksettings clear --old {}", play_store::FALLBACK_LOCK_PIN),
+            );
+            for cmd in play_store::lock_cleared_guard_commands() {
+                let _ = adb_bridge::shell_full(sdk_path, serial, &cmd);
+            }
+        }
         play_store::PinOutcome::ClearedByUser
     } else {
         ensure_fallback_pin(sdk_path, serial)
     };
-    let summary = play_store::sign_in_fix_summary(&pin, webview_selected, gmail_installed);
+    let summary = play_store::sign_in_fix_summary(&pin, webview_selected);
     eprintln!("[Play登录修复] {}", summary);
     summary
 }
@@ -4340,12 +4346,13 @@ fn play_sign_in_diagnostics_blocking(
     ))
 }
 
-/// beta.168 Gmail flash-exit repair + diagnostics: capture
-/// Gmail/GMS/WebView/Google-app state, apply the repair
-/// (enable + select WebView, re-enable Google app, cache-only
-/// clears — account data untouched), relaunch Gmail and
-/// verify it resumed; second stage clears Play-services
-/// caches and retries. Full evidence to gmail-diagnostics.log.
+/// beta.169 Gmail flash-exit repair + diagnostics: capture
+/// state, disable crashing Google app, enable+select WebView/
+/// Trichrome/GMS, grant permissions, Gmail cache-only clear
+/// (never Play/GMS cache/data — beta.168 stage2 re-triggered
+/// Play purchase verification), lock-cleared guard, relaunch
+/// Gmail, verify resumed, classify FATAL crash one-liner.
+/// Full evidence to gmail-diagnostics.log.
 #[tauri::command]
 async fn gmail_repair_diagnostics(
     config: tauri::State<'_, Arc<Mutex<Config>>>,
@@ -4409,7 +4416,7 @@ fn gmail_repair_diagnostics_blocking(
     if !installed {
         let _ = std::fs::write(&log_path, &report);
         return Ok(play_store::gmail_summary(
-            false, None, None, &play_store::GmailLaunch::NotRunning, false, "",
+            false, None, None, &play_store::GmailLaunch::NotRunning, false, "", "",
             &log_path.display().to_string(),
         ));
     }
@@ -4437,13 +4444,33 @@ fn gmail_repair_diagnostics_blocking(
         ));
         play_store::gmail_launch_verdict(&top, &pid)
     };
+    // beta.169 lock guard: if user cleared lock PIN, re-assert
+    // it and clear a restored verified fallback PIN; Gmail
+    // repair must never restore credential / Play verification.
+    let pin_cleared = sh(&format!(
+        "settings get global {}", play_store::LOCK_PIN_CLEARED_MARKER
+    )).trim() == "1";
+    report.push_str(&format!("\n[锁屏守卫] laiyu_lock_pin_cleared={}\n", pin_cleared));
+    if pin_cleared {
+        let (ok, out) = adb_bridge::shell_full(
+            &sdk_path, &serial, &play_store::pin_verify_command(),
+        ).unwrap_or((false, String::new()));
+        if play_store::classify_pin_verify(ok, &out) {
+            report.push_str("[锁屏守卫] PIN 1234 已被恢复，清除之\n");
+            let _ = adb_bridge::shell_full(&sdk_path, &serial,
+                &format!("locksettings clear --old {}", play_store::FALLBACK_LOCK_PIN));
+        }
+        run(play_store::lock_cleared_guard_commands(), &mut report);
+    }
+    // Isolate crash capture to this launch.
+    let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
     report.push_str("\n=== 第一阶段修复 ===\n");
     run(play_store::gmail_repair_commands(), &mut report);
     let mut launch = launch_and_check(&mut report);
     let mut second_stage = false;
     if launch != play_store::GmailLaunch::Resumed {
         second_stage = true;
-        report.push_str("\n=== 第二阶段修复（清 Play 服务缓存后重试）===\n");
+        report.push_str("\n=== 第二阶段修复（Gmail-only 重试，未清 Play/GMS 缓存）===\n");
         run(play_store::gmail_second_stage_commands(), &mut report);
         launch = launch_and_check(&mut report);
     }
@@ -4451,8 +4478,10 @@ fn gmail_repair_diagnostics_blocking(
     let webview = play_store::parse_current_webview(&webview_dump);
     report.push_str(&format!("\n--- 修复后 dumpsys webviewupdate ---\n{}\n",
         play_store::tail_lines(&webview_dump, 25)));
-    let logcat = sh("logcat -d -t 400");
+    let logcat = sh("logcat -d -t 800");
     let crash = play_store::extract_crash_excerpt(&logcat, 6);
+    let conclusion = play_store::classify_gmail_crash(&logcat);
+    report.push_str(&format!("\n--- 崩溃结论 ---\n{}\n", conclusion));
     report.push_str(&format!("\n--- 崩溃线索 ---\n{}\n", crash));
     report.push_str(&format!("\n--- 过滤日志 ---\n{}\n",
         play_store::filter_sign_in_logcat(&logcat, 60)));
@@ -4464,6 +4493,7 @@ fn gmail_repair_diagnostics_blocking(
         &launch,
         second_stage,
         &crash,
+        &conclusion,
         &if written {
             log_path.display().to_string()
         } else {
@@ -4865,14 +4895,21 @@ fn auto_enroll_fingerprint(sdk_path: &PathBuf, serial: &str) -> Result<String, S
     let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &play_store::pin_verify_command())
         .unwrap_or((false, String::new()));
     if !play_store::classify_pin_verify(ok, &out) {
-        // beta.166: PIN may have been cleared via 关闭锁屏PIN.
-        // Fingerprint enrollment needs a credential, so clear
-        // the marker and re-set the fallback PIN, then retry.
-        let _ = adb_bridge::shell_full(
-            sdk_path,
-            serial,
-            &format!("settings put global {} 0", play_store::LOCK_PIN_CLEARED_MARKER),
-        );
+        // beta.169: if user cleared lock PIN (marker=1), do
+        // NOT restore PIN 1234 for fingerprint enrollment —
+        // that brought back Play "Verify your purchases".
+        // Cleared lock is the verification-skip route; tell
+        // user to re-run 关闭锁屏PIN instead.
+        let marker = adb_bridge::shell(
+            sdk_path, serial,
+            &format!("settings get global {}", play_store::LOCK_PIN_CLEARED_MARKER),
+        ).unwrap_or_default();
+        if marker.trim() == "1" {
+            for cmd in play_store::lock_cleared_guard_commands() {
+                let _ = adb_bridge::shell_full(sdk_path, serial, &cmd);
+            }
+            return Ok("你已关闭锁屏PIN，Play 验证本应直接跳过，指纹录入需要锁屏凭据、会把 PIN 恢复并让验证页回来，所以没有自动恢复 PIN。若 Play 仍弹 Verify your purchases，请点「关闭锁屏PIN」再打开 Play；Use password 要的是谷歌账号密码（不是锁屏 PIN）。".into());
+        }
         let _ = ensure_fallback_pin(sdk_path, serial);
         let (ok2, out2) =
             adb_bridge::shell_full(sdk_path, serial, &play_store::pin_verify_command())

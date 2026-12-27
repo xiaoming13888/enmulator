@@ -144,11 +144,11 @@ export default function QuickActions({
     }
   };
 
-  // beta.168: Gmail flash-exit repair (WebView provider /
+  // beta.169: Gmail flash-exit repair (disable crashing Google app / WebView provider /
   // Google app re-enable / cache-only clears / relaunch verify).
   const handleGmailRepair = async () => {
     mark('gmail_repair', 'loading');
-    setPlayResult('正在修复 Gmail 闪退：启用并选定 WebView、恢复 Google 应用、清缓存（不清账号数据），然后重新打开 Gmail 验证…');
+    setPlayResult('正在修复 Gmail 闪退：禁用会崩溃的 Google 应用（消除 Google keeps stopping）、启用并选定 WebView、只清 Gmail 缓存（不清账号/Play 数据），然后重新打开 Gmail 验证…');
     try {
       const result = await invoke<string>('gmail_repair_diagnostics', { id: device_id });
       setPlayResult(result);
@@ -344,7 +344,7 @@ export default function QuickActions({
           className={btnClass('gmail_repair')}
           onClick={handleGmailRepair}
           disabled={states['gmail_repair'] === 'loading'}
-          title="Gmail 打开就闪退时点这里：启用并选定 WebView 提供者、恢复被禁用的 Google 应用、清 Gmail/Play 服务缓存（不清账号数据），重新打开 Gmail 并验证是否进入前台，诊断写入设备日志。手机需运行中。"
+          title="Gmail 打开就闪退时点这里：禁用会崩溃的 Google 应用（消除 Google keeps stopping 弹窗，Gmail 不依赖它）、启用并选定 WebView/Trichrome、补权限、只清 Gmail 缓存（不清账号/Play 数据，不会重弹 Play 验证），重新打开 Gmail 并验证，崩溃结论与诊断写入设备日志。手机需运行中。"
         >
           <span className="qa-btn-icon">✉️</span>
           {states['gmail_repair'] === 'loading' ? 'Gmail 修复中…' : 'Gmail 闪退修复'}

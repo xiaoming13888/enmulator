@@ -794,8 +794,25 @@ pub const FALLBACK_LOCK_PIN: &str = "1234";
 
 /// Guest commands for the sign-in fix, in order. Each is harmless
 /// when its package/prop is absent (failure is logged, not fatal).
-pub fn sign_in_fix_commands() -> Vec<String> {
-    vec![
+pub fn sign_in_fix_commands(pin_cleared: bool) -> Vec<String> {
+    // beta.169: lock commands depend on the 关闭锁屏PIN marker.
+    // Cleared: actively re-assert lockscreen disabled (never
+    // re-enable keyguard / restore PIN, which brought back the
+    // Play "Verify your purchases" page). Not cleared: keyguard
+    // enabled so the credential prompt can render.
+    let lock_cmds: Vec<String> = if pin_cleared {
+        vec![
+            format!("settings put global {} 1", LOCK_PIN_CLEARED_MARKER),
+            "settings put secure lockscreen.disabled 1".into(),
+            "locksettings set-disabled true".into(),
+        ]
+    } else {
+        vec![
+            "settings put secure lockscreen.disabled 0".into(),
+            "locksettings set-disabled false".into(),
+        ]
+    };
+    let mut cmds: Vec<String> = vec![
         // WebView provider present + enabled + selected. Select
         // the AOSP provider first, then Google's: if Google's is
         // absent the second command fails and AOSP stays selected.
@@ -813,10 +830,7 @@ pub fn sign_in_fix_commands() -> Vec<String> {
         // (skiavk): host-GPU Vulkan in the emulator is a known
         // black-surface source for prompt/WebView activities.
         "setprop debug.hwui.renderer skiagl".into(),
-        // Keyguard must be enabled for the device-credential
-        // prompt to render at all.
-        "settings put secure lockscreen.disabled 0".into(),
-        "locksettings set-disabled false".into(),
+        // Lock/keyguard commands appended below (marker-aware).
         // Lockscreen PIN ensured separately by the caller
         // (verify-first flow, beta.160): set-pin failure text
         // alone must never be read as "credential exists".
@@ -824,12 +838,14 @@ pub fn sign_in_fix_commands() -> Vec<String> {
         "pm enable com.google.android.gms".into(),
         "pm enable com.google.android.gsf".into(),
         "pm enable com.android.vending".into(),
-        // beta.168: Google app (Velvet) handling moved to
-        // velvet_fix_commands — disabling it (beta.159, for the
-        // boot "Google stopping" popup) must not happen when
-        // Gmail is installed (user report 2026-12-27: Gmail
-        // flash-exits on open; Gmail/Google-account flows can
-        // depend on the Google app being enabled).
+        // beta.169: Google app (Velvet) is ALWAYS disabled by
+        // velvet_fix_commands. beta.168 re-enabled it when
+        // Gmail was installed and the crashing Google app
+        // brought back the repeated "Google keeps stopping"
+        // dialog (user screenshots 2026-12-27) while Gmail
+        // still flash-exited. Gmail does not need the Google
+        // Search app; its real deps (WebView/Trichrome, GMS/
+        // GSF, permissions) are fixed in gmail_repair_commands.
         // Restart the store so renderer/WebView changes apply.
         "am force-stop com.android.vending".into(),
         // beta.166: same for Settings — fingerprint enrollment
@@ -840,7 +856,9 @@ pub fn sign_in_fix_commands() -> Vec<String> {
         // start pick up skiagl; guest Vulkan is also disabled
         // at emulator launch (-feature -Vulkan).
         "am force-stop com.android.settings".into(),
-    ]
+    ];
+    cmds.extend(lock_cmds);
+    cmds
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -914,7 +932,7 @@ pub fn pin_set_attempt_commands() -> Vec<String> {
 }
 
 /// Chinese one-line summary of a fix run for the UI card/modal.
-pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool, gmail_installed: bool) -> String {
+pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
     let pin_note = match pin {
         PinOutcome::SetByUs => format!(
             "原手机无锁屏密码，已设置并校验锁屏 PIN {}（录入指纹时确认用它；Play「Use password」要的是谷歌账号密码、不是锁屏 PIN）",
@@ -942,11 +960,10 @@ pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool, gmail_insta
     } else {
         "WebView 选定未确认（见诊断）"
     };
-    let velvet_note = if gmail_installed {
-        "检测到 Gmail，已保持 Google 应用启用（禁用它会让 Gmail 闪退），仅清其缓存"
-    } else {
-        "已禁用开机崩溃的 Google 应用（消除「Google stopping」弹窗；装了 Gmail 后会自动改为保持启用）"
-    };
+    // beta.169: Velvet always disabled (beta.168 re-enable
+    // regressed: repeated "Google keeps stopping", Gmail
+    // still crashed). Gmail does not need the Google app.
+    let velvet_note = "已禁用会崩溃的 Google 应用（消除「Google keeps stopping」弹窗；Gmail 不依赖它，闪退请点「Gmail 闪退修复」）";
     format!(
         "Play 登录黑屏修复已应用：{}，渲染已切 GL（skiagl，避开 Vulkan 黑屏），锁屏确认已启用，{}；{}。",
         webview_note, velvet_note, pin_note
@@ -1588,8 +1605,7 @@ pub fn keypad_tap(nodes: &[UiNode], label: &str) -> Option<(i32, i32)> {
 // can depend on it; (3) stale Gmail/GMS caches after the
 // Play delta / identity change; (4) GMS/GSF/vending disabled
 // or version-skewed. The repair enables + selects a WebView
-// provider (Chrome as fallback), re-enables the Google app
-// when Gmail is present, clears caches only (never app data,
+// provider (Chrome as fallback), beta.169 disables the crashing Google app, clears Gmail cache only (never app data,
 // so the signed-in account survives), relaunches Gmail and
 // verifies it actually resumed; a second stage clears
 // GMS/GSF/vending caches and retries. Everything is captured
@@ -1598,35 +1614,43 @@ pub fn keypad_tap(nodes: &[UiNode], label: &str) -> Option<(i32, i32)> {
 pub const GMAIL_PACKAGE: &str = "com.google.android.gm";
 pub const GOOGLE_APP_PACKAGE: &str = "com.google.android.googlequicksearchbox";
 
-/// Google app handling for the boot/sign-in fix. With Gmail
-/// installed the Google app stays enabled (cache cleared
-/// only); without Gmail it is disabled as in beta.159 to
-/// silence the boot "Google stopping" popup.
-pub fn velvet_fix_commands(gmail_installed: bool) -> Vec<String> {
-    if gmail_installed {
-        vec![
-            format!("pm enable {}", GOOGLE_APP_PACKAGE),
-            format!("pm clear --cache-only {}", GOOGLE_APP_PACKAGE),
-        ]
-    } else {
-        vec![
-            format!("am force-stop {}", GOOGLE_APP_PACKAGE),
-            format!("pm disable {}", GOOGLE_APP_PACKAGE),
-        ]
-    }
+/// beta.169: Google app (Velvet) handling — ALWAYS disabled,
+/// regardless of Gmail. Evidence: beta.159 disabling it killed
+/// the boot "Google stopping" popup; beta.168 re-enabling it
+/// when Gmail was present brought the repeated dialog back
+/// (even over Play verification) and Gmail still flash-exited
+/// (user screenshots 2026-12-27, Delta_Station API35). The
+/// Google Search app crashes on this image/identity; Gmail
+/// (com.google.android.gm) has no dependency on it — its deps
+/// are a valid WebView provider (+Trichrome library), GMS/GSF
+/// account services, and runtime permissions, all handled in
+/// gmail_repair_commands without touching Velvet.
+pub fn velvet_fix_commands() -> Vec<String> {
+    vec![
+        format!("am force-stop {}", GOOGLE_APP_PACKAGE),
+        format!("pm disable {}", GOOGLE_APP_PACKAGE),
+    ]
 }
 
 /// First-stage Gmail repair guest commands (cache-only clears;
-/// account/app data is never touched).
+/// account/app data is never touched). beta.169: disables the
+/// crashing Google app instead of enabling it, enables the
+/// Trichrome library that Google WebView/Chrome share (a
+/// disabled/mismatched Trichrome kills WebView consumers like
+/// Gmail), grants Gmail runtime permissions, and never clears
+/// Play/GMS data or cache (that re-triggered Play purchase
+/// verification in beta.168 stage 2).
 pub fn gmail_repair_commands() -> Vec<String> {
     vec![
+        format!("am force-stop {}", GOOGLE_APP_PACKAGE),
+        format!("pm disable {}", GOOGLE_APP_PACKAGE),
         format!("pm enable {}", GMAIL_PACKAGE),
         "pm enable com.google.android.gms".into(),
         "pm enable com.google.android.gsf".into(),
         "pm enable com.android.vending".into(),
-        format!("pm enable {}", GOOGLE_APP_PACKAGE),
         "pm enable com.android.webview".into(),
         "pm enable com.google.android.webview".into(),
+        "pm enable com.google.android.trichrome".into(),
         "pm enable com.android.chrome".into(),
         // Last successful selection wins: Google WebView >
         // AOSP WebView > Chrome fallback.
@@ -1634,22 +1658,95 @@ pub fn gmail_repair_commands() -> Vec<String> {
         "cmd webviewupdate set-webview-implementation com.android.webview".into(),
         "cmd webviewupdate set-webview-implementation com.google.android.webview".into(),
         "setprop debug.hwui.renderer skiagl".into(),
-        format!("pm clear --cache-only {}", GOOGLE_APP_PACKAGE),
+        // Runtime permissions Gmail expects; a denied/missing
+        // grant must not be the crash. Harmless if already set
+        // or not declared by this Gmail build.
+        format!("pm grant {} android.permission.POST_NOTIFICATIONS", GMAIL_PACKAGE),
+        format!("pm grant {} android.permission.READ_CONTACTS", GMAIL_PACKAGE),
+        format!("pm grant {} android.permission.GET_ACCOUNTS", GMAIL_PACKAGE),
         format!("pm clear --cache-only {}", GMAIL_PACKAGE),
         format!("am force-stop {}", GMAIL_PACKAGE),
     ]
 }
 
-/// Second stage when Gmail still does not resume: clear
-/// Play-services caches (cache only) and force-stop Gmail
-/// for a clean relaunch.
+/// Second stage when Gmail still does not resume. beta.169:
+/// NO Play/GMS/GSF cache clears — beta.168 stage 2 cleared
+/// vending/gms/gsf caches and the Play "Verify your
+/// purchases instantly" page came back. Retry is Gmail-only:
+/// cache clear + force-stop for a clean relaunch, Google app
+/// kept disabled.
 pub fn gmail_second_stage_commands() -> Vec<String> {
     vec![
-        "pm clear --cache-only com.google.android.gms".into(),
-        "pm clear --cache-only com.google.android.gsf".into(),
-        "pm clear --cache-only com.android.vending".into(),
+        format!("am force-stop {}", GOOGLE_APP_PACKAGE),
+        format!("pm disable {}", GOOGLE_APP_PACKAGE),
+        format!("pm clear --cache-only {}", GMAIL_PACKAGE),
         format!("am force-stop {}", GMAIL_PACKAGE),
     ]
+}
+
+/// beta.169 lock guard for Gmail repair / boot fix when the
+/// user cleared the lock PIN (marker=1): re-assert marker +
+/// lockscreen disabled. Caller clears a verified fallback PIN
+/// separately (only after locksettings verify proves 1234).
+/// Never clears Play cache/data, never relaunches Play.
+pub fn lock_cleared_guard_commands() -> Vec<String> {
+    vec![
+        format!("settings put global {} 1", LOCK_PIN_CLEARED_MARKER),
+        "locksettings set-disabled true".into(),
+        "settings put secure lockscreen.disabled 1".into(),
+    ]
+}
+
+/// One-line human conclusion from Gmail crash logcat (bounded).
+/// Classifies the first FATAL/AndroidRuntime block for
+/// com.google.android.gm; unknown keeps the exception line.
+pub fn classify_gmail_crash(logcat: &str) -> String {
+    let lower = logcat.to_lowercase();
+    let has_gm_fatal = lower.contains("fatal")
+        && (lower.contains("com.google.android.gm") || lower.contains("gmail"));
+    if !has_gm_fatal && !lower.contains("no webview") {
+        return "未抓到 Gmail FATAL 崩溃（可能已恢复，或崩溃在抓取窗口外）".into();
+    }
+    let pick = |keys: &[&str], msg: &str| -> Option<String> {
+        if keys.iter().any(|k| lower.contains(k)) {
+            Some(msg.to_string())
+        } else {
+            None
+        }
+    };
+    if let Some(m) = pick(
+        &["no webview installed", "webviewupdate", "failed to load webview", "trichrome"],
+        "结论：WebView/Trichrome 提供者无效或版本不匹配导致 Gmail 崩溃（已启用并重选 WebView，见诊断日志版本对照）",
+    ) { return m; }
+    if let Some(m) = pick(
+        &["unsatisfiedlinkerror", "dlopen failed", "native library"],
+        "结论：Gmail 原生库加载失败（ABI/库缺失），见诊断日志 FATAL 行",
+    ) { return m; }
+    if let Some(m) = pick(
+        &["classnotfoundexception", "noclassdeffounderror"],
+        "结论：Gmail 缺类（组件/GMS 版本不匹配），见诊断日志 FATAL 行",
+    ) { return m; }
+    if let Some(m) = pick(
+        &["securityexception", "permission denial", "not allowed to"],
+        "结论：Gmail 权限被拒导致崩溃（已补授通知/联系人/账号权限），见诊断日志",
+    ) { return m; }
+    if let Some(m) = pick(
+        &["google play services", "gmscore", "com.google.android.gms"],
+        "结论：崩溃与 Play 服务（GMS）相关（版本/状态），未清 GMS 数据以免重弹 Play 验证，见诊断日志版本对照",
+    ) { return m; }
+    if let Some(m) = pick(
+        &["vulkan", "egl", "skiavk", "hwui"],
+        "结论：崩溃与图形渲染（Vulkan/EGL）相关，已切 skiagl 且启动禁用客机 Vulkan，见诊断日志",
+    ) { return m; }
+    // Unknown: first exception-ish line mentioning gm.
+    for line in logcat.lines() {
+        let l = line.to_lowercase();
+        if (l.contains("exception") || l.contains("error")) && l.contains("com.google.android.gm") {
+            let t: String = line.trim().chars().take(160).collect();
+            return format!("结论：Gmail FATAL 崩溃（类型未分类）：{}", t);
+        }
+    }
+    "结论：抓到 Gmail FATAL 崩溃但未能分类，见诊断日志 FATAL 段".into()
 }
 
 pub fn gmail_launch_command() -> String {
@@ -1737,6 +1834,7 @@ pub fn gmail_summary(
     launch: &GmailLaunch,
     second_stage: bool,
     crash_excerpt: &str,
+    conclusion: &str,
     log_path: &str,
 ) -> String {
     if !installed {
@@ -1752,8 +1850,8 @@ pub fn gmail_summary(
     };
     let crash: String = crash_excerpt.trim().chars().take(300).collect();
     format!(
-        "Gmail 闪退修复完成{}。Gmail 版本：{}；当前 WebView：{}；已启用 Google 应用/WebView/GMS 并清缓存（未清账号数据）{}。{}{}\n诊断日志：{}",
-        if second_stage { "（含第二阶段清 Play 服务缓存）" } else { "" },
+        "Gmail 闪退修复完成{}。Gmail 版本：{}；当前 WebView：{}；已禁用会崩溃的 Google 应用（消除 Google keeps stopping 弹窗，Gmail 不依赖它）、启用 WebView/Trichrome/GMS、补权限并只清 Gmail 缓存（未清账号/Play 数据，不会重弹 Play 验证）{}。{}{}\n{}\n诊断日志：{}",
+        if second_stage { "（含第二阶段 Gmail-only 重试，未清 Play/GMS 缓存）" } else { "" },
         version.unwrap_or("未知"),
         webview.unwrap_or("未确认（见诊断日志）"),
         "",
@@ -1763,6 +1861,7 @@ pub fn gmail_summary(
         } else {
             format!("\n最近崩溃线索：{}", crash.replace('\n', " | "))
         },
+        conclusion.chars().take(220).collect::<String>(),
         log_path
     )
 }
@@ -1789,7 +1888,9 @@ pub fn diagnostics_commands() -> Vec<&'static str> {
         // beta.168 Gmail flash-exit evidence.
         "pm path com.google.android.gm; dumpsys package com.google.android.gm | grep -E -m2 'versionName|enabled='",
         "dumpsys package com.google.android.gms | grep -E -m2 'versionName|enabled='; dumpsys package com.google.android.gsf | grep -m1 versionName",
-        "pm list packages -d | grep -E 'webview|chrome|googlequicksearchbox|com.google.android.gm'",
+        "pm list packages -d | grep -E 'webview|chrome|trichrome|googlequicksearchbox|com.google.android.gm'",
+        "dumpsys package com.google.android.trichrome | grep -E -m2 'versionName|enabled='; dumpsys package com.google.android.webview | grep -E -m2 'versionName|enabled='; dumpsys package com.android.chrome | grep -E -m2 'versionName|enabled='",
+        "settings get global laiyu_lock_pin_cleared; locksettings get-disabled",
         "logcat -d -t 400",
     ]
 }
@@ -2066,7 +2167,7 @@ mod tests {
 
     #[test]
     fn sign_in_fix_covers_webview_renderer_keyguard_pin() {
-        let cmds = sign_in_fix_commands().join("\n");
+        let cmds = sign_in_fix_commands(false).join("\n");
         assert!(cmds.contains("pm enable com.google.android.webview"));
         assert!(cmds.contains("pm enable com.android.webview"));
         assert!(cmds.contains("set-webview-implementation com.google.android.webview"));
@@ -2075,9 +2176,18 @@ mod tests {
         assert!(cmds.contains("locksettings set-disabled false"));
         assert!(!cmds.contains("locksettings set-pin"), "PIN set is verify-first flow, not a blind fix command");
         assert!(cmds.contains("pm enable com.google.android.gms"));
-        // beta.168: Velvet disable moved to velvet_fix_commands
-        // (Gmail-aware); Chrome WebView fallback present.
-        assert!(!cmds.contains("pm disable com.google.android.googlequicksearchbox"));
+        // beta.169: Velvet always disabled via
+        // velvet_fix_commands; Chrome WebView fallback present.
+        assert!(!cmds.contains("googlequicksearchbox"));
+        // Marker-aware lock: cleared re-asserts disabled and
+        // never re-enables keyguard (Play verification return).
+        let cleared = sign_in_fix_commands(true).join("\n");
+        assert!(cleared.contains("lockscreen.disabled 1"));
+        assert!(cleared.contains("locksettings set-disabled true"));
+        assert!(cleared.contains("laiyu_lock_pin_cleared 1"));
+        assert!(!cleared.contains("lockscreen.disabled 0"));
+        assert!(!cleared.contains("set-disabled false"));
+        assert!(!cleared.contains("set-pin"));
         assert!(cmds.contains("pm enable com.android.chrome"));
         // AOSP WebView selected before Google's so an absent
         // Google provider cannot leave nothing selected.
@@ -2090,12 +2200,12 @@ mod tests {
 
     #[test]
     fn gmail_repair_helpers() {
-        // Velvet: enabled with Gmail, disabled without.
-        let with = velvet_fix_commands(true).join("\n");
-        assert!(with.contains("pm enable com.google.android.googlequicksearchbox"));
-        assert!(!with.contains("pm disable"));
-        let without = velvet_fix_commands(false).join("\n");
-        assert!(without.contains("pm disable com.google.android.googlequicksearchbox"));
+        // beta.169 regression: Velvet ALWAYS disabled, even
+        // with Gmail (beta.168 enable -> Google keeps stopping
+        // dialog returned, Gmail still crashed).
+        let velvet = velvet_fix_commands().join("\n");
+        assert!(velvet.contains("pm disable com.google.android.googlequicksearchbox"));
+        assert!(!velvet.contains("pm enable com.google.android.googlequicksearchbox"));
         // Repair: cache-only, never full data clear of Gmail/GMS.
         let cmds = gmail_repair_commands().join("\n");
         assert!(cmds.contains("pm enable com.google.android.gm"));
@@ -2107,6 +2217,26 @@ mod tests {
             < pos("set-webview-implementation com.google.android.webview"));
         assert!(gmail_second_stage_commands().iter()
             .all(|c| !c.starts_with("pm clear com.")));
+        // beta.169: repair disables Google app, never enables
+        // it; no Play/GMS/GSF cache clear anywhere (that
+        // re-triggered Play purchase verification).
+        assert!(cmds.contains("pm disable com.google.android.googlequicksearchbox"));
+        assert!(!cmds.contains("pm enable com.google.android.googlequicksearchbox"));
+        assert!(cmds.contains("pm enable com.google.android.trichrome"));
+        for stage in [cmds.clone(), gmail_second_stage_commands().join("\n")] {
+            assert!(!stage.contains("pm clear --cache-only com.android.vending"));
+            assert!(!stage.contains("pm clear --cache-only com.google.android.gms"));
+            assert!(!stage.contains("pm clear --cache-only com.google.android.gsf"));
+            assert!(!stage.contains("pm enable com.google.android.googlequicksearchbox"));
+        }
+        let guard = lock_cleared_guard_commands().join("\n");
+        assert!(guard.contains("laiyu_lock_pin_cleared 1"));
+        assert!(guard.contains("set-disabled true"));
+        assert!(!guard.contains("vending"));
+        // Crash classification one-liners.
+        assert!(classify_gmail_crash("E AndroidRuntime: FATAL EXCEPTION Process: com.google.android.gm\nE chromium: No WebView installed").contains("WebView"));
+        assert!(classify_gmail_crash("FATAL com.google.android.gm java.lang.UnsatisfiedLinkError dlopen failed").contains("原生库"));
+        assert!(classify_gmail_crash("nothing").contains("未抓到"));
         assert!(gmail_launch_command().contains(GMAIL_PACKAGE));
         // Parsers never guess.
         assert_eq!(parse_package_version("  versionName=2024.01\n").as_deref(), Some("2024.01"));
@@ -2123,9 +2253,11 @@ mod tests {
         let ex = extract_crash_excerpt(log, 5);
         assert!(ex.contains("FATAL") && ex.contains("WebView") && !ex.contains("noise"));
         let sum = gmail_summary(true, Some("2024.01"), Some("com.google.android.webview"),
-            &GmailLaunch::Resumed, false, "", "/tmp/g.log");
+            &GmailLaunch::Resumed, false, "", "结论：测试", "/tmp/g.log");
         assert!(sum.contains("Gmail") && sum.contains("前台") && sum.contains("/tmp/g.log"));
-        assert!(gmail_summary(false, None, None, &GmailLaunch::NotRunning, false, "", "/tmp/g.log")
+        assert!(sum.contains("已禁用会崩溃的 Google 应用"));
+        assert!(sum.contains("结论：测试"));
+        assert!(gmail_summary(false, None, None, &GmailLaunch::NotRunning, false, "", "", "/tmp/g.log")
             .contains("还没装 Gmail"));
         assert!(diagnostics_commands().iter().any(|c| c.contains("com.google.android.gm")));
     }
@@ -2144,11 +2276,11 @@ mod tests {
             classify_pin_result(false, "credential already set"),
             PinOutcome::Failed("credential already set".into())
         );
-        let s = sign_in_fix_summary(&PinOutcome::SetByUs, true, true);
+        let s = sign_in_fix_summary(&PinOutcome::SetByUs, true);
         assert!(s.contains(FALLBACK_LOCK_PIN) && s.contains("Use password"));
-        assert!(sign_in_fix_summary(&PinOutcome::Existing, false, false).contains("未改动"));
-        assert!(sign_in_fix_summary(&PinOutcome::AlreadyFallback, true, false).contains("已校验"));
-        let f = sign_in_fix_summary(&PinOutcome::Failed("boom".into()), false, false);
+        assert!(sign_in_fix_summary(&PinOutcome::Existing, false).contains("未改动"));
+        assert!(sign_in_fix_summary(&PinOutcome::AlreadyFallback, true).contains("已校验"));
+        let f = sign_in_fix_summary(&PinOutcome::Failed("boom".into()), false);
         assert!(f.contains("boom") && f.contains("手动设"));
         // Credential-type parsing never guesses.
         assert_eq!(
@@ -2371,6 +2503,6 @@ Window #1 Window{bbb u0 com.android.systemui/com.android.systemui.biometrics.ui.
         assert!(screen_text_summary(&done).contains("Fingerprint added"));
         assert_eq!(decide_enroll_action(&[], 0, false), EnrollAction::Wait);
         // Sign-in fix restarts Settings so skiagl applies there.
-        assert!(sign_in_fix_commands().iter().any(|c| c == "am force-stop com.android.settings"));
+        assert!(sign_in_fix_commands(false).iter().any(|c| c == "am force-stop com.android.settings"));
     }
 }
