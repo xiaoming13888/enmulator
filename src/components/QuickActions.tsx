@@ -144,11 +144,18 @@ export default function QuickActions({
     }
   };
 
-  // beta.169: Gmail flash-exit repair (disable crashing Google app / WebView provider /
-  // Google app re-enable / cache-only clears / relaunch verify).
+  // beta.170: Gmail flash-exit root cause is the debug-signed system
+  // PrebuiltGmail rejected by GMS; repair overlays the official-signed
+  // Gmail at the system path (Magisk, auto reboot, fallback user-app
+  // install), Google app stays disabled, Play/GMS caches untouched.
   const handleGmailRepair = async () => {
     mark('gmail_repair', 'loading');
-    setPlayResult('正在修复 Gmail 闪退：禁用会崩溃的 Google 应用（消除 Google keeps stopping）、启用并选定 WebView、只清 Gmail 缓存（不清账号/Play 数据），然后重新打开 Gmail 验证…');
+    const stages: string[] = ['正在修复 Gmail 闪退：先处理系统版 Gmail（debug 签名被 Play 服务拒绝），用官方签名版同路径覆盖，手机可能会自动重启一到两次，请勿关闭 LaiyuPhone 或停止手机…'];
+    setPlayResult(stages.join('\n'));
+    const unlisten = await listen<string>('play-store-progress', (event) => {
+      stages.push(event.payload);
+      setPlayResult(stages.join('\n'));
+    }).catch(() => null);
     try {
       const result = await invoke<string>('gmail_repair_diagnostics', { id: device_id });
       setPlayResult(result);
@@ -156,6 +163,8 @@ export default function QuickActions({
     } catch (e: any) {
       setPlayResult(`Gmail 修复失败：${e?.message ?? String(e)}`);
       mark('gmail_repair', 'error');
+    } finally {
+      if (unlisten) unlisten();
     }
   };
 

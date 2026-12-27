@@ -77,6 +77,14 @@ pub struct PlayImage {
     pub files: [(&'static str, &'static str); 5],
     /// Total size of the five delta files (measured).
     pub files_total: u64,
+    /// beta.170: official-signed PrebuiltGmail in the same image
+    /// (guest path, sha256, size), measured 2026-12-27 from the
+    /// pinned zips (apksigner: Google cert f0fd6c5b...). The
+    /// google_apis image's own /product/app/PrebuiltGmail is
+    /// debug-signed (cert 1975...) and GMS 26.49 rejects it
+    /// ("debug cert rejected"), so Gmail flash-exits and a Play
+    /// reinstall never replaces the system copy.
+    pub gmail_apk: (&'static str, &'static str, u64),
     /// Slices in file order (system_ext sits before product).
     pub slices: [Slice; 2],
 }
@@ -126,6 +134,7 @@ pub const IMAGE_35: PlayImage = PlayImage {
         ),
     ],
     files_total: 325_078_736,
+    gmail_apk: ("product/app/PrebuiltGmail/PrebuiltGmail.apk", "fbea0af592838834fe5cbeb6d1dc9b2ba5985cf833721c7f96649b2328fdad90", 147_603_645),
     slices: [
         Slice { part: "system_ext", offset: 732_954_624, size: 113_352_704 },
         Slice { part: "product", offset: 847_249_408, size: 1_294_381_056 },
@@ -161,6 +170,7 @@ pub const IMAGE_34: PlayImage = PlayImage {
         ),
     ],
     files_total: 225_197_411,
+    gmail_apk: ("product/app/PrebuiltGmail/PrebuiltGmail.apk", "8f1b72d9a53a5d506421449e58f535ef933b38e371f91eb09e2638da3d7a48bf", 128_426_513),
     slices: [
         Slice { part: "system_ext", offset: 970_981_376, size: 162_566_144 },
         Slice { part: "product", offset: 1_134_559_232, size: 1_955_037_184 },
@@ -1702,6 +1712,11 @@ pub fn lock_cleared_guard_commands() -> Vec<String> {
 /// com.google.android.gm; unknown keeps the exception line.
 pub fn classify_gmail_crash(logcat: &str) -> String {
     let lower = logcat.to_lowercase();
+    // beta.170 root cause: system PrebuiltGmail is debug-signed
+    // and GMS rejects it; no cache/WebView fix can cure that.
+    if lower.contains("debug cert") && lower.contains("reject") {
+        return "结论：系统版 Gmail 是 debug 签名被 Play 服务拒绝（debug cert rejected），已用官方签名版同路径覆盖系统版（Magisk 模块），见诊断日志".into();
+    }
     let has_gm_fatal = lower.contains("fatal")
         && (lower.contains("com.google.android.gm") || lower.contains("gmail"));
     if !has_gm_fatal && !lower.contains("no webview") {
@@ -1836,6 +1851,7 @@ pub fn gmail_summary(
     crash_excerpt: &str,
     conclusion: &str,
     log_path: &str,
+    system_note: &str,
 ) -> String {
     if !installed {
         return format!(
@@ -1850,11 +1866,11 @@ pub fn gmail_summary(
     };
     let crash: String = crash_excerpt.trim().chars().take(300).collect();
     format!(
-        "Gmail 闪退修复完成{}。Gmail 版本：{}；当前 WebView：{}；已禁用会崩溃的 Google 应用（消除 Google keeps stopping 弹窗，Gmail 不依赖它）、启用 WebView/Trichrome/GMS、补权限并只清 Gmail 缓存（未清账号/Play 数据，不会重弹 Play 验证）{}。{}{}\n{}\n诊断日志：{}",
+        "Gmail 闪退修复完成{}。Gmail 版本：{}；当前 WebView：{}；{}已禁用会崩溃的 Google 应用（消除 Google keeps stopping 弹窗，Gmail 不依赖它）、启用 WebView/Trichrome/GMS、补权限并只清 Gmail 缓存（未清账号/Play 数据，不会重弹 Play 验证）。{}{}\n{}\n诊断日志：{}",
         if second_stage { "（含第二阶段 Gmail-only 重试，未清 Play/GMS 缓存）" } else { "" },
         version.unwrap_or("未知"),
         webview.unwrap_or("未确认（见诊断日志）"),
-        "",
+        system_note,
         verdict,
         if crash.is_empty() {
             String::new()
@@ -1865,6 +1881,226 @@ pub fn gmail_summary(
         log_path
     )
 }
+
+// ── Gmail system-copy replacement (beta.170) ──
+//
+// Root cause (user device logcat 2026-12-27): the google_apis
+// image ships /product/app/PrebuiltGmail signed with the debug
+// certificate (1975...); GMS 26.49 rejects it ("debug cert
+// rejected") and Gmail flash-exits. Reinstalling from Play does
+// not help: Play cannot replace the system copy (signature
+// mismatch), so the debug system version stays in charge.
+// Fix, in order:
+//  1. Magisk overlay module laiyu_gmail placing the OFFICIAL-
+//     signed PrebuiltGmail (extracted on click from Google's
+//     pinned google_apis_playstore image for this API level,
+//     hash-pinned per API above, never bundled in the installer)
+//     at the same path system/product/app/PrebuiltGmail/.
+//     A /data/app update layer (also debug) is cleared first so
+//     it cannot shadow the overlay. Reboot, then verify module
+//     hash == pin, pm path/version, logcat has no debug-cert
+//     rejection, Gmail resumes in foreground.
+//  2. Automatic fallback if that still fails: debloat module
+//     (.replace hides the system copy) + pm uninstall --user 0,
+//     reboot, install the same official APK as a user app,
+//     verify Gmail resumes (inbox).
+// Google app stays disabled, Play/GMS caches are never cleared,
+// lock-cleared guard and DNS (exact beta.158) are untouched.
+
+pub const GMAIL_MODULE_ID: &str = "laiyu_gmail";
+pub const GMAIL_MODULE_DIR: &str = "/data/adb/modules/laiyu_gmail";
+pub const GMAIL_MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_gmail";
+pub const GMAIL_GUEST_DIR: &str = "/data/local/tmp/laiyu-gmail";
+/// Guest copy of the official APK kept for the fallback install.
+pub const GMAIL_GUEST_APK: &str = "/data/local/tmp/laiyu-gmail/PrebuiltGmail.apk";
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum GmailModuleMode {
+    /// Official APK overlaid at the system path.
+    Overlay,
+    /// .replace hides the system copy (fallback user install).
+    Debloat,
+}
+
+pub fn gmail_module_prop(image: &PlayImage, mode: GmailModuleMode) -> String {
+    let (version, code, desc) = match mode {
+        GmailModuleMode::Overlay => (
+            "1.0", 1,
+            format!("Official-signed PrebuiltGmail overlay at system path from Google google_apis_playstore android-{} image (debug-signed system Gmail rejected by GMS, beta.170)", image.sdk),
+        ),
+        GmailModuleMode::Debloat => (
+            "1.1", 2,
+            "Debloat debug-signed system PrebuiltGmail (.replace); official Gmail installed as user app (beta.170 fallback)".to_string(),
+        ),
+    };
+    format!(
+        "id={}\nname=Laiyu Gmail\nversion={}\nversionCode={}\nauthor=Laiyu\ndescription={}\n",
+        GMAIL_MODULE_ID, version, code, desc
+    )
+}
+
+/// Where Gmail currently lives, from `pm path` + dumpsys codePath.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GmailLocation {
+    Absent,
+    /// /product/app/PrebuiltGmail (debug-signed on google_apis).
+    System,
+    /// /data/app update layer over a system copy (also debug
+    /// here; must be cleared before the overlay can take over).
+    DataUpdateOverSystem,
+    /// Plain user app (fallback end state / Play install).
+    UserApp,
+}
+
+pub fn gmail_location(pm_path_output: &str, dumpsys_output: &str) -> GmailLocation {
+    let path = pm_path_output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("package:"))
+        .unwrap_or("")
+        .trim();
+    if path.is_empty() {
+        return GmailLocation::Absent;
+    }
+    if path.contains("/product/app/PrebuiltGmail") || path.starts_with("/product/") {
+        return GmailLocation::System;
+    }
+    if path.starts_with("/data/app/") {
+        // System flag in dumpsys means a system copy underneath.
+        let is_system = dumpsys_output.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("flags=[") && t.contains("SYSTEM")
+        });
+        return if is_system {
+            GmailLocation::DataUpdateOverSystem
+        } else {
+            GmailLocation::UserApp
+        };
+    }
+    GmailLocation::UserApp
+}
+
+/// Does logcat prove the debug-cert rejection (root cause)?
+pub fn logcat_debug_cert_rejected(logcat: &str) -> bool {
+    let l = logcat.to_lowercase();
+    l.contains("debug cert") && l.contains("reject")
+}
+
+/// Guest script for the Gmail module (run via Magisk su):
+/// `prepare-overlay|prepare-debloat`, `install-product`
+/// (mounts the pushed product slice, hash-verifies the official
+/// APK, copies it into the module AND to GMAIL_GUEST_APK for the
+/// fallback), `finalize`, `status`. Same direct-install pattern
+/// as the Play/IMEI modules; every failure is FAIL[stage]: why.
+pub fn gmail_guest_script(image: &PlayImage) -> String {
+    let (path, hash, _size) = image.gmail_apk;
+    format!(
+        r#"#!/system/bin/sh
+# Laiyu Gmail system-copy fix (beta.170): official-signed
+# PrebuiltGmail from Google's pinned playstore image, hash
+# verified in-guest, packaged as a Magisk module.
+W={guest}
+MOD=$W/module
+APK={path}
+SUM={hash}
+die() {{ echo "FAIL[$1]: $2"; exit 1; }}
+stage() {{ echo "STAGE: $*"; }}
+prepare() {{
+  mode=$1
+  stage "准备 Gmail 模块目录（$mode）"
+  rm -rf "$MOD" || die "写入" "无法清理旧模块暂存目录 $MOD"
+  mkdir -p "$MOD/system/product/app/PrebuiltGmail" || die "写入" "无法创建模块目录 $MOD"
+  if [ "$mode" = "debloat" ]; then
+    # .replace hides the whole debug-signed system dir at boot.
+    touch "$MOD/system/product/app/PrebuiltGmail/.replace" || die "写入" "无法写入 .replace"
+    cat > "$MOD/module.prop" <<'PROP'
+{prop_debloat}PROP
+  else
+    cat > "$MOD/module.prop" <<'PROP'
+{prop_overlay}PROP
+  fi
+  grep -q "^id={mod_id}$" "$MOD/module.prop" || die "写入" "module.prop 写入不完整"
+  echo "OK: prepared gmail module $mode"
+}}
+install_product() {{
+  img=$W/product.img
+  mnt=$W/mnt-product
+  [ -d "$MOD" ] || die "写入" "模块暂存目录不存在（prepare 未执行）"
+  [ -f "$img" ] || die "推送" "$img 不存在（product 分区镜像未推送）"
+  stage "挂载 product 分区镜像"
+  mkdir -p "$mnt" || die "写入" "无法创建挂载点 $mnt"
+  lp=$(losetup -f -s -r "$img" 2>&1) || die "写入" "losetup product 失败：$lp"
+  if ! mount -t {fs_type} -o {mount_opts} "$lp" "$mnt" 2>&1; then
+    losetup -d "$lp" 2>/dev/null
+    die "写入" "mount {fs_type} product 失败（见上方输出）"
+  fi
+  stage "校验官方 PrebuiltGmail 哈希"
+  got=$(sha256sum "$mnt/app/PrebuiltGmail/PrebuiltGmail.apk" 2>/dev/null | cut -d' ' -f1)
+  if [ "$got" != "$SUM" ]; then
+    umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null
+    die "校验" "/$APK 哈希不匹配（got ${{got:-nothing}}），未复制任何文件"
+  fi
+  stage "复制官方 Gmail 进模块（同路径覆盖系统版）"
+  cp "$mnt/app/PrebuiltGmail/PrebuiltGmail.apk" "$MOD/system/$APK" \
+    || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "复制 Gmail 进模块失败（手机数据盘空间不足？）"; }}
+  cp "$mnt/app/PrebuiltGmail/PrebuiltGmail.apk" "$W/PrebuiltGmail.apk" \
+    || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "保存官方 Gmail 副本失败（后备安装要用）"; }}
+  umount "$mnt" 2>/dev/null
+  losetup -d "$lp" 2>/dev/null
+  rm -f "$img"
+  sync
+  echo "OK: installed gmail apk"
+}}
+finalize() {{
+  if [ -f "$MOD/system/product/app/PrebuiltGmail/.replace" ]; then
+    stage "校验 debloat 模块（.replace）"
+  else
+    stage "校验模块内官方 Gmail 哈希"
+    got=$(sha256sum "$MOD/system/$APK" 2>/dev/null | cut -d' ' -f1)
+    [ "$got" = "$SUM" ] || die "校验" "模块内 system/$APK 哈希不匹配（got ${{got:-nothing}}），未装入 modules/"
+    echo "gmail   system/$APK"
+  fi
+  [ -f "$MOD/module.prop" ] || die "校验" "模块缺少 module.prop，未装入 modules/"
+  stage "装入 Magisk 模块目录（直装 modules/，不走暂存）"
+  chown -R 0:0 "$MOD" || die "写入" "模块 chown 失败"
+  find "$MOD" -type d -exec chmod 0755 {{}} + || die "写入" "模块目录 chmod 失败"
+  find "$MOD" -type f -exec chmod 0644 {{}} + || die "写入" "模块文件 chmod 失败"
+  chcon -R u:object_r:system_file:s0 "$MOD" 2>/dev/null || true
+  rm -rf {mod_dir} {mod_update_dir} || die "写入" "无法清理旧 Gmail 模块"
+  mkdir -p /data/adb/modules || die "写入" "无法创建 /data/adb/modules"
+  mv "$MOD" {mod_dir} || die "写入" "模块移入 {mod_dir} 失败"
+  rm -f {mod_dir}/disable {mod_dir}/remove {mod_dir}/update
+  sync; sync /data 2>/dev/null || true; sync
+  echo "OK: gmail module installed at {mod_dir}"
+  ls -a {mod_dir}
+}}
+status() {{
+  got=$(sha256sum "{mod_dir}/system/$APK" 2>/dev/null | cut -d' ' -f1)
+  if [ "$got" = "$SUM" ]; then echo "gmail   system/$APK"; elif [ -n "$got" ]; then echo "other   system/$APK"; else echo "absent  system/$APK"; fi
+  if [ -f "{mod_dir}/system/product/app/PrebuiltGmail/.replace" ]; then echo "hidden  /product/app/PrebuiltGmail"; else echo "present /product/app/PrebuiltGmail"; fi
+  echo "com.google.android.gm: $(pm path com.google.android.gm | head -1)"
+}}
+case "$1" in
+  prepare-overlay) prepare overlay ;;
+  prepare-debloat) prepare debloat ;;
+  install-product) install_product ;;
+  finalize) finalize ;;
+  status) status ;;
+  *) echo "usage: sh $0 prepare-overlay|prepare-debloat|install-product|finalize|status"; exit 2 ;;
+esac
+"#,
+        guest = GMAIL_GUEST_DIR,
+        path = path,
+        hash = hash,
+        prop_overlay = gmail_module_prop(image, GmailModuleMode::Overlay),
+        prop_debloat = gmail_module_prop(image, GmailModuleMode::Debloat),
+        mod_id = GMAIL_MODULE_ID,
+        fs_type = image.fs_type,
+        mount_opts = mount_options(image),
+        mod_dir = GMAIL_MODULE_DIR,
+        mod_update_dir = GMAIL_MODULE_UPDATE_DIR,
+    )
+}
+
 
 /// Guest commands captured by the diagnostics button.
 pub fn diagnostics_commands() -> Vec<&'static str> {
@@ -2253,13 +2489,31 @@ mod tests {
         let ex = extract_crash_excerpt(log, 5);
         assert!(ex.contains("FATAL") && ex.contains("WebView") && !ex.contains("noise"));
         let sum = gmail_summary(true, Some("2024.01"), Some("com.google.android.webview"),
-            &GmailLaunch::Resumed, false, "", "结论：测试", "/tmp/g.log");
+            &GmailLaunch::Resumed, false, "", "结论：测试", "/tmp/g.log", "已用官方签名版覆盖系统版 Gmail；");
         assert!(sum.contains("Gmail") && sum.contains("前台") && sum.contains("/tmp/g.log"));
         assert!(sum.contains("已禁用会崩溃的 Google 应用"));
         assert!(sum.contains("结论：测试"));
-        assert!(gmail_summary(false, None, None, &GmailLaunch::NotRunning, false, "", "", "/tmp/g.log")
+        assert!(gmail_summary(false, None, None, &GmailLaunch::NotRunning, false, "", "", "/tmp/g.log", "")
             .contains("还没装 Gmail"));
         assert!(diagnostics_commands().iter().any(|c| c.contains("com.google.android.gm")));
+        // beta.170: debug-signed system Gmail root cause + pins.
+        assert!(classify_gmail_crash("E GMS: debug cert rejected for com.google.android.gm").contains("debug 签名"));
+        assert!(logcat_debug_cert_rejected("Debug Cert Rejected"));
+        assert!(!logcat_debug_cert_rejected("all good"));
+        assert_eq!(IMAGE_35.gmail_apk.1, "fbea0af592838834fe5cbeb6d1dc9b2ba5985cf833721c7f96649b2328fdad90");
+        assert_eq!(IMAGE_34.gmail_apk.1, "8f1b72d9a53a5d506421449e58f535ef933b38e371f91eb09e2638da3d7a48bf");
+        assert_eq!(gmail_location("package:/product/app/PrebuiltGmail/PrebuiltGmail.apk", ""), GmailLocation::System);
+        assert_eq!(gmail_location("package:/data/app/~~x/com.google.android.gm-y/base.apk", "    flags=[ SYSTEM HAS_CODE ]"), GmailLocation::DataUpdateOverSystem);
+        assert_eq!(gmail_location("package:/data/app/~~x/com.google.android.gm-y/base.apk", "    flags=[ HAS_CODE ]"), GmailLocation::UserApp);
+        assert_eq!(gmail_location("", ""), GmailLocation::Absent);
+        for img in [&IMAGE_34, &IMAGE_35] {
+            let script = gmail_guest_script(img);
+            assert!(script.contains(img.gmail_apk.1));
+            assert!(script.contains("system/product/app/PrebuiltGmail/.replace"));
+            assert!(script.contains("prepare-overlay") && script.contains("prepare-debloat"));
+            assert!(!script.contains("pm clear"));
+            assert!(gmail_module_prop(img, GmailModuleMode::Overlay).contains("id=laiyu_gmail"));
+        }
     }
 
     #[test]

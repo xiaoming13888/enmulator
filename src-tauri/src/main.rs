@@ -4346,15 +4346,25 @@ fn play_sign_in_diagnostics_blocking(
     ))
 }
 
-/// beta.169 Gmail flash-exit repair + diagnostics: capture
-/// state, disable crashing Google app, enable+select WebView/
-/// Trichrome/GMS, grant permissions, Gmail cache-only clear
-/// (never Play/GMS cache/data — beta.168 stage2 re-triggered
-/// Play purchase verification), lock-cleared guard, relaunch
-/// Gmail, verify resumed, classify FATAL crash one-liner.
-/// Full evidence to gmail-diagnostics.log.
+/// beta.170 Gmail flash-exit repair + diagnostics. Root cause:
+/// system /product/app/PrebuiltGmail is debug-signed and GMS
+/// rejects it (debug cert rejected); Play reinstall cannot
+/// replace the system copy. Order: (1) Magisk overlay of the
+/// official-signed PrebuiltGmail from Google's pinned
+/// google_apis_playstore image (cache reuse / resumable
+/// download, hash pin per API, not bundled) at the same system
+/// path, clearing any /data/app update layer first, reboot and
+/// verify module hash == pin + pm path/version + logcat free of
+/// debug-cert rejection + Gmail foreground; (2) automatic
+/// fallback: debloat .replace + pm uninstall --user 0, reboot,
+/// install official APK as user app, verify inbox foreground.
+/// Google app stays disabled, Play/GMS caches never cleared,
+/// lock-cleared guard re-applied after every reboot, DNS
+/// (exact beta.158) untouched. Full evidence to
+/// gmail-diagnostics.log.
 #[tauri::command]
 async fn gmail_repair_diagnostics(
+    app: tauri::AppHandle,
     config: tauri::State<'_, Arc<Mutex<Config>>>,
     store: tauri::State<'_, Arc<DeviceStore>>,
     id: String,
@@ -4362,7 +4372,7 @@ async fn gmail_repair_diagnostics(
     let config = config.inner().clone();
     let store = store.inner().clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        gmail_repair_diagnostics_blocking(&config, &store, &id)
+        gmail_repair_diagnostics_blocking(&app, &config, &store, &id)
     })
     .await
     {
@@ -4371,11 +4381,248 @@ async fn gmail_repair_diagnostics(
     }
 }
 
+/// Lock-cleared guard (beta.169), re-applied after each reboot
+/// in the Gmail flow: never restore PIN / lockscreen.
+fn gmail_lock_guard(sdk_path: &PathBuf, serial: &str, report: &mut String) {
+    let sh = |cmd: &str| adb_bridge::shell(sdk_path, serial, cmd).unwrap_or_default();
+    let pin_cleared = sh(&format!(
+        "settings get global {}", play_store::LOCK_PIN_CLEARED_MARKER
+    )).trim() == "1";
+    report.push_str(&format!("\n[锁屏守卫] laiyu_lock_pin_cleared={}\n", pin_cleared));
+    if pin_cleared {
+        let (ok, out) = adb_bridge::shell_full(
+            sdk_path, serial, &play_store::pin_verify_command(),
+        ).unwrap_or((false, String::new()));
+        if play_store::classify_pin_verify(ok, &out) {
+            report.push_str("[锁屏守卫] PIN 1234 已被恢复，清除之\n");
+            let _ = adb_bridge::shell_full(sdk_path, serial,
+                &format!("locksettings clear --old {}", play_store::FALLBACK_LOCK_PIN));
+        }
+        for cmd in play_store::lock_cleared_guard_commands() {
+            let _ = adb_bridge::shell_full(sdk_path, serial, &cmd);
+        }
+    }
+}
+
+fn gmail_run_cmds(
+    sdk_path: &PathBuf, serial: &str, cmds: Vec<String>, report: &mut String,
+) {
+    for cmd in cmds {
+        let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
+            .unwrap_or((false, String::new()));
+        eprintln!("[Gmail修复] {} -> ok={}", cmd, ok);
+        report.push_str(&format!(
+            "\n[修复] {} -> ok={} {}\n",
+            cmd, ok, play_store::tail_lines(&out, 2).replace('\n', " | ")
+        ));
+    }
+}
+
+fn gmail_launch_and_check(
+    sdk_path: &PathBuf, serial: &str, report: &mut String,
+) -> play_store::GmailLaunch {
+    let _ = adb_bridge::shell_full(sdk_path, serial, &play_store::gmail_launch_command());
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let sh = |cmd: &str| adb_bridge::shell(sdk_path, serial, cmd).unwrap_or_default();
+    let top = sh("dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'");
+    let pid = sh(&format!("pidof {}", play_store::GMAIL_PACKAGE));
+    report.push_str(&format!(
+        "\n[启动校验] top={} pid={}\n",
+        play_store::tail_lines(&top, 3).replace('\n', " | "),
+        pid.trim()
+    ));
+    play_store::gmail_launch_verdict(&top, &pid)
+}
+
+/// Cached official image zip (same cache as Play install):
+/// reuse hash-verified cache, else resumable download.
+fn ensure_official_image_zip(
+    image: &play_store::PlayImage,
+    progress: &dyn Fn(&str, &str),
+) -> Result<PathBuf, String> {
+    let cache = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("laiyu-playstore");
+    std::fs::create_dir_all(&cache)
+        .map_err(|e| play_store::stage_err("下载", &format!("创建缓存目录失败：{}", e)))?;
+    let zip_path = cache.join(image.zip_name);
+    let zip_ok = zip_path.exists()
+        && std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0) == image.zip_size
+        && play_store::sha256_file_hex(&zip_path)
+            .map(|h| h == image.zip_sha256).unwrap_or(false);
+    if zip_ok {
+        progress("下载", "使用已缓存的 Google 官方镜像（哈希已校验，不重复下载）");
+        return Ok(zip_path);
+    }
+    let part = cache.join(format!("{}.part", image.zip_name));
+    let part_size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let product_size = image.slices.iter()
+        .find(|s| s.part == "product").map(|s| s.size).unwrap_or(0);
+    let needed = image.zip_size.saturating_sub(part_size.min(image.zip_size))
+        + product_size + 200 * 1024 * 1024;
+    if let Some(free) = play_store::free_space_bytes(&cache) {
+        if free < needed {
+            return Err(play_store::stage_err("下载", &format!(
+                "电脑磁盘空间不足：缓存目录 {} 所在盘可用 {:.2} GB，需要约 {:.2} GB。请清理磁盘后再试。",
+                cache.display(), free as f64 / 1e9, needed as f64 / 1e9
+            )));
+        }
+    }
+    progress("下载", &format!(
+        "下载 Google 官方镜像 {}（约 {:.1} GB，支持断点续传；只取官方签名 Gmail，不打包进安装包）…",
+        image.label, image.zip_size as f64 / 1e9
+    ));
+    let proxy = if std::env::var("https_proxy").is_ok()
+        || std::env::var("HTTPS_PROXY").is_ok()
+        || std::env::var("all_proxy").is_ok() {
+        None
+    } else {
+        windows_system_proxy()
+    };
+    let mut last_err = String::new();
+    let mut downloaded = false;
+    for attempt in 1..=5 {
+        let cur = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let resume = match play_store::download_plan(cur, image.zip_size) {
+            play_store::DownloadPlan::Fresh => false,
+            play_store::DownloadPlan::ResumeFrom(n) => {
+                progress("下载", &format!(
+                    "断点续传（已下载 {:.2} GB，第 {} 次尝试）…", n as f64 / 1e9, attempt));
+                true
+            }
+            play_store::DownloadPlan::DiscardOversize => {
+                let _ = std::fs::remove_file(&part);
+                false
+            }
+        };
+        let mut cmd = sdk::new_command(std::path::Path::new("curl"));
+        cmd.args(["-L", "--fail", "--connect-timeout", "30",
+                  "--speed-limit", "1024", "--speed-time", "60"]);
+        if resume { cmd.args(["-C", "-"]); }
+        if let Some(p) = &proxy { cmd.args(["--proxy", p]); }
+        match cmd.args(["-o", &part.to_string_lossy(), image.zip_url]).output() {
+            Ok(o) if o.status.success() => { downloaded = true; break; }
+            Ok(o) => {
+                last_err = play_store::tail_lines(&format!(
+                    "{}{}", String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)), 5);
+            }
+            Err(e) => { last_err = format!("无法运行 curl：{}", e); break; }
+        }
+    }
+    if !downloaded {
+        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        return Err(play_store::stage_err("下载", &format!(
+            "下载 Google 官方镜像失败（已保留断点 {:.2} GB，再次点击会续传{}）：\n{}",
+            have as f64 / 1e9,
+            if proxy.is_some() { "；已使用 Windows 系统代理" }
+            else { "；未检测到系统代理，如需代理请先开启系统代理" },
+            last_err
+        )));
+    }
+    progress("校验", "校验镜像大小与 SHA-256…");
+    let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let hash = play_store::sha256_file_hex(&part)
+        .map_err(|e| play_store::stage_err("校验", &e))?;
+    if size != image.zip_size || hash != image.zip_sha256 {
+        let _ = std::fs::remove_file(&part);
+        return Err(play_store::stage_err("校验", &format!(
+            "官方镜像校验失败（大小 {}，SHA-256 {}），已删除下载文件，未对手机做任何修改。请重新点击。",
+            size, hash
+        )));
+    }
+    std::fs::rename(&part, &zip_path)
+        .map_err(|e| play_store::stage_err("校验", &format!("保存官方镜像失败：{}", e)))?;
+    Ok(zip_path)
+}
+
+/// Extract only the product slice (holds PrebuiltGmail).
+fn extract_product_slice(
+    image: &play_store::PlayImage, zip_path: &PathBuf,
+) -> Result<PathBuf, String> {
+    let cache = zip_path.parent().map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let slice = image.slices.iter().find(|s| s.part == "product")
+        .ok_or_else(|| play_store::stage_err("解压", "镜像定义缺少 product 分区"))?;
+    let out_path = cache.join(format!("product-{}.img", image.sdk));
+    {
+        let file = std::fs::File::open(zip_path)
+            .map_err(|e| play_store::stage_err("解压", &format!("打开官方镜像 zip 失败：{}", e)))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| play_store::stage_err("解压", &format!("读取官方镜像 zip 失败：{}", e)))?;
+        let mut entry = archive.by_name("x86_64/system.img")
+            .map_err(|e| play_store::stage_err("解压", &format!("官方镜像 zip 里没有 x86_64/system.img：{}", e)))?;
+        let mut out = std::fs::File::create(&out_path)
+            .map_err(|e| play_store::stage_err("解压", &format!("创建 {} 失败：{}", out_path.display(), e)))?;
+        let slices = [play_store::Slice {
+            part: slice.part, offset: slice.offset, size: slice.size,
+        }];
+        let mut writers: Vec<&mut dyn std::io::Write> =
+            vec![&mut out as &mut dyn std::io::Write];
+        play_store::extract_slices(&mut entry, &slices, &mut writers)
+            .map_err(|e| play_store::stage_err("解压", &format!("提取 product 分区失败（磁盘空间不足？）：{}", e)))?;
+    }
+    let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    if size != slice.size {
+        return Err(play_store::stage_err("解压", &format!(
+            "product 分区大小不对（{}，应为 {}），未对手机做任何修改。", size, slice.size)));
+    }
+    let mut head = vec![0u8; 2048];
+    use std::io::Read as _;
+    let read = std::fs::File::open(&out_path)
+        .and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    if !play_store::fs_magic_ok(image, &head[..read]) {
+        return Err(play_store::stage_err("解压", &format!(
+            "product 分区不是预期的 {} 文件系统（魔数不匹配），未对手机做任何修改。", image.fs_type)));
+    }
+    Ok(out_path)
+}
+
+/// Push + run the Gmail module guest script steps via Magisk su.
+fn gmail_module_steps(
+    sdk_path: &PathBuf, serial: &str, image: &play_store::PlayImage,
+    steps: &[&str], report: &mut String,
+) -> Result<String, String> {
+    let cache = dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
+        .join("laiyu-playstore");
+    let _ = std::fs::create_dir_all(&cache);
+    let script_path = cache.join("gmail.sh");
+    std::fs::write(&script_path, play_store::gmail_guest_script(image))
+        .map_err(|e| play_store::stage_err("推送", &format!("写 Gmail 模块脚本失败：{}", e)))?;
+    let _ = adb_bridge::shell(sdk_path, serial,
+        &format!("mkdir -p {}", play_store::GMAIL_GUEST_DIR));
+    adb_bridge::push(sdk_path, serial, &script_path.to_string_lossy(),
+        &format!("{}/gmail.sh", play_store::GMAIL_GUEST_DIR))
+        .map_err(|e| play_store::stage_err("推送", &format!("推送 Gmail 模块脚本失败：{}", e)))?;
+    let mut log = String::new();
+    for step in steps {
+        let cmd = format!("sh {}/gmail.sh {}", play_store::GMAIL_GUEST_DIR, step);
+        let (ok, out) = match adb_bridge::su_shell(sdk_path, serial, &cmd) {
+            Ok(out) => (out.contains("OK:") || out.contains("gmail   "), out),
+            Err(e) => (false, format!("[Magisk su 执行失败] {}", e)),
+        };
+        log.push_str(&format!("--- {} ---\n{}\n", step, out.trim()));
+        report.push_str(&format!("\n[Gmail模块 {}] ok={}\n{}\n", step, ok, out.trim()));
+        if !ok {
+            return Err(play_store::stage_err("写入", &format!(
+                "Gmail 模块步骤 {} 失败：\n{}", step,
+                play_store::tail_lines(&log, 25))));
+        }
+    }
+    Ok(log)
+}
+
 fn gmail_repair_diagnostics_blocking(
+    app: &tauri::AppHandle,
     config: &Arc<Mutex<Config>>,
     store: &Arc<DeviceStore>,
     id: &str,
 ) -> Result<String, String> {
+    use tauri::Emitter;
+    let progress = |stage: &str, detail: &str| {
+        let _ = app.emit("play-store-progress",
+            format!("【{}】{}", stage, detail));
+    };
     let dev = store.get(id).ok_or("未找到这台手机")?;
     if dev.status != "running" || dev.port == 0 {
         return Err("请先启动手机，再点「Gmail 闪退修复」".into());
@@ -4386,17 +4633,17 @@ fn gmail_repair_diagnostics_blocking(
     let serial = format!("emulator-{}", dev.port);
     if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
         return Err(format!(
-            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。",
-            serial
-        ));
+            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。", serial));
+    }
+    if !wait_boot_identity_done(id, 180) {
+        return Err(play_store::stage_err(play_store::STAGE_WAIT_BOOT,
+            "手机身份自动恢复超过 3 分钟未完成，已停止以免冲突。稍后再次点击「Gmail 闪退修复」即可。"));
     }
     let sh = |cmd: &str| adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
     let mut report = String::new();
-    report.push_str("=== Gmail 闪退修复前状态 ===\n");
+    report.push_str("=== Gmail 闪退修复前状态（beta.170 系统版优先）===\n");
     for cmd in play_store::diagnostics_commands() {
-        if cmd == "dumpsys window windows" {
-            continue; // huge; focus lines captured via grep variant
-        }
+        if cmd == "dumpsys window windows" { continue; }
         let out = sh(cmd);
         let shown = if cmd.starts_with("logcat") {
             play_store::filter_sign_in_logcat(&out, 60)
@@ -4405,75 +4652,255 @@ fn gmail_repair_diagnostics_blocking(
         };
         report.push_str(&format!("\n--- {} ---\n{}\n", cmd, shown.trim()));
     }
-    let gmail_path = sh(&format!("pm path {}", play_store::GMAIL_PACKAGE));
-    let installed = gmail_path.contains("package:");
-    let version = play_store::parse_package_version(
-        &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)),
-    );
     let device_dir = store.devices_dir.join(id);
     let _ = std::fs::create_dir_all(&device_dir);
     let log_path = device_dir.join("gmail-diagnostics.log");
-    if !installed {
+    let sdk = sh("getprop ro.build.version.sdk");
+    let abi = sh("getprop ro.product.cpu.abi");
+    let image = play_store::image_for_sdk(&sdk);
+    let gmail_path = sh(&format!("pm path {}", play_store::GMAIL_PACKAGE));
+    let dumpsys_gm = sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE));
+    let location = play_store::gmail_location(&gmail_path, &dumpsys_gm);
+    let mut version = play_store::parse_package_version(&dumpsys_gm);
+    report.push_str(&format!(
+        "\n[Gmail位置] {:?} pm_path={} sdk={} abi={}\n",
+        location, gmail_path.trim(), sdk.trim(), abi.trim()));
+    gmail_lock_guard(&sdk_path, &serial, &mut report);
+
+    // Absent: only recover when a verified official APK copy is
+    // already on the guest (previous fallback); never invent one.
+    if location == play_store::GmailLocation::Absent {
+        if let Some(img) = image {
+            let guest_hash = adb_bridge::su_shell(&sdk_path, &serial,
+                &format!("sha256sum {} 2>/dev/null | cut -d' ' -f1",
+                    play_store::GMAIL_GUEST_APK)).unwrap_or_default();
+            if guest_hash.trim() == img.gmail_apk.1 {
+                progress("写入", "检测到已校验的官方 Gmail 副本，安装为用户应用…");
+                let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial,
+                    &format!("pm install -r -d {}", play_store::GMAIL_GUEST_APK))
+                    .unwrap_or((false, String::new()));
+                report.push_str(&format!("\n[后备安装] ok={} {}\n", ok, out.trim()));
+                if ok {
+                    gmail_run_cmds(&sdk_path, &serial,
+                        play_store::gmail_repair_commands(), &mut report);
+                    let launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
+                    let logcat = sh("logcat -d -t 800");
+                    let _ = std::fs::write(&log_path, &report);
+                    return Ok(play_store::gmail_summary(
+                        true, version.as_deref(), None, &launch, false,
+                        &play_store::extract_crash_excerpt(&logcat, 6),
+                        &play_store::classify_gmail_crash(&logcat),
+                        &log_path.display().to_string(),
+                        "系统版 Gmail 已隐藏，已把官方签名版装为用户应用；"));
+                }
+            }
+        }
         let _ = std::fs::write(&log_path, &report);
         return Ok(play_store::gmail_summary(
-            false, None, None, &play_store::GmailLaunch::NotRunning, false, "", "",
-            &log_path.display().to_string(),
-        ));
+            false, None, None, &play_store::GmailLaunch::NotRunning,
+            false, "", "", &log_path.display().to_string(), ""));
     }
-    // Stage 1 repair + relaunch + verify.
-    let run = |cmds: Vec<String>, report: &mut String| {
-        for cmd in cmds {
-            let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
-                .unwrap_or((false, String::new()));
-            eprintln!("[Gmail修复] {} -> ok={}", cmd, ok);
-            report.push_str(&format!(
-                "\n[修复] {} -> ok={} {}\n",
-                cmd, ok, play_store::tail_lines(&out, 2).replace('\n', " | ")
-            ));
-        }
-    };
-    let launch_and_check = |report: &mut String| -> play_store::GmailLaunch {
-        let _ = adb_bridge::shell_full(&sdk_path, &serial, &play_store::gmail_launch_command());
-        std::thread::sleep(std::time::Duration::from_millis(3500));
-        let top = sh("dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'");
-        let pid = sh(&format!("pidof {}", play_store::GMAIL_PACKAGE));
-        report.push_str(&format!(
-            "\n[启动校验] top={} pid={}\n",
-            play_store::tail_lines(&top, 3).replace('\n', " | "),
-            pid.trim()
-        ));
-        play_store::gmail_launch_verdict(&top, &pid)
-    };
-    // beta.169 lock guard: if user cleared lock PIN, re-assert
-    // it and clear a restored verified fallback PIN; Gmail
-    // repair must never restore credential / Play verification.
-    let pin_cleared = sh(&format!(
-        "settings get global {}", play_store::LOCK_PIN_CLEARED_MARKER
-    )).trim() == "1";
-    report.push_str(&format!("\n[锁屏守卫] laiyu_lock_pin_cleared={}\n", pin_cleared));
-    if pin_cleared {
-        let (ok, out) = adb_bridge::shell_full(
-            &sdk_path, &serial, &play_store::pin_verify_command(),
-        ).unwrap_or((false, String::new()));
-        if play_store::classify_pin_verify(ok, &out) {
-            report.push_str("[锁屏守卫] PIN 1234 已被恢复，清除之\n");
-            let _ = adb_bridge::shell_full(&sdk_path, &serial,
-                &format!("locksettings clear --old {}", play_store::FALLBACK_LOCK_PIN));
-        }
-        run(play_store::lock_cleared_guard_commands(), &mut report);
-    }
-    // Isolate crash capture to this launch.
-    let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
-    report.push_str("\n=== 第一阶段修复 ===\n");
-    run(play_store::gmail_repair_commands(), &mut report);
-    let mut launch = launch_and_check(&mut report);
+
+    // Is the official overlay already in place and hash-true?
+    let module_hash = adb_bridge::su_shell(&sdk_path, &serial, &format!(
+        "sha256sum {}/system/product/app/PrebuiltGmail/PrebuiltGmail.apk 2>/dev/null | cut -d' ' -f1",
+        play_store::GMAIL_MODULE_DIR)).unwrap_or_default();
+    let overlay_ok = image.map(|img| module_hash.trim() == img.gmail_apk.1)
+        .unwrap_or(false);
+    report.push_str(&format!(
+        "[Gmail模块] overlay_hash={} overlay_ok={}\n",
+        module_hash.trim(), overlay_ok));
+    let needs_system = matches!(location,
+        play_store::GmailLocation::System
+        | play_store::GmailLocation::DataUpdateOverSystem) && !overlay_ok;
+
+    let mut system_note = String::new();
+    let mut launch = play_store::GmailLaunch::NotRunning;
     let mut second_stage = false;
-    if launch != play_store::GmailLaunch::Resumed {
-        second_stage = true;
-        report.push_str("\n=== 第二阶段修复（Gmail-only 重试，未清 Play/GMS 缓存）===\n");
-        run(play_store::gmail_second_stage_commands(), &mut report);
-        launch = launch_and_check(&mut report);
+    let mut handled_system = false;
+
+    if needs_system {
+        let supported = image.filter(|_| abi.trim() == play_store::SUPPORTED_ABI);
+        if supported.is_none() {
+            system_note = format!(
+                "这台手机是 API {}/{}，系统版 Gmail 官方覆盖目前只支持 API 34/35 x86_64，未能替换系统版；",
+                sdk.trim(), abi.trim());
+            let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
+            gmail_run_cmds(&sdk_path, &serial,
+                play_store::gmail_repair_commands(), &mut report);
+            launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
+            handled_system = true;
+        }
+        if let Some(img) = supported {
+            if !fingerprint::has_magisk_retry(&sdk_path, &serial) {
+                let _ = std::fs::write(&log_path, &report);
+                return Err(play_store::stage_err("检查",
+                    "这台手机还没有 Root（Magisk），无法覆盖 debug 签名的系统版 Gmail。请先点「Root」完成 Magisk Root，再点「Gmail 闪退修复」。诊断日志已写入 gmail-diagnostics.log。"));
+            }
+            handled_system = true;
+            progress("检查",
+                "系统版 Gmail 是 debug 签名被 Play 服务拒绝，改用官方签名版同路径覆盖（手机将自动重启，请勿关闭）…");
+            // Download/cache + product slice (hash-pinned).
+            let zip_path = ensure_official_image_zip(img, &progress)
+                .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
+            progress("解压", "提取 product 分区（官方 PrebuiltGmail）…");
+            let slice_path = extract_product_slice(img, &zip_path)
+                .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
+            let df_out = sh("df -k /data");
+            if let Some(free) = play_store::parse_df_avail_bytes(&df_out) {
+                let need = img.slices.iter().find(|s| s.part == "product")
+                    .map(|s| s.size).unwrap_or(0) + img.gmail_apk.2 * 2
+                    + 200 * 1024 * 1024;
+                if free < need {
+                    let _ = std::fs::write(&log_path, &report);
+                    return Err(play_store::stage_err("检查", &format!(
+                        "手机数据盘可用空间不足：可用 {:.2} GB，需要至少 {:.2} GB（临时 product 分区 + Gmail 模块）。请清理手机应用数据后再试。",
+                        free as f64 / 1e9, need as f64 / 1e9)));
+                }
+            }
+            progress("推送", "推送 product 分区到手机…");
+            let _ = sh(&format!("mkdir -p {}", play_store::GMAIL_GUEST_DIR));
+            adb_bridge::push(&sdk_path, &serial, &slice_path.to_string_lossy(),
+                &format!("{}/product.img", play_store::GMAIL_GUEST_DIR))
+                .map_err(|e| {
+                    let _ = std::fs::write(&log_path, &report);
+                    play_store::stage_err("推送", &format!(
+                        "推送 product 分区失败（手机数据盘空间不足？）：{}",
+                        play_store::tail_lines(&e, 5)))
+                })?;
+            progress("写入", "校验官方 Gmail 哈希并组装 Magisk 覆盖模块…");
+            gmail_module_steps(&sdk_path, &serial, img,
+                &["prepare-overlay", "install-product", "finalize", "status"],
+                &mut report)
+                .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
+            // A /data/app update layer (still debug) would shadow
+            // the overlay: clear it before reboot (system app
+            // uninstall = remove updates only, account data kept
+            // by package manager for the system copy).
+            if location == play_store::GmailLocation::DataUpdateOverSystem {
+                progress("写入", "清除 /data/app 更新层（仍是 debug 版，会遮住官方覆盖）…");
+                let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial,
+                    &format!("pm uninstall {}", play_store::GMAIL_PACKAGE))
+                    .unwrap_or((false, String::new()));
+                report.push_str(&format!(
+                    "\n[清更新层] pm uninstall ok={} {}\n", ok, out.trim()));
+            }
+            gmail_run_cmds(&sdk_path, &serial,
+                play_store::velvet_fix_commands(), &mut report);
+            let _ = adb_bridge::shell_full(&sdk_path, &serial,
+                &format!("pm clear --cache-only {}", play_store::GMAIL_PACKAGE));
+            progress(play_store::STAGE_AUTO_RESTART,
+                "官方 Gmail 覆盖模块已装入，自动重启手机生效…");
+            auto_restart_phone(&progress, store, id, &sdk_path, &serial)
+                .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
+            gmail_lock_guard(&sdk_path, &serial, &mut report);
+            // Verify: module hash == pin, pm path/version, launch,
+            // logcat free of debug-cert rejection.
+            let hash_after = adb_bridge::su_shell(&sdk_path, &serial, &format!(
+                "sha256sum {}/system/product/app/PrebuiltGmail/PrebuiltGmail.apk 2>/dev/null | cut -d' ' -f1",
+                play_store::GMAIL_MODULE_DIR)).unwrap_or_default();
+            let path_after = sh(&format!("pm path {}", play_store::GMAIL_PACKAGE));
+            version = play_store::parse_package_version(
+                &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)));
+            report.push_str(&format!(
+                "\n[覆盖校验] module_hash={} pin_match={} pm_path={} version={:?}\n",
+                hash_after.trim(), hash_after.trim() == img.gmail_apk.1,
+                path_after.trim(), version));
+            let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
+            gmail_run_cmds(&sdk_path, &serial,
+                play_store::gmail_repair_commands(), &mut report);
+            launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
+            let logcat_after = sh("logcat -d -t 800");
+            let rejected = play_store::logcat_debug_cert_rejected(&logcat_after);
+            report.push_str(&format!(
+                "[覆盖校验] debug_cert_rejected={} launch={:?}\n", rejected, launch));
+            if hash_after.trim() == img.gmail_apk.1
+                && launch == play_store::GmailLaunch::Resumed && !rejected {
+                system_note =
+                    "已用官方签名版同路径覆盖 debug 签名的系统版 Gmail（Magisk 模块哈希与官方 pin 一致，重启后日志无 debug cert rejected）；"
+                    .to_string();
+            } else {
+                // Automatic fallback: debloat + user-app install.
+                second_stage = true;
+                progress("写入",
+                    "官方覆盖后 Gmail 仍未正常进入前台，自动后备：隐藏系统版并把官方 Gmail 装为用户应用（将再重启一次）…");
+                report.push_str("\n=== 后备：debloat 系统版 + 用户应用安装 ===\n");
+                gmail_module_steps(&sdk_path, &serial, img,
+                    &["prepare-debloat", "finalize", "status"], &mut report)
+                    .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
+                let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial,
+                    &format!("pm uninstall --user 0 {}", play_store::GMAIL_PACKAGE))
+                    .unwrap_or((false, String::new()));
+                report.push_str(&format!(
+                    "[后备] pm uninstall --user 0 ok={} {}\n", ok, out.trim()));
+                gmail_run_cmds(&sdk_path, &serial,
+                    play_store::velvet_fix_commands(), &mut report);
+                progress(play_store::STAGE_AUTO_RESTART,
+                    "系统版 Gmail 已隐藏，自动重启后安装官方用户版…");
+                auto_restart_phone(&progress, store, id, &sdk_path, &serial)
+                    .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
+                gmail_lock_guard(&sdk_path, &serial, &mut report);
+                let guest_hash = adb_bridge::su_shell(&sdk_path, &serial,
+                    &format!("sha256sum {} 2>/dev/null | cut -d' ' -f1",
+                        play_store::GMAIL_GUEST_APK)).unwrap_or_default();
+                report.push_str(&format!(
+                    "[后备] guest_apk_hash={} pin_match={}\n",
+                    guest_hash.trim(), guest_hash.trim() == img.gmail_apk.1));
+                if guest_hash.trim() != img.gmail_apk.1 {
+                    let _ = std::fs::write(&log_path, &report);
+                    return Err(play_store::stage_err("校验",
+                        "后备安装用的官方 Gmail 副本哈希与 pin 不一致，已停止安装。诊断日志：gmail-diagnostics.log，请把日志发给开发者。"));
+                }
+                progress("写入", "安装官方 Gmail 为用户应用…");
+                let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial,
+                    &format!("pm install -r -d {}", play_store::GMAIL_GUEST_APK))
+                    .unwrap_or((false, String::new()));
+                report.push_str(&format!(
+                    "[后备安装] pm install ok={} {}\n", ok, out.trim()));
+                let path_fb = sh(&format!("pm path {}", play_store::GMAIL_PACKAGE));
+                version = play_store::parse_package_version(
+                    &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)));
+                report.push_str(&format!(
+                    "[后备校验] pm_path={} version={:?}\n", path_fb.trim(), version));
+                let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
+                gmail_run_cmds(&sdk_path, &serial,
+                    play_store::gmail_repair_commands(), &mut report);
+                launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
+                system_note = if ok {
+                    "官方覆盖未生效，已自动后备：Magisk 隐藏 debug 系统版并把官方签名 Gmail 装为用户应用；"
+                        .to_string()
+                } else {
+                    format!("官方覆盖未生效，后备用户版安装失败（{}）；",
+                        play_store::tail_lines(&out, 2).replace('\n', " | "))
+                };
+            }
+        }
     }
+
+    if !handled_system {
+        // Already official overlay / user app: beta.169 stage1+2.
+        if overlay_ok {
+            system_note =
+                "系统版 Gmail 已是官方签名覆盖版（Magisk 模块哈希与官方 pin 一致）；"
+                .to_string();
+        }
+        let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
+        report.push_str("\n=== 第一阶段修复 ===\n");
+        gmail_run_cmds(&sdk_path, &serial,
+            play_store::gmail_repair_commands(), &mut report);
+        launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
+        if launch != play_store::GmailLaunch::Resumed {
+            second_stage = true;
+            report.push_str("\n=== 第二阶段修复（Gmail-only 重试，未清 Play/GMS 缓存）===\n");
+            gmail_run_cmds(&sdk_path, &serial,
+                play_store::gmail_second_stage_commands(), &mut report);
+            launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
+        }
+        version = play_store::parse_package_version(
+            &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)))
+            .or(version);
+    }
+
     let webview_dump = sh("dumpsys webviewupdate");
     let webview = play_store::parse_current_webview(&webview_dump);
     report.push_str(&format!("\n--- 修复后 dumpsys webviewupdate ---\n{}\n",
@@ -4499,8 +4926,10 @@ fn gmail_repair_diagnostics_blocking(
         } else {
             format!("{}（写入失败）", log_path.display())
         },
+        &system_note,
     ))
 }
+
 
 /// beta.160/164: blind PIN entry for the FLAG_SECURE credential
 /// prompt. The mirror is black by Android rule, but input still
