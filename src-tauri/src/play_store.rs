@@ -1,4 +1,5 @@
-//! One-click Play Store install for google_apis phones (beta.147).
+//! One-click Play Store install for google_apis phones (beta.147,
+//! API 34 support beta.167).
 //!
 //! The google_apis image ships Play services but no Play Store: its
 //! `com.android.vending` is a LicenseChecker stub signed with the
@@ -12,73 +13,168 @@
 //! official `google_apis_playstore` image of the same Android
 //! version — Phonesky, PrebuiltGmsCore, GoogleServicesFramework,
 //! PartnerSetupPrebuilt, play_store_fsi_cert.der — verify each
-//! SHA-256, place them into the phone's writable-system overlay at
-//! their priv-app paths, hide the LicenseChecker stub, and cold
-//! boot. Nothing Google-proprietary is bundled or redistributed by
-//! Laiyu: on click, the official image zip is downloaded from
-//! Google's dl.google.com, hash-checked against the pin below, and
-//! only the product/system_ext partition slices are extracted from
-//! `system.img` and pushed one at a time, where a root script
-//! re-verifies every file hash before copying. beta.152: the five
-//! files are packaged as a Magisk systemless module
+//! SHA-256, package them as a Magisk systemless module
 //! (`system/product/...` + `system/system_ext/...`, `.replace`
 //! hides the LicenseChecker stub) direct-installed into
 //! `/data/adb/modules/laiyu_playstore` like the IMEI module, then
-//! one automatic guest reboot. The beta.147-151 writable-system
-//! overlay route is dead on this image (real device 2026-12-23:
-//! `adb remount` overlay `No space left on device`, verity stayed
-//! enforcing, partitions Permission denied), so no verity/remount/
-//! overlay is touched at all. Every stage failure names its stage
-//! with the raw error tail, the download resumes and honours the
-//! Windows system proxy, and host/guest disk space is preflighted.
+//! one automatic guest reboot. Nothing Google-proprietary is
+//! bundled or redistributed by Laiyu: on click, the official image
+//! zip for the phone's API level is downloaded from Google's
+//! dl.google.com, hash-checked against the pin below, and only the
+//! product/system_ext partition slices are extracted from
+//! `system.img` and pushed one at a time, where a root script
+//! re-verifies every file hash before copying. The beta.147-151
+//! writable-system overlay route is dead on these images (real
+//! device 2026-12-23: `adb remount` overlay `No space left on
+//! device`, verity stayed enforcing, partitions Permission
+//! denied), so no verity/remount/overlay is touched at all. Every
+//! stage failure names its stage with the raw error tail, the
+//! download resumes and honours the Windows system proxy, and
+//! host/guest disk space is preflighted.
 //!
-//! Pinned to android-35 x86_64 (the Delta_Station image). Other
-//! Android versions / ABIs are refused with the reason shown; no
-//! ARM support is claimed. The device is not Play Protect
-//! certified: signing in may require registering the GSF ID at
-//! google.com/android/uncertified, and Play Integrity will most
-//! likely fail. That is stated in the result message, not hidden.
+//! Supported: android-34 (Android 14, r14, ext4 partitions) and
+//! android-35 (Android 15, r09, erofs partitions), x86_64 only,
+//! version-aware selection by the guest's ro.build.version.sdk.
+//! Other Android versions / ABIs are refused with the reason
+//! shown; no ARM support is claimed. The device is not Play
+//! Protect certified: signing in may require registering the GSF
+//! ID at google.com/android/uncertified, and Play Integrity will
+//! most likely fail. That is stated in the result message, not
+//! hidden.
 
 use std::io::Read;
 use std::path::PathBuf;
 
-/// Official image: system-images;android-35;google_apis_playstore;x86_64 r09.
-pub const IMAGE_ZIP_NAME: &str = "x86_64-35_r09.zip";
-pub const IMAGE_ZIP_URL: &str =
-    "https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-35_r09.zip";
-pub const IMAGE_ZIP_SIZE: u64 = 1_762_061_559;
-/// SHA-1 from Google's sys-img repository XML for r09.
-pub const IMAGE_ZIP_SHA1: &str = "2f0054868e6aab3c098acd3decba17a82aed4176";
-/// SHA-256 measured on the r09 zip whose SHA-1 matches Google's pin.
-pub const IMAGE_ZIP_SHA256: &str = "1fb5e5fd1c4b1b54bfe5558f6f361d6c10e13786acff630153e0542df356dfe6";
-pub const SUPPORTED_SDK: &str = "35";
 pub const SUPPORTED_ABI: &str = "x86_64";
 
-/// (guest path under /, sha256 in the r09 Play image)
-pub const PLAY_FILES: [(&str, &str); 5] = [
-    ("product/priv-app/Phonesky/Phonesky.apk", "4d26dfb70aa712a474e9160c3fb11d01461d3b6cb30a4a9519201ba6696313dc"),
-    ("product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk", "1dfb9dd903cc34b62294f2887871f96c8490ac88eb5d063d7a5dff71365e7752"),
-    (
-        "system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk",
-        "238f306eb78193605bd5a72d4845a8ce635cda3fceebc4df077d5491481cc07b",
-    ),
-    (
-        "product/priv-app/PartnerSetupPrebuilt/PartnerSetupPrebuilt.apk",
-        "d0c767b858a3f5f9bb1b08f5df9d4f3ccc3268ab2faf34d41bbd56e4be954ff0",
-    ),
-    (
-        "product/etc/security/fsverity/play_store_fsi_cert.der",
-        "37aabd485044e3af6d84755268faf8392e226ca0d188be6a80335525ce0ec6ff",
-    ),
-];
+/// One partition slice of system.img, extracted host-side and
+/// pushed on its own so the guest never holds the whole image.
+pub struct Slice {
+    pub part: &'static str,
+    pub offset: u64,
+    pub size: u64,
+}
 
-/// Partition offsets/sizes inside r09 system.img (super image layout
-/// measured from the downloaded image; the guest script mounts the
-/// product and system_ext erofs partitions read-only via losetup).
-pub const PRODUCT_OFFSET: u64 = 847_249_408;
-pub const PRODUCT_SIZE: u64 = 1_294_381_056;
-pub const SYSTEM_EXT_OFFSET: u64 = 732_954_624;
-pub const SYSTEM_EXT_SIZE: u64 = 113_352_704;
+/// A pinned official google_apis_playstore image for one API
+/// level. All numbers measured from the downloaded image whose
+/// SHA-1 matches Google's sys-img repository XML pin; partition
+/// offsets/sizes parsed from the image's GPT + liblp metadata.
+pub struct PlayImage {
+    pub sdk: &'static str,
+    /// Human label, e.g. "Android 14（API 34）".
+    pub label: &'static str,
+    pub zip_name: &'static str,
+    pub zip_url: &'static str,
+    pub zip_size: u64,
+    /// SHA-1 from Google's sys-img repository XML.
+    pub zip_sha1: &'static str,
+    /// SHA-256 measured on the zip whose SHA-1 matches the pin.
+    pub zip_sha256: &'static str,
+    /// Partition filesystem: guest mount type + host magic check.
+    /// API 34 partitions are ext4, API 35 are erofs (measured).
+    pub fs_type: &'static str,
+    /// (guest path under /, sha256 in the Play image)
+    pub files: [(&'static str, &'static str); 5],
+    /// Total size of the five delta files (measured).
+    pub files_total: u64,
+    /// Slices in file order (system_ext sits before product).
+    pub slices: [Slice; 2],
+}
+
+impl PlayImage {
+    /// Guest free space required on /data: the largest slice
+    /// pushed plus the module it is copied into, plus headroom.
+    /// The slice is deleted right after its files are copied, so
+    /// peak is one slice + the module, never both slices + module.
+    pub fn guest_free_needed(&self) -> u64 {
+        let largest = self.slices.iter().map(|s| s.size).max().unwrap_or(0);
+        largest + self.files_total + 200 * 1024 * 1024
+    }
+    /// module.prop description line.
+    pub fn module_description(&self) -> String {
+        format!(
+            "Play Store five-file delta from Google official google_apis_playstore android-{} x86_64 image (systemless, beta.167)",
+            self.sdk
+        )
+    }
+}
+
+/// Official image: system-images;android-35;google_apis_playstore;x86_64 r09.
+pub const IMAGE_35: PlayImage = PlayImage {
+    sdk: "35",
+    label: "Android 15（API 35）",
+    zip_name: "x86_64-35_r09.zip",
+    zip_url: "https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-35_r09.zip",
+    zip_size: 1_762_061_559,
+    zip_sha1: "2f0054868e6aab3c098acd3decba17a82aed4176",
+    zip_sha256: "1fb5e5fd1c4b1b54bfe5558f6f361d6c10e13786acff630153e0542df356dfe6",
+    fs_type: "erofs",
+    files: [
+        ("product/priv-app/Phonesky/Phonesky.apk", "4d26dfb70aa712a474e9160c3fb11d01461d3b6cb30a4a9519201ba6696313dc"),
+        ("product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk", "1dfb9dd903cc34b62294f2887871f96c8490ac88eb5d063d7a5dff71365e7752"),
+        (
+            "system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk",
+            "238f306eb78193605bd5a72d4845a8ce635cda3fceebc4df077d5491481cc07b",
+        ),
+        (
+            "product/priv-app/PartnerSetupPrebuilt/PartnerSetupPrebuilt.apk",
+            "d0c767b858a3f5f9bb1b08f5df9d4f3ccc3268ab2faf34d41bbd56e4be954ff0",
+        ),
+        (
+            "product/etc/security/fsverity/play_store_fsi_cert.der",
+            "37aabd485044e3af6d84755268faf8392e226ca0d188be6a80335525ce0ec6ff",
+        ),
+    ],
+    files_total: 325_078_736,
+    slices: [
+        Slice { part: "system_ext", offset: 732_954_624, size: 113_352_704 },
+        Slice { part: "product", offset: 847_249_408, size: 1_294_381_056 },
+    ],
+};
+
+/// Official image: system-images;android-34;google_apis_playstore;x86_64 r14
+/// (beta.167; user api34 phone refused by the API-35-only gate).
+/// Partitions are ext4 (magic EF53 at 1080), not erofs.
+pub const IMAGE_34: PlayImage = PlayImage {
+    sdk: "34",
+    label: "Android 14（API 34）",
+    zip_name: "x86_64-34_r14.zip",
+    zip_url: "https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-34_r14.zip",
+    zip_size: 1_510_752_654,
+    zip_sha1: "01d32617fd1937e540faf8731d70cf50e35af854",
+    zip_sha256: "22e7797a7e14d346bc6ed867d84ed423beaf4364db567edaa97f85a99558cf80",
+    fs_type: "ext4",
+    files: [
+        ("product/priv-app/Phonesky/Phonesky.apk", "2616771999b1cde77fd000ae17a43784dded1f76b21ec12881137c84d5313dd2"),
+        ("product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk", "63aaf087cdfad32fd9eca45f36966afe2f44db7e125e099f3e344ca99cee13c2"),
+        (
+            "system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk",
+            "58999d24e4dbdde61f90b59a89c86edabc69e0908ddaaa2742091493d7e3b975",
+        ),
+        (
+            "product/priv-app/PartnerSetupPrebuilt/PartnerSetupPrebuilt.apk",
+            "20190a60924f36baae9ef9b7687691c445dd9a764b42c4751474293baf5ea15c",
+        ),
+        (
+            "product/etc/security/fsverity/play_store_fsi_cert.der",
+            "37aabd485044e3af6d84755268faf8392e226ca0d188be6a80335525ce0ec6ff",
+        ),
+    ],
+    files_total: 225_197_411,
+    slices: [
+        Slice { part: "system_ext", offset: 970_981_376, size: 162_566_144 },
+        Slice { part: "product", offset: 1_134_559_232, size: 1_955_037_184 },
+    ],
+};
+
+/// Version-aware image selection by guest ro.build.version.sdk.
+pub fn image_for_sdk(sdk: &str) -> Option<&'static PlayImage> {
+    match sdk.trim() {
+        "34" => Some(&IMAGE_34),
+        "35" => Some(&IMAGE_35),
+        _ => None,
+    }
+}
 
 pub const GUEST_DIR: &str = "/data/local/tmp/laiyu-playstore";
 
@@ -123,8 +219,8 @@ pub enum PlayDecision {
 }
 
 /// Decide what a click does. A real store always wins (open it);
-/// install only on the pinned android-35 x86_64 google_apis image
-/// (Play services present proves the google_apis family).
+/// install only on a pinned android-34/35 x86_64 google_apis
+/// image (Play services present proves the google_apis family).
 pub fn decide(
     vending: &VendingState,
     abi: &str,
@@ -137,7 +233,7 @@ pub fn decide(
     if abi.trim() != SUPPORTED_ABI {
         return PlayDecision::UnsupportedAbi;
     }
-    if sdk.trim() != SUPPORTED_SDK {
+    if image_for_sdk(sdk).is_none() {
         return PlayDecision::UnsupportedSdk;
     }
     if !gms_present {
@@ -146,42 +242,19 @@ pub fn decide(
     PlayDecision::Install
 }
 
-/// One partition slice of system.img, extracted host-side and
-/// pushed on its own so the guest never holds the whole image.
-pub struct Slice {
-    pub part: &'static str,
-    pub offset: u64,
-    pub size: u64,
-}
-
-/// Slices in file order (system_ext sits before product).
-pub const SLICES: [Slice; 2] = [
-    Slice { part: "system_ext", offset: SYSTEM_EXT_OFFSET, size: SYSTEM_EXT_SIZE },
-    Slice { part: "product", offset: PRODUCT_OFFSET, size: PRODUCT_SIZE },
-];
-
-/// Total size of the five delta files in the r09 Play image
-/// (measured 2026-12-23 from the extracted image; hashes above).
-pub const PLAY_FILES_TOTAL: u64 = 325_078_736;
-
-/// Guest free space required on /data: the largest slice pushed
-/// plus the module it is copied into, plus headroom. The slice is
-/// deleted right after its files are copied, so peak is one slice
-/// + the ~0.33 GB module, never both slices + module.
-pub const GUEST_FREE_NEEDED: u64 =
-    PRODUCT_SIZE + PLAY_FILES_TOTAL + 200 * 1024 * 1024;
-
 /// Magisk module identity (beta.152 systemless route).
 pub const MODULE_ID: &str = "laiyu_playstore";
 pub const MODULE_DIR: &str = "/data/adb/modules/laiyu_playstore";
 pub const MODULE_UPDATE_DIR: &str = "/data/adb/modules_update/laiyu_playstore";
-pub const MODULE_VERSION_CODE: u32 = 1;
+pub const MODULE_VERSION_CODE: u32 = 2;
 
-/// module.prop for the Play module.
-pub fn module_prop() -> String {
+/// module.prop for the Play module (version-aware description).
+pub fn module_prop(image: &PlayImage) -> String {
     format!(
-        "id={}\nname=Laiyu Play Store\nversion=1.0\nversionCode={}\nauthor=Laiyu\ndescription=Play Store five-file delta from Google official google_apis_playstore android-35 x86_64 r09 image (systemless, beta.152)\n",
-        MODULE_ID, MODULE_VERSION_CODE
+        "id={}\nname=Laiyu Play Store\nversion=1.1\nversionCode={}\nauthor=Laiyu\ndescription={}\n",
+        MODULE_ID,
+        MODULE_VERSION_CODE,
+        image.module_description()
     )
 }
 
@@ -307,11 +380,28 @@ pub fn parse_reg_proxy(output: &str) -> Option<String> {
     }
 }
 
-/// EROFS superblock magic (0xE0F5E1E2, little-endian) sits at
-/// offset 1024 of each partition slice; checking it host-side
-/// catches a changed image layout before anything is pushed.
-pub fn erofs_magic_ok(slice_head: &[u8]) -> bool {
-    slice_head.len() >= 1028 && slice_head[1024..1028] == [0xE2, 0xE1, 0xF5, 0xE0]
+/// Partition filesystem magic check, host-side, catches a
+/// changed image layout before anything is pushed. EROFS
+/// superblock magic (0xE0F5E1E2, little-endian) at offset 1024
+/// (API 35); ext4 magic 0xEF53 at offset 1080 (API 34).
+pub fn fs_magic_ok(image: &PlayImage, slice_head: &[u8]) -> bool {
+    match image.fs_type {
+        "erofs" => {
+            slice_head.len() >= 1028 && slice_head[1024..1028] == [0xE2, 0xE1, 0xF5, 0xE0]
+        }
+        "ext4" => slice_head.len() >= 1082 && slice_head[1080..1082] == [0x53, 0xEF],
+        _ => false,
+    }
+}
+
+/// Guest mount options for a partition slice. ext4 read-only
+/// mounts must not replay the journal (noload); erofs is
+/// read-only by construction.
+pub fn mount_options(image: &PlayImage) -> &'static str {
+    match image.fs_type {
+        "ext4" => "ro,noload",
+        _ => "ro",
+    }
 }
 
 /// Stream `reader` (the zip's system.img entry) once, writing only
@@ -403,16 +493,16 @@ pub fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
 /// context, and syncs. No verity, remount, or overlay is touched:
 /// that route is dead on this image (beta.151 real-device
 /// failure). Every failure prints `FAIL[stage]: reason`.
-pub fn guest_script() -> String {
+pub fn guest_script(image: &PlayImage) -> String {
     let mut files = String::new();
-    for (path, hash) in PLAY_FILES.iter() {
+    for (path, hash) in image.files.iter() {
         files.push_str(&format!("{} {}\n", path, hash));
     }
     format!(
         r#"#!/system/bin/sh
-# Laiyu Play Store install (beta.152): five files from Google's
-# official google_apis_playstore android-35 x86_64 r09 image,
-# hash-verified in-guest, packaged as a Magisk systemless module.
+# Laiyu Play Store install (beta.167): five files from Google's
+# official google_apis_playstore image for this phone's API
+# level, hash-verified in-guest, packaged as a Magisk module.
 W={guest}
 MOD=$W/module
 FILES="
@@ -441,9 +531,9 @@ install_part() {{
   stage "挂载 $part 分区镜像"
   mkdir -p "$mnt" || die "写入" "无法创建挂载点 $mnt"
   lp=$(losetup -f -s -r "$img" 2>&1) || die "写入" "losetup $part 失败：$lp"
-  if ! mount -t erofs -o ro "$lp" "$mnt" 2>&1; then
+  if ! mount -t {fs_type} -o {mount_opts} "$lp" "$mnt" 2>&1; then
     losetup -d "$lp" 2>/dev/null
-    die "写入" "mount erofs $part 失败（见上方输出）"
+    die "写入" "mount {fs_type} $part 失败（见上方输出）"
   fi
   echo "$FILES" | grep "^$part/" > $W/files-$part.txt
   stage "校验 $part 文件哈希"
@@ -516,7 +606,9 @@ esac
 "#,
         guest = GUEST_DIR,
         files = files,
-        prop = module_prop(),
+        prop = module_prop(image),
+        fs_type = image.fs_type,
+        mount_opts = mount_options(image),
         mod_id = MODULE_ID,
         mod_dir = MODULE_DIR,
         mod_update_dir = MODULE_UPDATE_DIR,
@@ -1539,10 +1631,26 @@ mod tests {
             decide(&VendingState::StubOnly, "arm64-v8a", "35", true),
             PlayDecision::UnsupportedAbi
         );
+        // beta.167: API 34 installs (user api34 phone), API 33 not.
         assert_eq!(
             decide(&VendingState::StubOnly, "x86_64", "34", true),
+            PlayDecision::Install
+        );
+        assert_eq!(
+            decide(&VendingState::Absent, "x86_64", "34", true),
+            PlayDecision::Install
+        );
+        assert_eq!(
+            decide(&VendingState::StubOnly, "x86_64", "33", true),
             PlayDecision::UnsupportedSdk
         );
+        assert_eq!(
+            decide(&VendingState::StubOnly, "x86_64", "34", false),
+            PlayDecision::NoPlayServices
+        );
+        assert!(image_for_sdk("34").is_some());
+        assert!(image_for_sdk("35").is_some());
+        assert!(image_for_sdk("36").is_none());
         assert_eq!(
             decide(&VendingState::StubOnly, "x86_64", "35", false),
             PlayDecision::NoPlayServices
@@ -1590,20 +1698,35 @@ mod tests {
 
     #[test]
     fn guest_script_carries_pins_and_paths() {
-        let s = guest_script();
-        for (path, hash) in PLAY_FILES.iter() {
-            assert!(s.contains(path), "script missing {}", path);
-            assert!(s.contains(hash), "script missing hash for {}", path);
-            assert_eq!(hash.len(), 64, "pin for {} not sha256", path);
+        for image in [&IMAGE_34, &IMAGE_35] {
+            let s = guest_script(image);
+            for (path, hash) in image.files.iter() {
+                assert!(s.contains(path), "script missing {}", path);
+                assert!(s.contains(hash), "script missing hash for {}", path);
+                assert_eq!(hash.len(), 64, "pin for {} not sha256", path);
+            }
+            assert!(s.contains("LicenseChecker"));
+            assert!(s.contains("install-system_ext"));
+            assert!(s.contains("install-product"));
+            assert!(s.contains("FAIL["));
+            assert!(!s.contains("-S "), "guest script must not use losetup -S");
+            assert!(
+                s.contains(&format!("mount -t {} -o {}", image.fs_type, mount_options(image))),
+                "script must mount {} slices as {}",
+                image.sdk,
+                image.fs_type
+            );
+            assert_ne!(image.slices[0].offset, 0);
+            assert_ne!(image.slices[1].offset, 0);
+            assert!(image.slices[0].offset + image.slices[0].size <= image.slices[1].offset);
+            assert_eq!(image.zip_sha256.len(), 64);
+            assert_eq!(image.zip_sha1.len(), 40);
         }
-        assert!(s.contains("LicenseChecker"));
-        assert!(s.contains("install-system_ext"));
-        assert!(s.contains("install-product"));
-        assert!(s.contains("FAIL["));
-        assert!(!s.contains("-S "), "guest script must not use losetup -S");
-        assert_ne!(PRODUCT_OFFSET, 0);
-        assert_ne!(SYSTEM_EXT_OFFSET, 0);
-        assert!(SLICES[0].offset + SLICES[0].size <= SLICES[1].offset);
+        // API 34 partitions are ext4, API 35 erofs (measured).
+        assert_eq!(IMAGE_34.fs_type, "ext4");
+        assert_eq!(IMAGE_35.fs_type, "erofs");
+        assert!(guest_script(&IMAGE_34).contains("ro,noload"));
+        assert!(!guest_script(&IMAGE_35).contains("noload"));
     }
 
     #[test]
@@ -1622,13 +1745,16 @@ mod tests {
             ),
             "system/system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk"
         );
-        for (path, _) in PLAY_FILES.iter() {
-            assert!(module_rel_path(path).starts_with("system/"));
+        for image in [&IMAGE_34, &IMAGE_35] {
+            for (path, _) in image.files.iter() {
+                assert!(module_rel_path(path).starts_with("system/"));
+            }
         }
-        let prop = module_prop();
+        let prop = module_prop(&IMAGE_34);
+        assert!(prop.contains("android-34"));
         assert!(prop.contains(&format!("id={}", MODULE_ID)));
         assert!(prop.contains(&format!("versionCode={}", MODULE_VERSION_CODE)));
-        let s = guest_script();
+        let s = guest_script(&IMAGE_35);
         assert!(s.contains(".replace"), "stub must be hidden via .replace");
         assert!(s.contains(MODULE_DIR), "script must direct-install to modules/");
         assert!(s.contains("prepare"));
@@ -1644,10 +1770,13 @@ mod tests {
 
     #[test]
     fn guest_space_preflight_covers_slice_plus_module() {
-        // Peak guest usage: product slice + assembled module.
-        assert!(GUEST_FREE_NEEDED >= PRODUCT_SIZE + PLAY_FILES_TOTAL);
-        assert!(PLAY_FILES_TOTAL > 300 * 1024 * 1024);
-        assert!(PLAY_FILES_TOTAL < 400 * 1024 * 1024);
+        // Peak guest usage: largest slice + assembled module.
+        for image in [&IMAGE_34, &IMAGE_35] {
+            let largest = image.slices.iter().map(|s| s.size).max().unwrap();
+            assert!(image.guest_free_needed() >= largest + image.files_total);
+            assert!(image.files_total > 200 * 1024 * 1024);
+            assert!(image.files_total < 400 * 1024 * 1024);
+        }
     }
 
     #[test]
@@ -1680,12 +1809,18 @@ mod tests {
     }
 
     #[test]
-    fn erofs_magic_check() {
+    fn fs_magic_check() {
         let mut head = vec![0u8; 2048];
-        assert!(!erofs_magic_ok(&head));
+        assert!(!fs_magic_ok(&IMAGE_35, &head));
+        assert!(!fs_magic_ok(&IMAGE_34, &head));
         head[1024..1028].copy_from_slice(&[0xE2, 0xE1, 0xF5, 0xE0]);
-        assert!(erofs_magic_ok(&head));
-        assert!(!erofs_magic_ok(&head[..100]));
+        assert!(fs_magic_ok(&IMAGE_35, &head));
+        assert!(!fs_magic_ok(&IMAGE_34, &head), "erofs head is not ext4");
+        assert!(!fs_magic_ok(&IMAGE_35, &head[..100]));
+        let mut head34 = vec![0u8; 2048];
+        head34[1080..1082].copy_from_slice(&[0x53, 0xEF]);
+        assert!(fs_magic_ok(&IMAGE_34, &head34));
+        assert!(!fs_magic_ok(&IMAGE_35, &head34), "ext4 head is not erofs");
     }
 
     #[test]

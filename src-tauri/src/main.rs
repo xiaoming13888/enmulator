@@ -2692,9 +2692,30 @@ fn root_with_magisk_inner(
         ),
     );
 
-    // 3. Guest must be booted; identify its ABI.
+    // 3. Guest must be booted; identify its ABI. beta.167:
+    // wait for the post-boot identity re-apply thread too
+    // (adb root/remount/resetprop), like Play install does —
+    // patching a fresh API 34 phone raced that thread.
+    if !wait_boot_identity_done(&id, 180) {
+        return Err(fail(
+            "手机身份自动恢复超过 3 分钟未完成，已停止 Magisk Root 以免冲突。稍后在手机运行中再次点击「Magisk Root」即可（不要先停机）。"
+                .into(),
+        ));
+    }
     if let Err(e) = wait_boot_completed_logged(&sdk_path, &serial, 180, &log_path) {
         return Err(fail(e));
+    }
+    // Record the API level: API 34 and API 35 take the same
+    // Magisk ramdisk route (beta.167); no API gate here.
+    if let Ok(out) = magisk_root::adb(
+        &sdk_path, &serial,
+        &["shell", "getprop ro.build.version.sdk; getprop ro.build.type; getprop ro.build.version.release"],
+        std::time::Duration::from_secs(20), &log_path,
+    ) {
+        magisk_root::log_line(
+            &log_path,
+            &format!("[step] 手机 Android API/类型/版本：{}", out.stdout.trim().replace('\n', " / ")),
+        );
     }
     let abi_out = match magisk_root::adb_ok(
         &sdk_path,
@@ -3621,7 +3642,7 @@ fn install_play_store_blocking(
         }
         play_store::PlayDecision::UnsupportedSdk => {
             return Err(play_store::stage_err("检查", &format!(
-                "这台手机是 Android API {}，一键安装 Play 商店目前只支持 Android 15（API 35）的 google_apis 镜像。",
+                "这台手机是 Android API {}，一键安装 Play 商店目前只支持 Android 14（API 34）与 Android 15（API 35）的 google_apis 镜像。",
                 sdk.trim()
             )));
         }
@@ -3631,6 +3652,12 @@ fn install_play_store_blocking(
         }
         play_store::PlayDecision::Install => {}
     }
+    // beta.167: version-aware official image (API 34 ext4 /
+    // API 35 erofs); decide() already proved it exists.
+    let image = play_store::image_for_sdk(&sdk).ok_or_else(|| {
+        play_store::stage_err("检查", "无法为这台手机的 Android 版本选择 Play 镜像。")
+    })?;
+    progress("检查", &format!("这台手机是 {}，使用对应官方 Play 镜像…", image.label));
     // beta.152: the systemless module route needs Magisk (the
     // writable-system overlay route is dead on this image).
     if !fingerprint::has_magisk_retry(&sdk_path, &serial) {
@@ -3641,11 +3668,11 @@ fn install_play_store_blocking(
     // before downloading 1.7 GB, not after a failed push.
     let df_out = shell(&serial, "df -k /data");
     if let Some(free) = play_store::parse_df_avail_bytes(&df_out) {
-        if free < play_store::GUEST_FREE_NEEDED {
+        if free < image.guest_free_needed() {
             return Err(play_store::stage_err("检查", &format!(
                 "手机数据盘可用空间不足：可用 {:.2} GB，需要至少 {:.2} GB（临时存放分区镜像与 Play 模块）。请清理手机应用数据或用更大容量重建手机后再试。df 输出：\n{}",
                 free as f64 / 1e9,
-                play_store::GUEST_FREE_NEEDED as f64 / 1e9,
+                image.guest_free_needed() as f64 / 1e9,
                 df_out.trim()
             )));
         }
@@ -3660,20 +3687,20 @@ fn install_play_store_blocking(
     // beta.147-149 left a whole extracted system.img in the cache;
     // reclaim its ~2.1 GB before the disk-space preflight.
     let _ = std::fs::remove_file(cache.join("system.img"));
-    let zip_path = cache.join(play_store::IMAGE_ZIP_NAME);
+    let zip_path = cache.join(image.zip_name);
     let zip_ok = zip_path.exists()
         && std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0)
-            == play_store::IMAGE_ZIP_SIZE
+            == image.zip_size
         && play_store::sha256_file_hex(&zip_path)
-            .map(|h| h == play_store::IMAGE_ZIP_SHA256)
+            .map(|h| h == image.zip_sha256)
             .unwrap_or(false);
     if !zip_ok {
-        let part = cache.join(format!("{}.part", play_store::IMAGE_ZIP_NAME));
+        let part = cache.join(format!("{}.part", image.zip_name));
         // Host disk preflight: remaining download + both slices.
         let part_size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let slices_total: u64 = play_store::SLICES.iter().map(|s| s.size).sum();
-        let needed = play_store::IMAGE_ZIP_SIZE
-            .saturating_sub(part_size.min(play_store::IMAGE_ZIP_SIZE))
+        let slices_total: u64 = image.slices.iter().map(|s| s.size).sum();
+        let needed = image.zip_size
+            .saturating_sub(part_size.min(image.zip_size))
             + slices_total
             + 200 * 1024 * 1024;
         if let Some(free) = play_store::free_space_bytes(&cache) {
@@ -3686,7 +3713,7 @@ fn install_play_store_blocking(
                 )));
             }
         }
-        progress("下载", "下载 Google 官方 Play 镜像（约 1.7 GB，支持断点续传）…");
+        progress("下载", &format!("下载 Google 官方 Play 镜像 {}（约 {:.1} GB，支持断点续传）…", image.label, image.zip_size as f64 / 1e9));
         // curl ignores the Windows system proxy; pass it explicitly
         // when no proxy env vars are set (common Clash/v2ray setup).
         let proxy = if std::env::var("https_proxy").is_ok()
@@ -3701,7 +3728,7 @@ fn install_play_store_blocking(
         let mut downloaded = false;
         for attempt in 1..=5 {
             let cur = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            let resume = match play_store::download_plan(cur, play_store::IMAGE_ZIP_SIZE) {
+            let resume = match play_store::download_plan(cur, image.zip_size) {
                 play_store::DownloadPlan::Fresh => false,
                 play_store::DownloadPlan::ResumeFrom(n) => {
                     progress("下载", &format!(
@@ -3728,7 +3755,7 @@ fn install_play_store_blocking(
                 cmd.args(["--proxy", p]);
             }
             let out = cmd
-                .args(["-o", &part.to_string_lossy(), play_store::IMAGE_ZIP_URL])
+                .args(["-o", &part.to_string_lossy(), image.zip_url])
                 .output();
             match out {
                 Ok(o) if o.status.success() => {
@@ -3764,7 +3791,7 @@ fn install_play_store_blocking(
         let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let hash = play_store::sha256_file_hex(&part)
             .map_err(|e| play_store::stage_err("校验", &e))?;
-        if size != play_store::IMAGE_ZIP_SIZE || hash != play_store::IMAGE_ZIP_SHA256 {
+        if size != image.zip_size || hash != image.zip_sha256 {
             let _ = std::fs::remove_file(&part);
             return Err(play_store::stage_err("校验", &format!(
                 "Play 镜像校验失败（大小 {}，SHA-256 {}），已删除下载文件，未对手机做任何修改。请重新点击下载。",
@@ -3779,9 +3806,9 @@ fn install_play_store_blocking(
 
     // ── Stage: 解压 (stream only the two partition slices) ──
     progress("解压", "提取 product / system_ext 分区…");
-    let slice_paths: Vec<PathBuf> = play_store::SLICES
+    let slice_paths: Vec<PathBuf> = image.slices
         .iter()
-        .map(|s| cache.join(format!("{}.img", s.part)))
+        .map(|s| cache.join(format!("{}-{}.img", s.part, image.sdk)))
         .collect();
     {
         let file = std::fs::File::open(&zip_path)
@@ -3801,10 +3828,10 @@ fn install_play_store_blocking(
             .iter_mut()
             .map(|f| f as &mut dyn std::io::Write)
             .collect();
-        play_store::extract_slices(&mut entry, &play_store::SLICES, &mut writers)
+        play_store::extract_slices(&mut entry, &image.slices, &mut writers)
             .map_err(|e| play_store::stage_err("解压", &format!("提取分区失败（磁盘空间不足？）：{}", e)))?;
     }
-    for (slice, path) in play_store::SLICES.iter().zip(slice_paths.iter()) {
+    for (slice, path) in image.slices.iter().zip(slice_paths.iter()) {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if size != slice.size {
             return Err(play_store::stage_err("解压", &format!(
@@ -3817,10 +3844,10 @@ fn install_play_store_blocking(
         let read = std::fs::File::open(path)
             .and_then(|mut f| f.read(&mut head))
             .unwrap_or(0);
-        if !play_store::erofs_magic_ok(&head[..read]) {
+        if !play_store::fs_magic_ok(image, &head[..read]) {
             return Err(play_store::stage_err("解压", &format!(
-                "{} 分区不是预期的 erofs 文件系统（魔数不匹配），镜像布局可能已变化，未对手机做任何修改。",
-                slice.part
+                "{} 分区不是预期的 {} 文件系统（魔数不匹配），镜像布局可能已变化，未对手机做任何修改。",
+                slice.part, image.fs_type
             )));
         }
     }
@@ -3833,7 +3860,7 @@ fn install_play_store_blocking(
     // enforcing, partitions Permission denied).
     progress("写入", "组装 Play 模块（Magisk systemless，不动系统分区）…");
     let script_path = cache.join("playstore.sh");
-    std::fs::write(&script_path, play_store::guest_script())
+    std::fs::write(&script_path, play_store::guest_script(image))
         .map_err(|e| play_store::stage_err("推送", &format!("写安装脚本失败：{}", e)))?;
     let _ = shell(&serial, &format!("mkdir -p {}", play_store::GUEST_DIR));
     adb_bridge::push(
@@ -3864,7 +3891,7 @@ fn install_play_store_blocking(
             play_store::tail_lines(&install_log, 20)
         )));
     }
-    for (slice, path) in play_store::SLICES.iter().zip(slice_paths.iter()) {
+    for (slice, path) in image.slices.iter().zip(slice_paths.iter()) {
         progress("推送", &format!(
             "推送 {} 分区（{:.2} GB）到手机…",
             slice.part,
@@ -3908,10 +3935,10 @@ fn install_play_store_blocking(
     progress("校验", "复查模块内 5 个文件与占位应用…");
     let (_ok, status_out) = run_root("status");
     let play_lines = status_out.matches("play    system/").count();
-    if play_lines != 5 || !status_out.contains("hidden  /product/app/LicenseChecker") {
+    if play_lines != image.files.len() || !status_out.contains("hidden  /product/app/LicenseChecker") {
         return Err(play_store::stage_err("校验", &format!(
-            "Play 模块已装入但状态校验不完整（play 文件 {}/5），已停止自动重启。请把这条发给开发者：\n{}\n写入输出：\n{}",
-            play_lines,
+            "Play 模块已装入但状态校验不完整（play 文件 {}/{}），已停止自动重启。请把这条发给开发者：\n{}\n写入输出：\n{}",
+            play_lines, image.files.len(),
             status_out.trim(),
             play_store::tail_lines(&install_log, 20)
         )));
@@ -3935,7 +3962,8 @@ fn install_play_store_blocking(
         let fix_summary = apply_play_sign_in_fix(&sdk_path, &serial);
         let _ = shell(&serial, "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1");
         Ok(format!(
-            "Play 商店已安装（Magisk 模块，5 个文件哈希校验通过{}），手机已自动重启，图标应已出现在应用列表，已为你打开。{} 注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。",
+            "Play 商店已安装（{}，Magisk 模块，5 个文件哈希校验通过{}），手机已自动重启，图标应已出现在应用列表，已为你打开。{} 注意：这台手机未经 Play Protect 认证，登录若被拒，需把 GSF ID 注册到 google.com/android/uncertified 后再重启登录；Play Integrity 校验大概率不通过。",
+            image.label,
             if version.trim().is_empty() {
                 String::new()
             } else {

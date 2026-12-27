@@ -242,7 +242,7 @@ export default function QuickActions({
         <button
           className={btnClass('magisk')}
           onClick={handleMagiskRoot}
-          title="用内置 Magisk 30.6 给这台手机 Root：请在手机运行中点击（不要先停机），会自动冷启动并验证。Root 只对这台手机、且只在从 LaiyuPhone 启动时生效；外部启动（如 Android Studio）没有 Root。"
+          title="用内置 Magisk 30.6 给这台手机 Root（Android 14 API 34 / Android 15 API 35 同路线）：请在手机运行中点击（不要先停机），会在运行中打补丁、自动冷启动并验证 su。Root 只对这台手机、且只在从 LaiyuPhone 启动时生效；外部启动（如 Android Studio）没有 Root。"
         >
           <span className="qa-btn-icon">🧲</span> Magisk Root
         </button>
@@ -291,7 +291,7 @@ export default function QuickActions({
           className={btnClass('play_store')}
           onClick={handleInstallPlayStore}
           disabled={states['play_store'] === 'loading'}
-          title="一键安装 Play 商店到这台运行中的手机（Android 15 x86_64 google_apis 镜像）：首次点击下载 Google 官方 Play 镜像约 1.7 GB 并校验哈希，把商店写入系统分区，重启手机后生效；已安装时点击直接打开。需要 Magisk Root 或 adb root。手机未经 Play Protect 认证，登录可能需注册 GSF ID。"
+          title="一键安装 Play 商店到这台运行中的手机（Android 14 API 34 / Android 15 API 35 x86_64 google_apis 镜像）：首次点击下载对应版本 Google 官方 Play 镜像约 1.5–1.7 GB 并校验哈希，装入 Magisk 模块并自动重启生效；已安装时点击直接打开。需要先完成 Magisk Root。手机未经 Play Protect 认证，登录可能需注册 GSF ID。"
         >
           <span className="qa-btn-icon">🛍️</span>
           {states['play_store'] === 'loading' ? '安装 Play 商店中…' : '安装 Play 商店'}

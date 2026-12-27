@@ -28,6 +28,14 @@
 //!
 //! Revoking root = start without `-ramdisk` (see
 //! `remove_magisk_root` in main.rs); the patched file is kept.
+//!
+//! API levels: the same route serves Android 14 (API 34) and
+//! Android 15 (API 35) google_apis x86_64 phones — both stock
+//! ramdisks are lz4_legacy two-archive cpio (generic + vendor
+//! first_stage_ramdisk/fstab.ranchu, no /sdcard entry), verified
+//! by host-side patch simulation on the official r14 images
+//! (beta.167, user api34 phone could not one-click Root). No
+//! API-level gate: Magisk 30.6 patches both.
 
 use crate::paths;
 use crate::sdk;
@@ -955,13 +963,23 @@ impl BootEvidence {
         }
     }
     /// EnvFix (adb root environment build) is meaningful when
-    /// magiskinit actually ran. beta.136 evidence: the user's
-    /// google_apis image reports ro.build.type=user (not
+    /// the patched ramdisk was adopted. beta.136 evidence: the
+    /// user's google_apis image reports ro.build.type=user (not
     /// userdebug), so the old userdebug gate silently skipped
     /// EnvFix; whether adb root works is decided by trying it
     /// (Play Store images refuse, google_apis allows).
+    /// beta.167: also apply when the ramdisk was adopted but
+    /// logcat is silent (RamdiskAdoptedInconclusive) — on a
+    /// slower API 34 boot the magiskinit log lines can rotate
+    /// out of the logcat buffer before evidence collection, and
+    /// building /data/adb/magisk is idempotent; only a truly
+    /// bypassed ramdisk (no traces at all) skips EnvFix.
     pub fn envfix_applicable(&self) -> bool {
-        self.verdict() == BootEvidenceVerdict::MagiskinitAbandoned
+        matches!(
+            self.verdict(),
+            BootEvidenceVerdict::MagiskinitAbandoned
+                | BootEvidenceVerdict::RamdiskAdoptedInconclusive
+        )
     }
     /// One verdict line for the summary block / dialog.
     pub fn summary_line(&self) -> String {
@@ -2062,7 +2080,9 @@ mod tests {
             ..BootEvidence::default()
         };
         assert_eq!(adopted.verdict(), BootEvidenceVerdict::RamdiskAdoptedInconclusive);
-        assert!(!adopted.envfix_applicable());
+        // beta.167: adopted-but-silent also EnvFixes (API 34 slow
+        // boot can rotate magiskinit lines out of logcat).
+        assert!(adopted.envfix_applicable());
     }
 
     #[test]
