@@ -4083,8 +4083,19 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     )
     .map(|v| v.trim() == "1")
     .unwrap_or(false);
+    // beta.168: Gmail installed -> Google app stays enabled
+    // (beta.159 disabling it is a Gmail flash-exit suspect).
+    let gmail_installed = adb_bridge::shell(
+        sdk_path,
+        serial,
+        &format!("pm path {}", play_store::GMAIL_PACKAGE),
+    )
+    .map(|v| v.contains("package:"))
+    .unwrap_or(false);
     let mut webview_selected = false;
-    for cmd in play_store::sign_in_fix_commands() {
+    let mut fix_commands = play_store::sign_in_fix_commands();
+    fix_commands.extend(play_store::velvet_fix_commands(gmail_installed));
+    for cmd in fix_commands {
         if pin_cleared
             && (cmd.contains("lockscreen.disabled 0")
                 || cmd.contains("locksettings set-disabled false"))
@@ -4116,7 +4127,7 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     } else {
         ensure_fallback_pin(sdk_path, serial)
     };
-    let summary = play_store::sign_in_fix_summary(&pin, webview_selected);
+    let summary = play_store::sign_in_fix_summary(&pin, webview_selected, gmail_installed);
     eprintln!("[Play登录修复] {}", summary);
     summary
 }
@@ -4321,6 +4332,138 @@ fn play_sign_in_diagnostics_blocking(
         diag_secure,
         stuck,
         &summary,
+        &if written {
+            log_path.display().to_string()
+        } else {
+            format!("{}（写入失败）", log_path.display())
+        },
+    ))
+}
+
+/// beta.168 Gmail flash-exit repair + diagnostics: capture
+/// Gmail/GMS/WebView/Google-app state, apply the repair
+/// (enable + select WebView, re-enable Google app, cache-only
+/// clears — account data untouched), relaunch Gmail and
+/// verify it resumed; second stage clears Play-services
+/// caches and retries. Full evidence to gmail-diagnostics.log.
+#[tauri::command]
+async fn gmail_repair_diagnostics(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    store: tauri::State<'_, Arc<DeviceStore>>,
+    id: String,
+) -> Result<String, String> {
+    let config = config.inner().clone();
+    let store = store.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        gmail_repair_diagnostics_blocking(&config, &store, &id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("Gmail 修复内部错误（已拦截）：{}", e)),
+    }
+}
+
+fn gmail_repair_diagnostics_blocking(
+    config: &Arc<Mutex<Config>>,
+    store: &Arc<DeviceStore>,
+    id: &str,
+) -> Result<String, String> {
+    let dev = store.get(id).ok_or("未找到这台手机")?;
+    if dev.status != "running" || dev.port == 0 {
+        return Err("请先启动手机，再点「Gmail 闪退修复」".into());
+    }
+    let sdk_path = PathBuf::from(
+        config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
+    );
+    let serial = format!("emulator-{}", dev.port);
+    if !adb_bridge::wait_ready(&sdk_path, &serial, 10) {
+        return Err(format!(
+            "无法通过 adb 连接这台手机（serial {}），请确认手机已启动完成。",
+            serial
+        ));
+    }
+    let sh = |cmd: &str| adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
+    let mut report = String::new();
+    report.push_str("=== Gmail 闪退修复前状态 ===\n");
+    for cmd in play_store::diagnostics_commands() {
+        if cmd == "dumpsys window windows" {
+            continue; // huge; focus lines captured via grep variant
+        }
+        let out = sh(cmd);
+        let shown = if cmd.starts_with("logcat") {
+            play_store::filter_sign_in_logcat(&out, 60)
+        } else {
+            play_store::tail_lines(&out, 25)
+        };
+        report.push_str(&format!("\n--- {} ---\n{}\n", cmd, shown.trim()));
+    }
+    let gmail_path = sh(&format!("pm path {}", play_store::GMAIL_PACKAGE));
+    let installed = gmail_path.contains("package:");
+    let version = play_store::parse_package_version(
+        &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)),
+    );
+    let device_dir = store.devices_dir.join(id);
+    let _ = std::fs::create_dir_all(&device_dir);
+    let log_path = device_dir.join("gmail-diagnostics.log");
+    if !installed {
+        let _ = std::fs::write(&log_path, &report);
+        return Ok(play_store::gmail_summary(
+            false, None, None, &play_store::GmailLaunch::NotRunning, false, "",
+            &log_path.display().to_string(),
+        ));
+    }
+    // Stage 1 repair + relaunch + verify.
+    let run = |cmds: Vec<String>, report: &mut String| {
+        for cmd in cmds {
+            let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial, &cmd)
+                .unwrap_or((false, String::new()));
+            eprintln!("[Gmail修复] {} -> ok={}", cmd, ok);
+            report.push_str(&format!(
+                "\n[修复] {} -> ok={} {}\n",
+                cmd, ok, play_store::tail_lines(&out, 2).replace('\n', " | ")
+            ));
+        }
+    };
+    let launch_and_check = |report: &mut String| -> play_store::GmailLaunch {
+        let _ = adb_bridge::shell_full(&sdk_path, &serial, &play_store::gmail_launch_command());
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+        let top = sh("dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'");
+        let pid = sh(&format!("pidof {}", play_store::GMAIL_PACKAGE));
+        report.push_str(&format!(
+            "\n[启动校验] top={} pid={}\n",
+            play_store::tail_lines(&top, 3).replace('\n', " | "),
+            pid.trim()
+        ));
+        play_store::gmail_launch_verdict(&top, &pid)
+    };
+    report.push_str("\n=== 第一阶段修复 ===\n");
+    run(play_store::gmail_repair_commands(), &mut report);
+    let mut launch = launch_and_check(&mut report);
+    let mut second_stage = false;
+    if launch != play_store::GmailLaunch::Resumed {
+        second_stage = true;
+        report.push_str("\n=== 第二阶段修复（清 Play 服务缓存后重试）===\n");
+        run(play_store::gmail_second_stage_commands(), &mut report);
+        launch = launch_and_check(&mut report);
+    }
+    let webview_dump = sh("dumpsys webviewupdate");
+    let webview = play_store::parse_current_webview(&webview_dump);
+    report.push_str(&format!("\n--- 修复后 dumpsys webviewupdate ---\n{}\n",
+        play_store::tail_lines(&webview_dump, 25)));
+    let logcat = sh("logcat -d -t 400");
+    let crash = play_store::extract_crash_excerpt(&logcat, 6);
+    report.push_str(&format!("\n--- 崩溃线索 ---\n{}\n", crash));
+    report.push_str(&format!("\n--- 过滤日志 ---\n{}\n",
+        play_store::filter_sign_in_logcat(&logcat, 60)));
+    let written = std::fs::write(&log_path, &report).is_ok();
+    Ok(play_store::gmail_summary(
+        true,
+        version.as_deref(),
+        webview.as_deref(),
+        &launch,
+        second_stage,
+        &crash,
         &if written {
             log_path.display().to_string()
         } else {
@@ -5319,6 +5462,7 @@ fn main() {
             install_imei_module,
             install_play_store,
             play_sign_in_diagnostics,
+            gmail_repair_diagnostics,
             play_enter_fallback_pin,
             play_clear_lock_credential,
             play_fingerprint_auth,

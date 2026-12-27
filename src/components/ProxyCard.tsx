@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ClipboardEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { parseProxyPaste, type ParsedProxy } from '../utils/proxyParse';
 
 interface Props {
   device_id: string;
@@ -103,6 +104,41 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
     if (s === 'done' || s === 'error') setTimeout(() => mark(key, 'idle'), 2500);
   };
 
+  // beta.168: pasting a whole proxy string (host:port:user:pass,
+  // user:pass@host:port, socks5://… etc.) into any proxy field
+  // auto-fills protocol/host/port/username/password. A paste
+  // that is not a recognisable proxy (lone password, plain host)
+  // falls through to normal manual entry untouched.
+  const applyParsedProxy = (parsed: ParsedProxy) => {
+    if (parsed.kind) setProxyKind(parsed.kind);
+    setProxyHost(parsed.host);
+    setProxyPort(String(parsed.port));
+    setProxyUser(parsed.username ?? '');
+    setProxyPass(parsed.password ?? '');
+    if (parsed.password) setHasPassword(false);
+    setMsg('已自动识别代理格式并填入协议/主机/端口/用户名/密码，请核对后点「测试代理」或「启用」。');
+    setMsgState('done');
+  };
+  const handleProxyPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    if (proxyEnabled) return;
+    const parsed = parseProxyPaste(e.clipboardData.getData('text'));
+    if (parsed) {
+      e.preventDefault();
+      applyParsedProxy(parsed);
+    }
+  };
+  // Whole string typed/autofilled into the host field is also
+  // recognised when enabling/testing, not only on paste.
+  const parseHostFieldIfNeeded = (): ParsedProxy | null => {
+    const parsed = parseProxyPaste(proxyHost);
+    if (parsed && (parsed.username !== undefined || parsed.kind !== undefined
+        || String(parsed.port) !== proxyPort.trim() || parsed.host !== proxyHost.trim())) {
+      applyParsedProxy(parsed);
+      return parsed;
+    }
+    return null;
+  };
+
   // Load the saved per-phone config + live read-back. (Previously the
   // card always showed defaults and swallowed backend errors, so a
   // stopped phone looked like the button was simply dead.)
@@ -142,8 +178,13 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   const handleProxyToggle = async () => {
     const key = 'proxy';
     const enabled = !proxyEnabled;
-    const portNum = parseInt(proxyPort, 10);
-    if (!proxyHost.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
+    const parsed = enabled ? null : parseHostFieldIfNeeded();
+    const effHost = parsed ? parsed.host : proxyHost;
+    const effKind = parsed?.kind ?? proxyKind;
+    const effUser = parsed ? (parsed.username ?? '') : proxyUser;
+    const effPass = parsed ? (parsed.password ?? '') : proxyPass;
+    const portNum = parsed ? parsed.port : parseInt(proxyPort, 10);
+    if (!effHost.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
       setMsg('请填写代理主机和端口（1–65535）。模拟器里访问电脑本机代理请填 10.0.2.2。');
       setMsgState('error');
       return;
@@ -153,16 +194,16 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
     try {
       const result = await invoke<string>('set_device_proxy', {
         id: device_id,
-        host: proxyHost.trim(),
+        host: effHost.trim(),
         port: portNum,
         enabled,
-        kind: proxyKind,
-        username: proxyUser.trim() || null,
+        kind: effKind,
+        username: effUser.trim() || null,
         // Empty = keep the saved password (backend never echoes it).
-        password: proxyPass || null,
+        password: effPass || null,
       });
-      if (proxyPass) setHasPassword(true);
-      if (!proxyUser.trim()) setHasPassword(false);
+      if (effPass) setHasPassword(true);
+      if (!effUser.trim()) setHasPassword(false);
       setProxyPass('');
       setProxyEnabled(enabled);
       setMsg(result);
@@ -180,8 +221,13 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
   // Host-side upstream test: works before saving and while the
   // phone is stopped; shows classified Chinese result + exit IP.
   const handleTestProxy = async () => {
-    const portNum = parseInt(proxyPort, 10);
-    if (!proxyHost.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
+    const parsed = parseHostFieldIfNeeded();
+    const effHost = parsed ? parsed.host : proxyHost;
+    const effKind = parsed?.kind ?? proxyKind;
+    const effUser = parsed ? (parsed.username ?? '') : proxyUser;
+    const effPass = parsed ? (parsed.password ?? '') : proxyPass;
+    const portNum = parsed ? parsed.port : parseInt(proxyPort, 10);
+    if (!effHost.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
       setMsg('请先填写代理主机和端口（1–65535）再测试。');
       setMsgState('error');
       return;
@@ -192,11 +238,11 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
     try {
       const result = await invoke<{ ok: boolean; summary: string }>('test_device_proxy', {
         id: device_id,
-        host: proxyHost.trim(),
+        host: effHost.trim(),
         port: portNum,
-        kind: proxyKind,
-        username: proxyUser.trim() || null,
-        password: proxyPass || null,
+        kind: effKind,
+        username: effUser.trim() || null,
+        password: effPass || null,
       });
       setMsg(result.summary);
       setMsgState(result.ok ? 'done' : 'error');
@@ -255,7 +301,8 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
           type="text"
           value={proxyHost}
           onChange={(e) => setProxyHost(e.target.value)}
-          placeholder="host（本机代理填 10.0.2.2）"
+          onPaste={handleProxyPaste}
+          placeholder="host（本机代理填 10.0.2.2；也可直接粘贴整串代理自动识别）"
           disabled={proxyEnabled}
           className="proxy-input"
         />
@@ -264,6 +311,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
           type="number"
           value={proxyPort}
           onChange={(e) => setProxyPort(e.target.value)}
+          onPaste={handleProxyPaste}
           placeholder="port"
           disabled={proxyEnabled}
           className="proxy-input"
@@ -304,6 +352,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
           type="text"
           value={proxyUser}
           onChange={(e) => setProxyUser(e.target.value)}
+          onPaste={handleProxyPaste}
           placeholder="用户名（无认证可留空）"
           disabled={proxyEnabled}
           className="proxy-input"
@@ -313,6 +362,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
           type={showPass ? 'text' : 'password'}
           value={proxyPass}
           onChange={(e) => setProxyPass(e.target.value)}
+          onPaste={handleProxyPaste}
           placeholder={hasPassword ? '密码已保存（留空不改）' : '密码'}
           disabled={proxyEnabled}
           className="proxy-input"
@@ -329,7 +379,7 @@ export default function ProxyCard({ device_id, rootEnabled, magiskRootEnabled, i
       </div>
       <div className="proxy-card-row">
         <span className="proxy-hint">
-          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；启动手机时 DNS 也经本地转发器走代理解析。运行中关闭→改配置→再启用连接立即热生效、关闭时 DNS 自动切直连；但运行中热启用时 DNS 路径需重启手机才切换（启动参数限制）。转发器意外停止会自动恢复。清空用户名会同时清除已保存密码。
+          所有代理（HTTP 带账号/无账号、SOCKS5）都经电脑本地转发器应用，手机内全局代理值为空是正常的；启动手机时 DNS 也经本地转发器走代理解析。运行中关闭→改配置→再启用连接立即热生效、关闭时 DNS 自动切直连；但运行中热启用时 DNS 路径需重启手机才切换（启动参数限制）。转发器意外停止会自动恢复。清空用户名会同时清除已保存密码。粘贴整串代理（host:port:用户名:密码、用户名:密码@host:port、socks5://…、http://… 等）到任意代理输入框会自动填入各字段。
         </span>
       </div>
       <div className="proxy-card-row">
