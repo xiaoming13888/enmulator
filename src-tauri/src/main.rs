@@ -216,6 +216,21 @@ fn list_devices(store: tauri::State<Arc<DeviceStore>>) -> Vec<Device> {
     store.list()
 }
 
+/// beta.171: set/clear a phone's remark (display alias only;
+/// AVD name, data dir, port, snapshots untouched). Empty
+/// remark clears it and the original name shows again.
+#[tauri::command]
+fn set_device_remark(
+    store: tauri::State<Arc<DeviceStore>>,
+    id: String,
+    remark: Option<String>,
+) -> Result<Device, String> {
+    if !store.set_remark(&id, remark.as_deref()) {
+        return Err("未找到这台手机".into());
+    }
+    store.get(&id).ok_or_else(|| "未找到这台手机".to_string())
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct DiskFreeInfo {
     path: String,
@@ -380,6 +395,7 @@ fn clone_device(
     let cloned = Device {
         id: target_id.clone(),
         display_name: target_name,
+        remark: None,
         avd_name: new_avd_name,
         profile: source.profile.clone(),
         fingerprint_profile: source.fingerprint_profile.clone(),
@@ -5996,6 +6012,7 @@ fn main() {
             list_available_images_cmd,
             install_system_image_cmd,
             list_devices,
+            set_device_remark,
             create_device,
             get_devices_disk_free,
             delete_device,

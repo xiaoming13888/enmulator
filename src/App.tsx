@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import DeviceCard, { Device } from './components/DeviceCard';
+import DeviceCard, { Device, deviceLabel } from './components/DeviceCard';
 import CreateWizard from './components/CreateWizard';
 import QuickActions from './components/QuickActions';
 import ProxyCard from './components/ProxyCard';
@@ -37,6 +37,9 @@ export default function App() {
   // Config (default_headless) drives whether Start opens a window.
   const [config, setConfig] = useState<Config | null>(null);
   const [restartingId, setRestartingId] = useState<string | null>(null);
+  // beta.171 remark editing (display alias only).
+  const [remarkEditId, setRemarkEditId] = useState<string | null>(null);
+  const [remarkDraft, setRemarkDraft] = useState('');
 
   const loadDevices = useCallback(async () => {
     try {
@@ -127,6 +130,26 @@ export default function App() {
       if (selectedDeviceId === id) setSelectedDeviceId(null);
     } catch (e: any) {
       showError(`删除手机失败：${e?.message ?? String(e)}`);
+    }
+    await loadDevices();
+  };
+
+  const openRemarkEditor = (id: string) => {
+    const dev = devices.find(d => d.id === id);
+    setRemarkDraft(dev?.remark ?? '');
+    setRemarkEditId(id);
+  };
+
+  const saveRemark = async (clear: boolean) => {
+    if (!remarkEditId) return;
+    try {
+      await invoke('set_device_remark', {
+        id: remarkEditId,
+        remark: clear ? null : remarkDraft,
+      });
+      setRemarkEditId(null);
+    } catch (e: any) {
+      showError(`保存备注失败：${e?.message ?? String(e)}`);
     }
     await loadDevices();
   };
@@ -294,6 +317,7 @@ export default function App() {
                   selected={selectedIds.has(d.id)}
                   isActive={d.id === selectedDeviceId}
                   onSelect={toggleSelect}
+                  onEditRemark={openRemarkEditor}
                   onClick={() => { if (!selectMode) setSelectedDeviceId(d.id); }}
                 />
               ))
@@ -327,13 +351,25 @@ export default function App() {
                 <div className="panel-device-icon">📱</div>
                 <div className="panel-device-info">
                   <div className="panel-device-name">
-                    {selectedDevice.display_name}
+                    <span className="panel-device-name-text" title={deviceLabel(selectedDevice)}>
+                      {deviceLabel(selectedDevice)}
+                    </span>
+                    <button
+                      className="btn-ghost remark-edit-btn"
+                      onClick={() => openRemarkEditor(selectedDevice.id)}
+                      title="编辑备注（显示名，不改手机数据）"
+                    >
+                      ✏️ 备注
+                    </button>
                     <span className={`status-badge ${selectedDevice.status === 'running' ? 'running' : 'stopped'}`}>
                       <span className="status-badge-dot" />
                       {selectedDevice.status === 'running' ? '运行中' : '已停止'}
                     </span>
                   </div>
                   <div className="panel-device-meta">
+                    {selectedDevice.remark?.trim() && (
+                      <span title={selectedDevice.display_name}>原名：{selectedDevice.display_name}</span>
+                    )}
                     <span>📱 {selectedDevice.fingerprint_profile || selectedDevice.profile || 'custom'}</span>
                     <span>🔧 Android {(() => {
                       const v: Record<number, string> = {35:'15',34:'14',33:'13',32:'12L',31:'12',30:'11',29:'10',28:'9'};
@@ -415,6 +451,32 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* ── Remark editor (beta.171) ── */}
+      {remarkEditId && (
+        <div className="remark-modal-backdrop" onClick={() => setRemarkEditId(null)}>
+          <div className="remark-modal" onClick={(e) => e.stopPropagation()}>
+            <h3>编辑备注</h3>
+            <p className="remark-modal-hint">
+              备注只改列表和标题的显示名，方便区分手机（如账号邮箱）；手机数据、内部名称都不变。清空备注恢复显示原名。
+            </p>
+            <input
+              className="remark-input"
+              value={remarkDraft}
+              maxLength={100}
+              autoFocus
+              placeholder="例如：主号 / jdgsmf7@gmail.com"
+              onChange={(e) => setRemarkDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void saveRemark(false); }}
+            />
+            <div className="remark-modal-actions">
+              <button className="btn-ghost" onClick={() => void saveRemark(true)}>清空备注</button>
+              <button className="btn-ghost" onClick={() => setRemarkEditId(null)}>取消</button>
+              <button className="btn-primary" onClick={() => void saveRemark(false)}>保存</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Modals ── */}
       <CreateWizard

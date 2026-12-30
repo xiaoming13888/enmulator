@@ -3,6 +3,8 @@ import { useState } from 'react';
 export interface Device {
   id: string;
   display_name: string;
+  /** beta.171 remark / display alias; empty = show display_name. */
+  remark?: string | null;
   profile: string | null;
   fingerprint_profile: string | null;
   api_level: number;
@@ -14,6 +16,12 @@ export interface Device {
   magisk_root_state?: string;
   magisk_pending_reason?: string | null;
   perf?: { ram_mb: number; cpu_cores: number; gpu_mode: string };
+}
+
+/** beta.171: list/title name — remark first, else original. */
+export function deviceLabel(device: Pick<Device, 'display_name' | 'remark'>): string {
+  const r = device.remark?.trim();
+  return r ? r : device.display_name;
 }
 
 interface Props {
@@ -28,6 +36,7 @@ interface Props {
   isActive?: boolean;
   onSelect?: (id: string, selected: boolean) => void;
   onClick?: () => void;
+  onEditRemark?: (id: string) => void;
 }
 
 export default function DeviceCard({
@@ -42,6 +51,7 @@ export default function DeviceCard({
   isActive,
   onSelect,
   onClick,
+  onEditRemark,
 }: Props) {
   const isRunning = device.status === 'running';
   const [dragOver, setDragOver] = useState(false);
@@ -118,10 +128,22 @@ export default function DeviceCard({
 
         {/* Device Info */}
         <div className="device-info">
-          <div className="device-name">
+          <div className="device-name" title={deviceLabel(device)}>
             <span className="status-dot" />
-            {device.display_name}
+            <span className="device-name-text">{deviceLabel(device)}</span>
+            <button
+              className="device-remark-btn"
+              onClick={(e) => { e.stopPropagation(); onEditRemark?.(device.id); }}
+              title="编辑备注（显示名，不改手机数据）"
+            >
+              ✏️
+            </button>
           </div>
+          {device.remark?.trim() && (
+            <div className="device-original-name" title={device.display_name}>
+              原名：{device.display_name}
+            </div>
+          )}
           <div className="device-meta">
             {device.fingerprint_profile || device.profile || '自定义'} · {(() => {
               const v: Record<number, string> = {35:'15',34:'14',33:'13',32:'12L',31:'12',30:'11',29:'10',28:'9'};

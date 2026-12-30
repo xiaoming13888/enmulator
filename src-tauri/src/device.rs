@@ -234,6 +234,12 @@ pub const MAGISK_STATE_VERIFIED: &str = "verified";
 pub struct Device {
     pub id: String,
     pub display_name: String,
+    /// beta.171 user remark / display alias (e.g. which account
+    /// this phone is for). Display only: AVD name, data dir,
+    /// port and snapshots never change. None/empty = show
+    /// display_name. Persisted in devices.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<String>,
     pub avd_name: String,
     pub profile: Option<String>,
     pub fingerprint_profile: Option<String>,
@@ -266,6 +272,27 @@ pub struct Device {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
     pub created_at: String,
+}
+
+/// Normalize a remark: trim, empty -> None, cap 100 chars so a
+/// pasted paragraph cannot break the list layout.
+pub fn normalize_remark(remark: Option<&str>) -> Option<String> {
+    let t = remark.unwrap_or("").trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.chars().take(100).collect())
+    }
+}
+
+impl Device {
+    /// Name shown in list/title: remark first, else original.
+    pub fn display_label(&self) -> &str {
+        match self.remark.as_deref() {
+            Some(r) if !r.trim().is_empty() => r,
+            _ => &self.display_name,
+        }
+    }
 }
 
 pub struct DeviceStore {
@@ -444,6 +471,20 @@ impl DeviceStore {
         self.save_to_disk();
     }
 
+    /// beta.171: set/clear the display remark. Returns false
+    /// when the device does not exist. AVD/data untouched.
+    pub fn set_remark(&self, id: &str, remark: Option<&str>) -> bool {
+        let mut found = false;
+        if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
+            dev.remark = normalize_remark(remark);
+            found = true;
+        }
+        if found {
+            self.save_to_disk();
+        }
+        found
+    }
+
     pub fn set_identity(&self, id: &str, identity: DeviceIdentity) {
         if let Some(dev) = self.devices.lock().unwrap().get_mut(id) {
             dev.identity = Some(identity);
@@ -469,6 +510,7 @@ mod tests {
         Device {
             id: id.to_string(),
             display_name: format!("{} display", id),
+            remark: None,
             avd_name: avd_name.to_string(),
             profile: None,
             fingerprint_profile: None,
@@ -640,5 +682,36 @@ mod tests {
         assert!(!dev.magisk_root_enabled);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn remark_persists_and_clears() {
+        let dir = tmp_dir("remark");
+        let store = DeviceStore::new(dir.clone(), &HashMap::new());
+        store.insert(test_device("dev1", "laiyu_dev1"));
+        assert_eq!(store.get("dev1").unwrap().display_label(), "dev1 display");
+        // Set remark (Chinese + email style), reload from disk.
+        assert!(store.set_remark("dev1", Some("  主号 jdgsmf7@gmail.com  ")));
+        assert_eq!(store.get("dev1").unwrap().display_label(),
+            "主号 jdgsmf7@gmail.com");
+        let reloaded = DeviceStore::new(dir.clone(), &HashMap::new());
+        let dev = reloaded.get("dev1").unwrap();
+        assert_eq!(dev.remark.as_deref(), Some("主号 jdgsmf7@gmail.com"));
+        assert_eq!(dev.display_label(), "主号 jdgsmf7@gmail.com");
+        // AVD identity untouched by remark.
+        assert_eq!(dev.avd_name, "laiyu_dev1");
+        assert_eq!(dev.display_name, "dev1 display");
+        // Clear (empty / whitespace / None) falls back to original.
+        assert!(reloaded.set_remark("dev1", Some("   ")));
+        assert_eq!(reloaded.get("dev1").unwrap().remark, None);
+        assert_eq!(reloaded.get("dev1").unwrap().display_label(), "dev1 display");
+        assert!(reloaded.set_remark("dev1", Some("备注")));
+        assert!(reloaded.set_remark("dev1", None));
+        assert_eq!(reloaded.get("dev1").unwrap().display_label(), "dev1 display");
+        // Unknown device + length cap.
+        assert!(!reloaded.set_remark("nope", Some("x")));
+        assert_eq!(normalize_remark(Some(&"长".repeat(150))).unwrap().chars().count(), 100);
+        assert_eq!(normalize_remark(Some("  ")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

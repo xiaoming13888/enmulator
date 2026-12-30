@@ -271,6 +271,7 @@ async fn clone_device(
     let cloned = Device {
         id: target_id.clone(),
         display_name: target_name,
+        remark: None,
         avd_name: new_avd_name,
         profile: source.profile.clone(),
         fingerprint_profile: source.fingerprint_profile.clone(),

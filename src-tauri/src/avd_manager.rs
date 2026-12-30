@@ -200,6 +200,7 @@ pub fn create_avd(
     Ok(Device {
         id: device_id.to_string(),
         display_name: display_name.to_string(),
+        remark: None,
         avd_name,
         profile: Some(device_def),
         fingerprint_profile,
