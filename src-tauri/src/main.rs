@@ -4088,8 +4088,14 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     // stopping", Gmail still crashed). Marker-aware lock
     // commands re-assert lockscreen disabled when cleared.
     let mut webview_selected = false;
+    // beta.171: Velvet enabled only when official overlay
+    // hash-verified active; otherwise stays disabled.
+    let sdk = adb_bridge::shell(sdk_path, serial, "getprop ro.build.version.sdk")
+        .unwrap_or_default();
+    let velvet_official = velvet_official_active(
+        sdk_path, serial, play_store::image_for_sdk(&sdk));
     let mut fix_commands = play_store::sign_in_fix_commands(pin_cleared);
-    fix_commands.extend(play_store::velvet_fix_commands());
+    fix_commands.extend(play_store::velvet_fix_commands(velvet_official));
     for cmd in fix_commands {
         let (ok, out) = adb_bridge::shell_full(sdk_path, serial, &cmd)
             .unwrap_or((false, String::new()));
@@ -4133,7 +4139,7 @@ fn apply_play_sign_in_fix(sdk_path: &PathBuf, serial: &str) -> String {
     } else {
         ensure_fallback_pin(sdk_path, serial)
     };
-    let summary = play_store::sign_in_fix_summary(&pin, webview_selected);
+    let summary = play_store::sign_in_fix_summary(&pin, webview_selected, velvet_official);
     eprintln!("[Play登录修复] {}", summary);
     summary
 }
@@ -4434,6 +4440,60 @@ fn gmail_launch_and_check(
     play_store::gmail_launch_verdict(&top, &pid)
 }
 
+/// beta.171: is the official-signed Velvet overlay active at
+/// the system path? Hash of the mounted /product apk equals
+/// the pin only when the Magisk overlay (or a native
+/// playstore image) provides the official copy.
+fn velvet_official_active(
+    sdk_path: &PathBuf, serial: &str, image: Option<&play_store::PlayImage>,
+) -> bool {
+    let Some(img) = image else { return false };
+    let out = adb_bridge::shell(sdk_path, serial,
+        "sha256sum /product/priv-app/Velvet/Velvet.apk 2>/dev/null | cut -d' ' -f1")
+        .unwrap_or_default();
+    out.trim() == img.velvet_apk.1
+}
+
+/// beta.171: enable Velvet, launch it, verify foreground +
+/// logcat free of debug-cert rejection / FATAL for its
+/// package. On any failure re-disable it so the "Google
+/// keeps stopping" dialog cannot return. Returns kept-enabled.
+fn velvet_verify_and_enable(
+    sdk_path: &PathBuf, serial: &str, report: &mut String,
+) -> bool {
+    let sh = |cmd: &str| adb_bridge::shell(sdk_path, serial, cmd).unwrap_or_default();
+    let _ = adb_bridge::shell_full(sdk_path, serial,
+        &format!("pm enable {}", play_store::GOOGLE_APP_PACKAGE));
+    let _ = adb_bridge::shell_full(sdk_path, serial,
+        &format!("pm clear --cache-only {}", play_store::GOOGLE_APP_PACKAGE));
+    let _ = adb_bridge::shell_full(sdk_path, serial, "logcat -c");
+    let _ = adb_bridge::shell_full(sdk_path, serial,
+        &play_store::velvet_launch_command());
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let top = sh("dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'");
+    let pid = sh(&format!("pidof {}", play_store::GOOGLE_APP_PACKAGE));
+    let verdict = play_store::package_launch_verdict(
+        &top, &pid, play_store::GOOGLE_APP_PACKAGE);
+    let logcat = sh("logcat -d -t 800");
+    let rejected = play_store::logcat_debug_cert_rejected_for(
+        &logcat, play_store::GOOGLE_APP_PACKAGE);
+    let fatal = play_store::logcat_fatal_for(
+        &logcat, play_store::GOOGLE_APP_PACKAGE);
+    let cert = sh(&format!(
+        "dumpsys package {} | grep -E -m4 'versionName|enabled=|codePath|signatures'",
+        play_store::GOOGLE_APP_PACKAGE));
+    report.push_str(&format!(
+        "\n[Velvet校验] verdict={:?} pid={} debug_cert_rejected={} fatal={}\n{}\n",
+        verdict, pid.trim(), rejected, fatal, cert.trim()));
+    let ok = verdict == play_store::GmailLaunch::Resumed && !rejected && !fatal;
+    if !ok {
+        report.push_str("[Velvet校验] 未通过，恢复禁用 Google 应用（不弹崩溃窗）\n");
+        gmail_run_cmds(sdk_path, serial,
+            play_store::velvet_fix_commands(false), report);
+    }
+    ok
+}
+
 /// Cached official image zip (same cache as Play install):
 /// reuse hash-verified cache, else resumable download.
 fn ensure_official_image_zip(
@@ -4625,7 +4685,7 @@ fn gmail_repair_diagnostics_blocking(
     };
     let dev = store.get(id).ok_or("未找到这台手机")?;
     if dev.status != "running" || dev.port == 0 {
-        return Err("请先启动手机，再点「Gmail 闪退修复」".into());
+        return Err("请先启动手机，再点「Gmail/Google 应用修复」".into());
     }
     let sdk_path = PathBuf::from(
         config.lock().unwrap().sdk_path.as_ref().ok_or("尚未配置 Android SDK 路径")?
@@ -4637,11 +4697,11 @@ fn gmail_repair_diagnostics_blocking(
     }
     if !wait_boot_identity_done(id, 180) {
         return Err(play_store::stage_err(play_store::STAGE_WAIT_BOOT,
-            "手机身份自动恢复超过 3 分钟未完成，已停止以免冲突。稍后再次点击「Gmail 闪退修复」即可。"));
+            "手机身份自动恢复超过 3 分钟未完成，已停止以免冲突。稍后再次点击「Gmail/Google 应用修复」即可。"));
     }
     let sh = |cmd: &str| adb_bridge::shell(&sdk_path, &serial, cmd).unwrap_or_default();
     let mut report = String::new();
-    report.push_str("=== Gmail 闪退修复前状态（beta.170 系统版优先）===\n");
+    report.push_str("=== Gmail/Google 应用修复前状态（beta.171：Gmail+Velvet 官方签名覆盖）===\n");
     for cmd in play_store::diagnostics_commands() {
         if cmd == "dumpsys window windows" { continue; }
         let out = sh(cmd);
@@ -4666,10 +4726,28 @@ fn gmail_repair_diagnostics_blocking(
         "\n[Gmail位置] {:?} pm_path={} sdk={} abi={}\n",
         location, gmail_path.trim(), sdk.trim(), abi.trim()));
     gmail_lock_guard(&sdk_path, &serial, &mut report);
+    // beta.171 Velvet evidence BEFORE any change: cert, hash,
+    // enabled state, logcat debug-cert/FATAL naming Velvet.
+    // (Hypothesis, not proven: debug-signed Velvet crashes.)
+    let velvet_path = sh(&format!("pm path {}", play_store::GOOGLE_APP_PACKAGE));
+    let velvet_cert = sh(&format!(
+        "dumpsys package {} | grep -E -m4 'versionName|enabled=|codePath|signatures'",
+        play_store::GOOGLE_APP_PACKAGE));
+    let velvet_sha = sh(
+        "sha256sum /product/priv-app/Velvet/Velvet.apk 2>/dev/null | cut -d' ' -f1");
+    let pre_logcat = sh("logcat -d -t 1500");
+    let mut velvet_official = velvet_official_active(&sdk_path, &serial, image);
+    report.push_str(&format!(
+        "\n[Velvet修复前] pm_path={} sha256={} official_active={} debug_cert_rejected={} fatal={}\n{}\n",
+        velvet_path.trim(), velvet_sha.trim(), velvet_official,
+        play_store::logcat_debug_cert_rejected_for(&pre_logcat, play_store::GOOGLE_APP_PACKAGE),
+        play_store::logcat_fatal_for(&pre_logcat, play_store::GOOGLE_APP_PACKAGE),
+        velvet_cert.trim()));
 
-    // Absent: only recover when a verified official APK copy is
-    // already on the guest (previous fallback); never invent one.
-    if location == play_store::GmailLocation::Absent {
+    // Absent Gmail: recover from verified guest copy, unless
+    // Velvet still needs the overlay (then fall through to the
+    // combined overlay, which also restores system Gmail).
+    if location == play_store::GmailLocation::Absent && velvet_official {
         if let Some(img) = image {
             let guest_hash = adb_bridge::su_shell(&sdk_path, &serial,
                 &format!("sha256sum {} 2>/dev/null | cut -d' ' -f1",
@@ -4682,7 +4760,7 @@ fn gmail_repair_diagnostics_blocking(
                 report.push_str(&format!("\n[后备安装] ok={} {}\n", ok, out.trim()));
                 if ok {
                     gmail_run_cmds(&sdk_path, &serial,
-                        play_store::gmail_repair_commands(), &mut report);
+                        play_store::gmail_repair_commands(velvet_official), &mut report);
                     let launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
                     let logcat = sh("logcat -d -t 800");
                     let _ = std::fs::write(&log_path, &report);
@@ -4691,14 +4769,14 @@ fn gmail_repair_diagnostics_blocking(
                         &play_store::extract_crash_excerpt(&logcat, 6),
                         &play_store::classify_gmail_crash(&logcat),
                         &log_path.display().to_string(),
-                        "系统版 Gmail 已隐藏，已把官方签名版装为用户应用；"));
+                        "系统版 Gmail 已隐藏，已把官方签名版装为用户应用；", velvet_official));
                 }
             }
         }
         let _ = std::fs::write(&log_path, &report);
         return Ok(play_store::gmail_summary(
             false, None, None, &play_store::GmailLaunch::NotRunning,
-            false, "", "", &log_path.display().to_string(), ""));
+            false, "", "", &log_path.display().to_string(), "", velvet_official));
     }
 
     // Is the official overlay already in place and hash-true?
@@ -4707,12 +4785,21 @@ fn gmail_repair_diagnostics_blocking(
         play_store::GMAIL_MODULE_DIR)).unwrap_or_default();
     let overlay_ok = image.map(|img| module_hash.trim() == img.gmail_apk.1)
         .unwrap_or(false);
+    let velvet_module_hash = adb_bridge::su_shell(&sdk_path, &serial, &format!(
+        "sha256sum {}/system/product/priv-app/Velvet/Velvet.apk 2>/dev/null | cut -d' ' -f1",
+        play_store::GMAIL_MODULE_DIR)).unwrap_or_default();
+    let velvet_overlay_ok = image
+        .map(|img| velvet_module_hash.trim() == img.velvet_apk.1)
+        .unwrap_or(false);
     report.push_str(&format!(
-        "[Gmail模块] overlay_hash={} overlay_ok={}\n",
-        module_hash.trim(), overlay_ok));
-    let needs_system = matches!(location,
+        "[Gmail模块] overlay_hash={} overlay_ok={} velvet_module_hash={} velvet_overlay_ok={}\n",
+        module_hash.trim(), overlay_ok,
+        velvet_module_hash.trim(), velvet_overlay_ok));
+    let gmail_needs = matches!(location,
         play_store::GmailLocation::System
-        | play_store::GmailLocation::DataUpdateOverSystem) && !overlay_ok;
+        | play_store::GmailLocation::DataUpdateOverSystem
+        | play_store::GmailLocation::Absent) && !overlay_ok;
+    let needs_system = gmail_needs || !velvet_overlay_ok;
 
     let mut system_note = String::new();
     let mut launch = play_store::GmailLaunch::NotRunning;
@@ -4723,11 +4810,12 @@ fn gmail_repair_diagnostics_blocking(
         let supported = image.filter(|_| abi.trim() == play_store::SUPPORTED_ABI);
         if supported.is_none() {
             system_note = format!(
-                "这台手机是 API {}/{}，系统版 Gmail 官方覆盖目前只支持 API 34/35 x86_64，未能替换系统版；",
+                "这台手机是 API {}/{}，Gmail/Google 应用官方覆盖目前只支持 API 34/35 x86_64，未能替换系统版；",
                 sdk.trim(), abi.trim());
+            velvet_official = false;
             let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
             gmail_run_cmds(&sdk_path, &serial,
-                play_store::gmail_repair_commands(), &mut report);
+                play_store::gmail_repair_commands(false), &mut report);
             launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
             handled_system = true;
         }
@@ -4735,22 +4823,22 @@ fn gmail_repair_diagnostics_blocking(
             if !fingerprint::has_magisk_retry(&sdk_path, &serial) {
                 let _ = std::fs::write(&log_path, &report);
                 return Err(play_store::stage_err("检查",
-                    "这台手机还没有 Root（Magisk），无法覆盖 debug 签名的系统版 Gmail。请先点「Root」完成 Magisk Root，再点「Gmail 闪退修复」。诊断日志已写入 gmail-diagnostics.log。"));
+                    "这台手机还没有 Root（Magisk），无法覆盖 debug 签名的系统版 Gmail/Google 应用。请先点「Root」完成 Magisk Root，再点「Gmail/Google 应用修复」。诊断日志已写入 gmail-diagnostics.log。"));
             }
             handled_system = true;
             progress("检查",
-                "系统版 Gmail 是 debug 签名被 Play 服务拒绝，改用官方签名版同路径覆盖（手机将自动重启，请勿关闭）…");
+                "系统版 Gmail/Google 应用改用官方签名版同路径覆盖（手机将自动重启，请勿关闭）…");
             // Download/cache + product slice (hash-pinned).
             let zip_path = ensure_official_image_zip(img, &progress)
                 .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
-            progress("解压", "提取 product 分区（官方 PrebuiltGmail）…");
+            progress("解压", "提取 product 分区（官方 PrebuiltGmail+Velvet）…");
             let slice_path = extract_product_slice(img, &zip_path)
                 .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
             let df_out = sh("df -k /data");
             if let Some(free) = play_store::parse_df_avail_bytes(&df_out) {
                 let need = img.slices.iter().find(|s| s.part == "product")
                     .map(|s| s.size).unwrap_or(0) + img.gmail_apk.2 * 2
-                    + 200 * 1024 * 1024;
+                    + img.velvet_apk.2 + 200 * 1024 * 1024;
                 if free < need {
                     let _ = std::fs::write(&log_path, &report);
                     return Err(play_store::stage_err("检查", &format!(
@@ -4768,7 +4856,7 @@ fn gmail_repair_diagnostics_blocking(
                         "推送 product 分区失败（手机数据盘空间不足？）：{}",
                         play_store::tail_lines(&e, 5)))
                 })?;
-            progress("写入", "校验官方 Gmail 哈希并组装 Magisk 覆盖模块…");
+            progress("写入", "校验官方 Gmail+Velvet 哈希并组装 Magisk 覆盖模块…");
             gmail_module_steps(&sdk_path, &serial, img,
                 &["prepare-overlay", "install-product", "finalize", "status"],
                 &mut report)
@@ -4785,12 +4873,21 @@ fn gmail_repair_diagnostics_blocking(
                 report.push_str(&format!(
                     "\n[清更新层] pm uninstall ok={} {}\n", ok, out.trim()));
             }
+            // Velvet /data/app update layer would shadow the
+            // overlay the same way: clear it before reboot.
+            if velvet_path.contains("/data/app/") {
+                let (ok, out) = adb_bridge::shell_full(&sdk_path, &serial,
+                    &format!("pm uninstall {}", play_store::GOOGLE_APP_PACKAGE))
+                    .unwrap_or((false, String::new()));
+                report.push_str(&format!(
+                    "\n[清更新层] Velvet pm uninstall ok={} {}\n", ok, out.trim()));
+            }
             gmail_run_cmds(&sdk_path, &serial,
-                play_store::velvet_fix_commands(), &mut report);
+                play_store::velvet_fix_commands(false), &mut report);
             let _ = adb_bridge::shell_full(&sdk_path, &serial,
                 &format!("pm clear --cache-only {}", play_store::GMAIL_PACKAGE));
             progress(play_store::STAGE_AUTO_RESTART,
-                "官方 Gmail 覆盖模块已装入，自动重启手机生效…");
+                "官方 Gmail+Velvet 覆盖模块已装入，自动重启手机生效…");
             auto_restart_phone(&progress, store, id, &sdk_path, &serial)
                 .map_err(|e| { let _ = std::fs::write(&log_path, &report); e })?;
             gmail_lock_guard(&sdk_path, &serial, &mut report);
@@ -4802,13 +4899,25 @@ fn gmail_repair_diagnostics_blocking(
             let path_after = sh(&format!("pm path {}", play_store::GMAIL_PACKAGE));
             version = play_store::parse_package_version(
                 &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)));
+            let velvet_hash_after = adb_bridge::su_shell(&sdk_path, &serial, &format!(
+                "sha256sum {}/system/product/priv-app/Velvet/Velvet.apk 2>/dev/null | cut -d' ' -f1",
+                play_store::GMAIL_MODULE_DIR)).unwrap_or_default();
+            let velvet_path_after = sh(&format!("pm path {}", play_store::GOOGLE_APP_PACKAGE));
             report.push_str(&format!(
-                "\n[覆盖校验] module_hash={} pin_match={} pm_path={} version={:?}\n",
+                "\n[覆盖校验] module_hash={} pin_match={} pm_path={} version={:?} velvet_module_hash={} velvet_pin_match={} velvet_pm_path={}\n",
                 hash_after.trim(), hash_after.trim() == img.gmail_apk.1,
-                path_after.trim(), version));
+                path_after.trim(), version,
+                velvet_hash_after.trim(), velvet_hash_after.trim() == img.velvet_apk.1,
+                velvet_path_after.trim()));
+            // Velvet first (its launch covers the screen), then
+            // Gmail so Gmail ends in foreground. Velvet failure
+            // re-disables Velvet only; it never triggers the
+            // Gmail debloat fallback.
+            velvet_official = velvet_hash_after.trim() == img.velvet_apk.1
+                && velvet_verify_and_enable(&sdk_path, &serial, &mut report);
             let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
             gmail_run_cmds(&sdk_path, &serial,
-                play_store::gmail_repair_commands(), &mut report);
+                play_store::gmail_repair_commands(velvet_official), &mut report);
             launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
             let logcat_after = sh("logcat -d -t 800");
             let rejected = play_store::logcat_debug_cert_rejected(&logcat_after);
@@ -4834,7 +4943,7 @@ fn gmail_repair_diagnostics_blocking(
                 report.push_str(&format!(
                     "[后备] pm uninstall --user 0 ok={} {}\n", ok, out.trim()));
                 gmail_run_cmds(&sdk_path, &serial,
-                    play_store::velvet_fix_commands(), &mut report);
+                    play_store::velvet_fix_commands(false), &mut report);
                 progress(play_store::STAGE_AUTO_RESTART,
                     "系统版 Gmail 已隐藏，自动重启后安装官方用户版…");
                 auto_restart_phone(&progress, store, id, &sdk_path, &serial)
@@ -4862,9 +4971,13 @@ fn gmail_repair_diagnostics_blocking(
                     &sh(&format!("dumpsys package {}", play_store::GMAIL_PACKAGE)));
                 report.push_str(&format!(
                     "[后备校验] pm_path={} version={:?}\n", path_fb.trim(), version));
+                // Debloat module kept the Velvet overlay when
+                // its hash matched; re-verify before Gmail.
+                velvet_official = velvet_official_active(&sdk_path, &serial, Some(img))
+                    && velvet_verify_and_enable(&sdk_path, &serial, &mut report);
                 let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
                 gmail_run_cmds(&sdk_path, &serial,
-                    play_store::gmail_repair_commands(), &mut report);
+                    play_store::gmail_repair_commands(velvet_official), &mut report);
                 launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
                 system_note = if ok {
                     "官方覆盖未生效，已自动后备：Magisk 隐藏 debug 系统版并把官方签名 Gmail 装为用户应用；"
@@ -4884,16 +4997,22 @@ fn gmail_repair_diagnostics_blocking(
                 "系统版 Gmail 已是官方签名覆盖版（Magisk 模块哈希与官方 pin 一致）；"
                 .to_string();
         }
+        // Velvet already official: verify it opens (failure
+        // re-disables it), then Gmail ends in foreground.
+        if velvet_official {
+            velvet_official = velvet_verify_and_enable(
+                &sdk_path, &serial, &mut report);
+        }
         let _ = adb_bridge::shell_full(&sdk_path, &serial, "logcat -c");
         report.push_str("\n=== 第一阶段修复 ===\n");
         gmail_run_cmds(&sdk_path, &serial,
-            play_store::gmail_repair_commands(), &mut report);
+            play_store::gmail_repair_commands(velvet_official), &mut report);
         launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
         if launch != play_store::GmailLaunch::Resumed {
             second_stage = true;
             report.push_str("\n=== 第二阶段修复（Gmail-only 重试，未清 Play/GMS 缓存）===\n");
             gmail_run_cmds(&sdk_path, &serial,
-                play_store::gmail_second_stage_commands(), &mut report);
+                play_store::gmail_second_stage_commands(velvet_official), &mut report);
             launch = gmail_launch_and_check(&sdk_path, &serial, &mut report);
         }
         version = play_store::parse_package_version(
@@ -4927,6 +5046,7 @@ fn gmail_repair_diagnostics_blocking(
             format!("{}（写入失败）", log_path.display())
         },
         &system_note,
+        velvet_official,
     ))
 }
 

@@ -85,6 +85,18 @@ pub struct PlayImage {
     /// ("debug cert rejected"), so Gmail flash-exits and a Play
     /// reinstall never replaces the system copy.
     pub gmail_apk: (&'static str, &'static str, u64),
+    /// beta.171: official-signed Velvet (Google app,
+    /// com.google.android.googlequicksearchbox) in the same
+    /// image (guest path, sha256, size), measured 2026-12-30
+    /// from the pinned zips. Hypothesis under test: the
+    /// google_apis image's own Velvet is debug/test-signed and
+    /// crashes ("Google keeps stopping", beta.168 re-enable
+    /// brought the dialog back; beta.169/170 disable it).
+    /// Unlike Gmail this is NOT yet proven by a Velvet
+    /// "debug cert rejected" log line; the repair records
+    /// Velvet's signing cert + logcat before/after so the
+    /// hypothesis is confirmed or refuted on device.
+    pub velvet_apk: (&'static str, &'static str, u64),
     /// Slices in file order (system_ext sits before product).
     pub slices: [Slice; 2],
 }
@@ -135,6 +147,7 @@ pub const IMAGE_35: PlayImage = PlayImage {
     ],
     files_total: 325_078_736,
     gmail_apk: ("product/app/PrebuiltGmail/PrebuiltGmail.apk", "fbea0af592838834fe5cbeb6d1dc9b2ba5985cf833721c7f96649b2328fdad90", 147_603_645),
+    velvet_apk: ("product/priv-app/Velvet/Velvet.apk", "bcdb6254fb3030fa888c13338aa91cf0ff06d6cc855816937715c08e25acd622", 280_684_289),
     slices: [
         Slice { part: "system_ext", offset: 732_954_624, size: 113_352_704 },
         Slice { part: "product", offset: 847_249_408, size: 1_294_381_056 },
@@ -171,6 +184,7 @@ pub const IMAGE_34: PlayImage = PlayImage {
     ],
     files_total: 225_197_411,
     gmail_apk: ("product/app/PrebuiltGmail/PrebuiltGmail.apk", "8f1b72d9a53a5d506421449e58f535ef933b38e371f91eb09e2638da3d7a48bf", 128_426_513),
+    velvet_apk: ("product/priv-app/Velvet/Velvet.apk", "450640b6a48a1d3f725c7a15cd085676fc3ccf0cf2d5b5ec68544f5d4f58f577", 261_940_032),
     slices: [
         Slice { part: "system_ext", offset: 970_981_376, size: 162_566_144 },
         Slice { part: "product", offset: 1_134_559_232, size: 1_955_037_184 },
@@ -942,7 +956,7 @@ pub fn pin_set_attempt_commands() -> Vec<String> {
 }
 
 /// Chinese one-line summary of a fix run for the UI card/modal.
-pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
+pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool, velvet_official: bool) -> String {
     let pin_note = match pin {
         PinOutcome::SetByUs => format!(
             "原手机无锁屏密码，已设置并校验锁屏 PIN {}（录入指纹时确认用它；Play「Use password」要的是谷歌账号密码、不是锁屏 PIN）",
@@ -970,10 +984,15 @@ pub fn sign_in_fix_summary(pin: &PinOutcome, webview_selected: bool) -> String {
     } else {
         "WebView 选定未确认（见诊断）"
     };
-    // beta.169: Velvet always disabled (beta.168 re-enable
-    // regressed: repeated "Google keeps stopping", Gmail
-    // still crashed). Gmail does not need the Google app.
-    let velvet_note = "已禁用会崩溃的 Google 应用（消除「Google keeps stopping」弹窗；Gmail 不依赖它，闪退请点「Gmail 闪退修复」）";
+    // beta.171: Velvet stays enabled only when the official-
+    // signed overlay is hash-verified in place; otherwise it
+    // stays disabled (beta.169: beta.168 re-enable of the
+    // debug-signed copy brought back "Google keeps stopping").
+    let velvet_note = if velvet_official {
+        "Google 应用已是官方签名覆盖版，保持启用"
+    } else {
+        "已禁用会崩溃的 Google 应用（消除「Google keeps stopping」弹窗；换官方签名版请点「Gmail/Google 应用修复」）"
+    };
     format!(
         "Play 登录黑屏修复已应用：{}，渲染已切 GL（skiagl，避开 Vulkan 黑屏），锁屏确认已启用，{}；{}。",
         webview_note, velvet_note, pin_note
@@ -1635,11 +1654,20 @@ pub const GOOGLE_APP_PACKAGE: &str = "com.google.android.googlequicksearchbox";
 /// are a valid WebView provider (+Trichrome library), GMS/GSF
 /// account services, and runtime permissions, all handled in
 /// gmail_repair_commands without touching Velvet.
-pub fn velvet_fix_commands() -> Vec<String> {
-    vec![
-        format!("am force-stop {}", GOOGLE_APP_PACKAGE),
-        format!("pm disable {}", GOOGLE_APP_PACKAGE),
-    ]
+///
+/// beta.171: `velvet_official` = the official-signed Velvet
+/// overlay is hash-verified at the system path. Only then is
+/// Velvet enabled; in every other state it stays disabled so
+/// the "Google keeps stopping" dialog cannot return.
+pub fn velvet_fix_commands(velvet_official: bool) -> Vec<String> {
+    if velvet_official {
+        vec![format!("pm enable {}", GOOGLE_APP_PACKAGE)]
+    } else {
+        vec![
+            format!("am force-stop {}", GOOGLE_APP_PACKAGE),
+            format!("pm disable {}", GOOGLE_APP_PACKAGE),
+        ]
+    }
 }
 
 /// First-stage Gmail repair guest commands (cache-only clears;
@@ -1650,10 +1678,10 @@ pub fn velvet_fix_commands() -> Vec<String> {
 /// Gmail), grants Gmail runtime permissions, and never clears
 /// Play/GMS data or cache (that re-triggered Play purchase
 /// verification in beta.168 stage 2).
-pub fn gmail_repair_commands() -> Vec<String> {
-    vec![
-        format!("am force-stop {}", GOOGLE_APP_PACKAGE),
-        format!("pm disable {}", GOOGLE_APP_PACKAGE),
+pub fn gmail_repair_commands(velvet_official: bool) -> Vec<String> {
+    let mut cmds: Vec<String> = velvet_fix_commands(velvet_official);
+    cmds.extend([
+
         format!("pm enable {}", GMAIL_PACKAGE),
         "pm enable com.google.android.gms".into(),
         "pm enable com.google.android.gsf".into(),
@@ -1676,7 +1704,8 @@ pub fn gmail_repair_commands() -> Vec<String> {
         format!("pm grant {} android.permission.GET_ACCOUNTS", GMAIL_PACKAGE),
         format!("pm clear --cache-only {}", GMAIL_PACKAGE),
         format!("am force-stop {}", GMAIL_PACKAGE),
-    ]
+    ]);
+    cmds
 }
 
 /// Second stage when Gmail still does not resume. beta.169:
@@ -1685,13 +1714,11 @@ pub fn gmail_repair_commands() -> Vec<String> {
 /// purchases instantly" page came back. Retry is Gmail-only:
 /// cache clear + force-stop for a clean relaunch, Google app
 /// kept disabled.
-pub fn gmail_second_stage_commands() -> Vec<String> {
-    vec![
-        format!("am force-stop {}", GOOGLE_APP_PACKAGE),
-        format!("pm disable {}", GOOGLE_APP_PACKAGE),
-        format!("pm clear --cache-only {}", GMAIL_PACKAGE),
-        format!("am force-stop {}", GMAIL_PACKAGE),
-    ]
+pub fn gmail_second_stage_commands(velvet_official: bool) -> Vec<String> {
+    let mut cmds: Vec<String> = velvet_fix_commands(velvet_official);
+    cmds.push(format!("pm clear --cache-only {}", GMAIL_PACKAGE));
+    cmds.push(format!("am force-stop {}", GMAIL_PACKAGE));
+    cmds
 }
 
 /// beta.169 lock guard for Gmail repair / boot fix when the
@@ -1768,6 +1795,11 @@ pub fn gmail_launch_command() -> String {
     format!("monkey -p {} -c android.intent.category.LAUNCHER 1", GMAIL_PACKAGE)
 }
 
+/// beta.171: launch the Google app (Velvet) for verification.
+pub fn velvet_launch_command() -> String {
+    format!("monkey -p {} -c android.intent.category.LAUNCHER 1", GOOGLE_APP_PACKAGE)
+}
+
 /// versionName from `dumpsys package <pkg>` output.
 pub fn parse_package_version(dumpsys_output: &str) -> Option<String> {
     for line in dumpsys_output.lines() {
@@ -1813,7 +1845,12 @@ pub enum GmailLaunch {
 }
 
 pub fn gmail_launch_verdict(top_activity: &str, pidof_output: &str) -> GmailLaunch {
-    if top_activity.contains(GMAIL_PACKAGE) {
+    package_launch_verdict(top_activity, pidof_output, GMAIL_PACKAGE)
+}
+
+/// beta.171: same verdict for any package (Velvet check).
+pub fn package_launch_verdict(top_activity: &str, pidof_output: &str, package: &str) -> GmailLaunch {
+    if top_activity.contains(package) {
         return GmailLaunch::Resumed;
     }
     if pidof_output.trim().chars().any(|c| c.is_ascii_digit()) {
@@ -1852,10 +1889,11 @@ pub fn gmail_summary(
     conclusion: &str,
     log_path: &str,
     system_note: &str,
+    velvet_official: bool,
 ) -> String {
     if !installed {
         return format!(
-            "这台手机还没装 Gmail（未检测到 {}）。请先在 Play 商店安装 Gmail，再打开；若装后闪退，点「Gmail 闪退修复」即可。诊断日志：{}",
+            "这台手机还没装 Gmail（未检测到 {}）。请先在 Play 商店安装 Gmail，再打开；若装后闪退，点「Gmail/Google 应用修复」即可。诊断日志：{}",
             GMAIL_PACKAGE, log_path
         );
     }
@@ -1866,11 +1904,16 @@ pub fn gmail_summary(
     };
     let crash: String = crash_excerpt.trim().chars().take(300).collect();
     format!(
-        "Gmail 闪退修复完成{}。Gmail 版本：{}；当前 WebView：{}；{}已禁用会崩溃的 Google 应用（消除 Google keeps stopping 弹窗，Gmail 不依赖它）、启用 WebView/Trichrome/GMS、补权限并只清 Gmail 缓存（未清账号/Play 数据，不会重弹 Play 验证）。{}{}\n{}\n诊断日志：{}",
+        "Gmail/Google 应用修复完成{}。Gmail 版本：{}；当前 WebView：{}；{}{}、启用 WebView/Trichrome/GMS、补权限并只清 Gmail 缓存（未清账号/Play 数据，不会重弹 Play 验证）。{}{}\n{}\n诊断日志：{}",
         if second_stage { "（含第二阶段 Gmail-only 重试，未清 Play/GMS 缓存）" } else { "" },
         version.unwrap_or("未知"),
         webview.unwrap_or("未确认（见诊断日志）"),
         system_note,
+        if velvet_official {
+            "Google 应用已换官方签名版并保持启用（已验证打开不崩）"
+        } else {
+            "Google 应用保持禁用（消除 Google keeps stopping 弹窗）"
+        },
         verdict,
         if crash.is_empty() {
             String::new()
@@ -1925,16 +1968,16 @@ pub enum GmailModuleMode {
 pub fn gmail_module_prop(image: &PlayImage, mode: GmailModuleMode) -> String {
     let (version, code, desc) = match mode {
         GmailModuleMode::Overlay => (
-            "1.0", 1,
-            format!("Official-signed PrebuiltGmail overlay at system path from Google google_apis_playstore android-{} image (debug-signed system Gmail rejected by GMS, beta.170)", image.sdk),
+            "1.1", 2,
+            format!("Official-signed PrebuiltGmail + Velvet (Google app) overlay at system paths from Google google_apis_playstore android-{} image (debug-signed system copies, beta.170/171)", image.sdk),
         ),
         GmailModuleMode::Debloat => (
-            "1.1", 2,
-            "Debloat debug-signed system PrebuiltGmail (.replace); official Gmail installed as user app (beta.170 fallback)".to_string(),
+            "1.2", 3,
+            "Debloat debug-signed system PrebuiltGmail (.replace, official Gmail as user app) + official-signed Velvet overlay (beta.170/171 fallback)".to_string(),
         ),
     };
     format!(
-        "id={}\nname=Laiyu Gmail\nversion={}\nversionCode={}\nauthor=Laiyu\ndescription={}\n",
+        "id={}\nname=Laiyu Gmail/Google apps\nversion={}\nversionCode={}\nauthor=Laiyu\ndescription={}\n",
         GMAIL_MODULE_ID, version, code, desc
     )
 }
@@ -1985,6 +2028,26 @@ pub fn logcat_debug_cert_rejected(logcat: &str) -> bool {
     l.contains("debug cert") && l.contains("reject")
 }
 
+/// beta.171: debug-cert rejection naming one package (Velvet
+/// hypothesis evidence; absence is recorded, not assumed).
+pub fn logcat_debug_cert_rejected_for(logcat: &str, package: &str) -> bool {
+    let l = logcat.to_lowercase();
+    l.lines().any(|line| {
+        line.contains("debug cert") && line.contains("reject")
+            && line.contains(&package.to_lowercase())
+    })
+}
+
+/// beta.171: FATAL/AndroidRuntime block naming one package.
+pub fn logcat_fatal_for(logcat: &str, package: &str) -> bool {
+    let l = logcat.to_lowercase();
+    let pkg = package.to_lowercase();
+    l.lines().any(|line| {
+        (line.contains("fatal") || line.contains("androidruntime"))
+            && line.contains(&pkg)
+    })
+}
+
 /// Guest script for the Gmail module (run via Magisk su):
 /// `prepare-overlay|prepare-debloat`, `install-product`
 /// (mounts the pushed product slice, hash-verifies the official
@@ -1993,25 +2056,37 @@ pub fn logcat_debug_cert_rejected(logcat: &str) -> bool {
 /// as the Play/IMEI modules; every failure is FAIL[stage]: why.
 pub fn gmail_guest_script(image: &PlayImage) -> String {
     let (path, hash, _size) = image.gmail_apk;
+    let (vpath, vhash, _vsize) = image.velvet_apk;
     format!(
         r#"#!/system/bin/sh
-# Laiyu Gmail system-copy fix (beta.170): official-signed
-# PrebuiltGmail from Google's pinned playstore image, hash
-# verified in-guest, packaged as a Magisk module.
+# Laiyu Gmail/Google-app system-copy fix (beta.170/171):
+# official-signed PrebuiltGmail + Velvet from Google's pinned
+# playstore image, hash verified in-guest, Magisk module.
 W={guest}
 MOD=$W/module
 APK={path}
 SUM={hash}
+VAPK={vpath}
+VSUM={vhash}
 die() {{ echo "FAIL[$1]: $2"; exit 1; }}
 stage() {{ echo "STAGE: $*"; }}
 prepare() {{
   mode=$1
   stage "准备 Gmail 模块目录（$mode）"
   rm -rf "$MOD" || die "写入" "无法清理旧模块暂存目录 $MOD"
-  mkdir -p "$MOD/system/product/app/PrebuiltGmail" || die "写入" "无法创建模块目录 $MOD"
+  mkdir -p "$MOD/system/product/app/PrebuiltGmail" "$MOD/system/product/priv-app/Velvet" || die "写入" "无法创建模块目录 $MOD"
   if [ "$mode" = "debloat" ]; then
     # .replace hides the whole debug-signed system dir at boot.
     touch "$MOD/system/product/app/PrebuiltGmail/.replace" || die "写入" "无法写入 .replace"
+    # beta.171: keep the official Velvet overlay across the
+    # Gmail debloat fallback (copy from the installed module
+    # only when its hash still matches the pin).
+    if [ "$(sha256sum "{mod_dir}/system/$VAPK" 2>/dev/null | cut -d' ' -f1)" = "$VSUM" ]; then
+      cp "{mod_dir}/system/$VAPK" "$MOD/system/$VAPK" || die "写入" "保留官方 Velvet 覆盖失败"
+      echo "velvet  kept official overlay"
+    else
+      echo "velvet  no official overlay to keep (stays disabled)"
+    fi
     cat > "$MOD/module.prop" <<'PROP'
 {prop_debloat}PROP
   else
@@ -2033,31 +2108,47 @@ install_product() {{
     losetup -d "$lp" 2>/dev/null
     die "写入" "mount {fs_type} product 失败（见上方输出）"
   fi
-  stage "校验官方 PrebuiltGmail 哈希"
+  stage "校验官方 PrebuiltGmail 与 Velvet 哈希"
   got=$(sha256sum "$mnt/app/PrebuiltGmail/PrebuiltGmail.apk" 2>/dev/null | cut -d' ' -f1)
   if [ "$got" != "$SUM" ]; then
     umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null
     die "校验" "/$APK 哈希不匹配（got ${{got:-nothing}}），未复制任何文件"
+  fi
+  vgot=$(sha256sum "$mnt/priv-app/Velvet/Velvet.apk" 2>/dev/null | cut -d' ' -f1)
+  if [ "$vgot" != "$VSUM" ]; then
+    umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null
+    die "校验" "/$VAPK 哈希不匹配（got ${{vgot:-nothing}}），未复制任何文件"
   fi
   stage "复制官方 Gmail 进模块（同路径覆盖系统版）"
   cp "$mnt/app/PrebuiltGmail/PrebuiltGmail.apk" "$MOD/system/$APK" \
     || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "复制 Gmail 进模块失败（手机数据盘空间不足？）"; }}
   cp "$mnt/app/PrebuiltGmail/PrebuiltGmail.apk" "$W/PrebuiltGmail.apk" \
     || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "保存官方 Gmail 副本失败（后备安装要用）"; }}
+  stage "复制官方 Velvet 进模块（同路径覆盖系统版）"
+  cp "$mnt/priv-app/Velvet/Velvet.apk" "$MOD/system/$VAPK" \
+    || {{ umount "$mnt" 2>/dev/null; losetup -d "$lp" 2>/dev/null; die "写入" "复制 Velvet 进模块失败（手机数据盘空间不足？）"; }}
   umount "$mnt" 2>/dev/null
   losetup -d "$lp" 2>/dev/null
   rm -f "$img"
   sync
-  echo "OK: installed gmail apk"
+  echo "OK: installed gmail+velvet apks"
 }}
 finalize() {{
   if [ -f "$MOD/system/product/app/PrebuiltGmail/.replace" ]; then
     stage "校验 debloat 模块（.replace）"
+    if [ -f "$MOD/system/$VAPK" ]; then
+      vgot=$(sha256sum "$MOD/system/$VAPK" 2>/dev/null | cut -d' ' -f1)
+      [ "$vgot" = "$VSUM" ] || die "校验" "模块内 system/$VAPK 哈希不匹配（got ${{vgot:-nothing}}），未装入 modules/"
+      echo "velvet  system/$VAPK"
+    fi
   else
-    stage "校验模块内官方 Gmail 哈希"
+    stage "校验模块内官方 Gmail 与 Velvet 哈希"
     got=$(sha256sum "$MOD/system/$APK" 2>/dev/null | cut -d' ' -f1)
     [ "$got" = "$SUM" ] || die "校验" "模块内 system/$APK 哈希不匹配（got ${{got:-nothing}}），未装入 modules/"
     echo "gmail   system/$APK"
+    vgot=$(sha256sum "$MOD/system/$VAPK" 2>/dev/null | cut -d' ' -f1)
+    [ "$vgot" = "$VSUM" ] || die "校验" "模块内 system/$VAPK 哈希不匹配（got ${{vgot:-nothing}}），未装入 modules/"
+    echo "velvet  system/$VAPK"
   fi
   [ -f "$MOD/module.prop" ] || die "校验" "模块缺少 module.prop，未装入 modules/"
   stage "装入 Magisk 模块目录（直装 modules/，不走暂存）"
@@ -2077,7 +2168,10 @@ status() {{
   got=$(sha256sum "{mod_dir}/system/$APK" 2>/dev/null | cut -d' ' -f1)
   if [ "$got" = "$SUM" ]; then echo "gmail   system/$APK"; elif [ -n "$got" ]; then echo "other   system/$APK"; else echo "absent  system/$APK"; fi
   if [ -f "{mod_dir}/system/product/app/PrebuiltGmail/.replace" ]; then echo "hidden  /product/app/PrebuiltGmail"; else echo "present /product/app/PrebuiltGmail"; fi
+  vgot=$(sha256sum "{mod_dir}/system/$VAPK" 2>/dev/null | cut -d' ' -f1)
+  if [ "$vgot" = "$VSUM" ]; then echo "velvet  system/$VAPK"; elif [ -n "$vgot" ]; then echo "other   system/$VAPK"; else echo "absent  system/$VAPK"; fi
   echo "com.google.android.gm: $(pm path com.google.android.gm | head -1)"
+  echo "com.google.android.googlequicksearchbox: $(pm path com.google.android.googlequicksearchbox | head -1)"
 }}
 case "$1" in
   prepare-overlay) prepare overlay ;;
@@ -2091,6 +2185,8 @@ esac
         guest = GMAIL_GUEST_DIR,
         path = path,
         hash = hash,
+        vpath = vpath,
+        vhash = vhash,
         prop_overlay = gmail_module_prop(image, GmailModuleMode::Overlay),
         prop_debloat = gmail_module_prop(image, GmailModuleMode::Debloat),
         mod_id = GMAIL_MODULE_ID,
@@ -2120,7 +2216,9 @@ pub fn diagnostics_commands() -> Vec<&'static str> {
         "dumpsys lock_settings",
         "getprop debug.hwui.renderer",
         "dumpsys package com.android.vending | grep -m1 versionName",
-        "pm list packages -d | grep googlequicksearchbox; dumpsys package com.google.android.googlequicksearchbox | grep -E -m2 'versionName|enabled='",
+        "pm list packages -d | grep googlequicksearchbox; dumpsys package com.google.android.googlequicksearchbox | grep -E -m4 'versionName|enabled=|codePath|signatures'",
+        "sha256sum /product/priv-app/Velvet/Velvet.apk /product/app/PrebuiltGmail/PrebuiltGmail.apk 2>/dev/null; dumpsys package com.google.android.gm | grep -E -m3 'codePath|signatures'",
+        "logcat -d | grep -iE 'debug cert rejected|FATAL.*googlequicksearchbox|googlequicksearchbox.*FATAL' | tail -20",
         // beta.168 Gmail flash-exit evidence.
         "pm path com.google.android.gm; dumpsys package com.google.android.gm | grep -E -m2 'versionName|enabled='",
         "dumpsys package com.google.android.gms | grep -E -m2 'versionName|enabled='; dumpsys package com.google.android.gsf | grep -m1 versionName",
@@ -2439,11 +2537,16 @@ mod tests {
         // beta.169 regression: Velvet ALWAYS disabled, even
         // with Gmail (beta.168 enable -> Google keeps stopping
         // dialog returned, Gmail still crashed).
-        let velvet = velvet_fix_commands().join("\n");
+        // beta.171: Velvet enabled ONLY when official overlay
+        // hash-verified; otherwise always disabled.
+        let velvet = velvet_fix_commands(false).join("\n");
         assert!(velvet.contains("pm disable com.google.android.googlequicksearchbox"));
         assert!(!velvet.contains("pm enable com.google.android.googlequicksearchbox"));
+        let velvet_ok = velvet_fix_commands(true).join("\n");
+        assert!(velvet_ok.contains("pm enable com.google.android.googlequicksearchbox"));
+        assert!(!velvet_ok.contains("pm disable com.google.android.googlequicksearchbox"));
         // Repair: cache-only, never full data clear of Gmail/GMS.
-        let cmds = gmail_repair_commands().join("\n");
+        let cmds = gmail_repair_commands(false).join("\n");
         assert!(cmds.contains("pm enable com.google.android.gm"));
         assert!(cmds.contains("pm clear --cache-only com.google.android.gm"));
         assert!(!cmds.contains("pm clear com.google.android.gm"));
@@ -2451,7 +2554,7 @@ mod tests {
         let pos = |k: &str| cmds.find(k).unwrap();
         assert!(pos("set-webview-implementation com.android.chrome")
             < pos("set-webview-implementation com.google.android.webview"));
-        assert!(gmail_second_stage_commands().iter()
+        assert!(gmail_second_stage_commands(false).iter()
             .all(|c| !c.starts_with("pm clear com.")));
         // beta.169: repair disables Google app, never enables
         // it; no Play/GMS/GSF cache clear anywhere (that
@@ -2459,7 +2562,7 @@ mod tests {
         assert!(cmds.contains("pm disable com.google.android.googlequicksearchbox"));
         assert!(!cmds.contains("pm enable com.google.android.googlequicksearchbox"));
         assert!(cmds.contains("pm enable com.google.android.trichrome"));
-        for stage in [cmds.clone(), gmail_second_stage_commands().join("\n")] {
+        for stage in [cmds.clone(), gmail_second_stage_commands(false).join("\n")] {
             assert!(!stage.contains("pm clear --cache-only com.android.vending"));
             assert!(!stage.contains("pm clear --cache-only com.google.android.gms"));
             assert!(!stage.contains("pm clear --cache-only com.google.android.gsf"));
@@ -2489,19 +2592,43 @@ mod tests {
         let ex = extract_crash_excerpt(log, 5);
         assert!(ex.contains("FATAL") && ex.contains("WebView") && !ex.contains("noise"));
         let sum = gmail_summary(true, Some("2024.01"), Some("com.google.android.webview"),
-            &GmailLaunch::Resumed, false, "", "结论：测试", "/tmp/g.log", "已用官方签名版覆盖系统版 Gmail；");
+            &GmailLaunch::Resumed, false, "", "结论：测试", "/tmp/g.log", "已用官方签名版覆盖系统版 Gmail；", false);
         assert!(sum.contains("Gmail") && sum.contains("前台") && sum.contains("/tmp/g.log"));
-        assert!(sum.contains("已禁用会崩溃的 Google 应用"));
+        assert!(sum.contains("Google 应用保持禁用"));
         assert!(sum.contains("结论：测试"));
-        assert!(gmail_summary(false, None, None, &GmailLaunch::NotRunning, false, "", "", "/tmp/g.log", "")
+        let sum2 = gmail_summary(true, Some("2024.01"), None,
+            &GmailLaunch::Resumed, false, "", "", "/tmp/g.log", "", true);
+        assert!(sum2.contains("Google 应用已换官方签名版并保持启用"));
+        assert!(gmail_summary(false, None, None, &GmailLaunch::NotRunning, false, "", "", "/tmp/g.log", "", false)
             .contains("还没装 Gmail"));
         assert!(diagnostics_commands().iter().any(|c| c.contains("com.google.android.gm")));
         // beta.170: debug-signed system Gmail root cause + pins.
         assert!(classify_gmail_crash("E GMS: debug cert rejected for com.google.android.gm").contains("debug 签名"));
         assert!(logcat_debug_cert_rejected("Debug Cert Rejected"));
+        assert!(logcat_debug_cert_rejected_for(
+            "E GMS: debug cert rejected pkg=com.google.android.googlequicksearchbox",
+            GOOGLE_APP_PACKAGE));
+        assert!(!logcat_debug_cert_rejected_for(
+            "E GMS: debug cert rejected pkg=com.google.android.gm",
+            GOOGLE_APP_PACKAGE));
+        assert!(logcat_fatal_for(
+            "E AndroidRuntime: FATAL EXCEPTION Process: com.google.android.googlequicksearchbox",
+            GOOGLE_APP_PACKAGE));
+        assert!(!logcat_fatal_for("all good", GOOGLE_APP_PACKAGE));
+        assert!(velvet_launch_command().contains(GOOGLE_APP_PACKAGE));
+        assert_eq!(package_launch_verdict(
+            "topResumedActivity=x com.google.android.googlequicksearchbox/.SearchActivity", "",
+            GOOGLE_APP_PACKAGE), GmailLaunch::Resumed);
         assert!(!logcat_debug_cert_rejected("all good"));
         assert_eq!(IMAGE_35.gmail_apk.1, "fbea0af592838834fe5cbeb6d1dc9b2ba5985cf833721c7f96649b2328fdad90");
         assert_eq!(IMAGE_34.gmail_apk.1, "8f1b72d9a53a5d506421449e58f535ef933b38e371f91eb09e2638da3d7a48bf");
+        // beta.171 Velvet pins (measured 2026-12-30 from pinned
+        // playstore zips, Google cert f0fd6c5b; google_apis
+        // Velvet is debug-signed cert 1975b2f1, same as Gmail).
+        assert_eq!(IMAGE_35.velvet_apk.1, "bcdb6254fb3030fa888c13338aa91cf0ff06d6cc855816937715c08e25acd622");
+        assert_eq!(IMAGE_35.velvet_apk.2, 280_684_289);
+        assert_eq!(IMAGE_34.velvet_apk.1, "450640b6a48a1d3f725c7a15cd085676fc3ccf0cf2d5b5ec68544f5d4f58f577");
+        assert_eq!(IMAGE_34.velvet_apk.2, 261_940_032);
         assert_eq!(gmail_location("package:/product/app/PrebuiltGmail/PrebuiltGmail.apk", ""), GmailLocation::System);
         assert_eq!(gmail_location("package:/data/app/~~x/com.google.android.gm-y/base.apk", "    flags=[ SYSTEM HAS_CODE ]"), GmailLocation::DataUpdateOverSystem);
         assert_eq!(gmail_location("package:/data/app/~~x/com.google.android.gm-y/base.apk", "    flags=[ HAS_CODE ]"), GmailLocation::UserApp);
@@ -2509,6 +2636,8 @@ mod tests {
         for img in [&IMAGE_34, &IMAGE_35] {
             let script = gmail_guest_script(img);
             assert!(script.contains(img.gmail_apk.1));
+            assert!(script.contains(img.velvet_apk.1));
+            assert!(script.contains("system/product/priv-app/Velvet"));
             assert!(script.contains("system/product/app/PrebuiltGmail/.replace"));
             assert!(script.contains("prepare-overlay") && script.contains("prepare-debloat"));
             assert!(!script.contains("pm clear"));
@@ -2530,11 +2659,11 @@ mod tests {
             classify_pin_result(false, "credential already set"),
             PinOutcome::Failed("credential already set".into())
         );
-        let s = sign_in_fix_summary(&PinOutcome::SetByUs, true);
+        let s = sign_in_fix_summary(&PinOutcome::SetByUs, true, false);
         assert!(s.contains(FALLBACK_LOCK_PIN) && s.contains("Use password"));
-        assert!(sign_in_fix_summary(&PinOutcome::Existing, false).contains("未改动"));
-        assert!(sign_in_fix_summary(&PinOutcome::AlreadyFallback, true).contains("已校验"));
-        let f = sign_in_fix_summary(&PinOutcome::Failed("boom".into()), false);
+        assert!(sign_in_fix_summary(&PinOutcome::Existing, false, false).contains("未改动"));
+        assert!(sign_in_fix_summary(&PinOutcome::AlreadyFallback, true, true).contains("已校验"));
+        let f = sign_in_fix_summary(&PinOutcome::Failed("boom".into()), false, false);
         assert!(f.contains("boom") && f.contains("手动设"));
         // Credential-type parsing never guesses.
         assert_eq!(

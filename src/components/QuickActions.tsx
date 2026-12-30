@@ -144,13 +144,15 @@ export default function QuickActions({
     }
   };
 
-  // beta.170: Gmail flash-exit root cause is the debug-signed system
-  // PrebuiltGmail rejected by GMS; repair overlays the official-signed
-  // Gmail at the system path (Magisk, auto reboot, fallback user-app
-  // install), Google app stays disabled, Play/GMS caches untouched.
+  // beta.170/171: Gmail flash-exit root cause is the debug-signed
+  // system PrebuiltGmail rejected by GMS; repair overlays the
+  // official-signed Gmail + Velvet (Google app) at the system paths
+  // (Magisk, auto reboot, fallback user-app install for Gmail;
+  // Velvet kept enabled only if verified opening, else re-disabled),
+  // Play/GMS caches untouched.
   const handleGmailRepair = async () => {
     mark('gmail_repair', 'loading');
-    const stages: string[] = ['正在修复 Gmail 闪退：先处理系统版 Gmail（debug 签名被 Play 服务拒绝），用官方签名版同路径覆盖，手机可能会自动重启一到两次，请勿关闭 LaiyuPhone 或停止手机…'];
+    const stages: string[] = ['正在修复 Gmail/Google 应用：用官方签名版同路径覆盖系统版 Gmail 与 Google 应用（Velvet），手机可能会自动重启一到两次，请勿关闭 LaiyuPhone 或停止手机…'];
     setPlayResult(stages.join('\n'));
     const unlisten = await listen<string>('play-store-progress', (event) => {
       stages.push(event.payload);
@@ -161,7 +163,7 @@ export default function QuickActions({
       setPlayResult(result);
       mark('gmail_repair', 'done');
     } catch (e: any) {
-      setPlayResult(`Gmail 修复失败：${e?.message ?? String(e)}`);
+      setPlayResult(`Gmail/Google 应用修复失败：${e?.message ?? String(e)}`);
       mark('gmail_repair', 'error');
     } finally {
       if (unlisten) unlisten();
@@ -353,10 +355,10 @@ export default function QuickActions({
           className={btnClass('gmail_repair')}
           onClick={handleGmailRepair}
           disabled={states['gmail_repair'] === 'loading'}
-          title="Gmail 打开就闪退时点这里：禁用会崩溃的 Google 应用（消除 Google keeps stopping 弹窗，Gmail 不依赖它）、启用并选定 WebView/Trichrome、补权限、只清 Gmail 缓存（不清账号/Play 数据，不会重弹 Play 验证），重新打开 Gmail 并验证，崩溃结论与诊断写入设备日志。手机需运行中。"
+          title="Gmail 闪退或 Google 应用一直崩溃（Google keeps stopping）时点这里：用 Google 官方签名版同路径覆盖系统版 Gmail 与 Google 应用（Velvet，需已 Root，自动重启一到两次），验证 Google 应用能打开才保持启用、失败自动恢复禁用不弹崩溃窗；不清 Play/GMS 缓存（不会重弹 Play 验证），诊断写入设备日志。手机需运行中。"
         >
           <span className="qa-btn-icon">✉️</span>
-          {states['gmail_repair'] === 'loading' ? 'Gmail 修复中…' : 'Gmail 闪退修复'}
+          {states['gmail_repair'] === 'loading' ? 'Gmail/Google 修复中…' : 'Gmail/Google 应用修复'}
         </button>
 
         {/* Fingerprint auth via emu finger touch (beta.165) */}
